@@ -1,0 +1,12 @@
+build/
+build-*/
+.cache/
+base/
+instructions/
+compile_commands.json
+*.o
+*.a
+*.so
+*.dylib
+*.swp
+*~

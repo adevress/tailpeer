@@ -1,0 +1,59 @@
+version: '3'
+
+vars:
+  BUILD_DIR: build-agent
+  BUILD_TYPE: RelWithDebInfo
+
+tasks:
+  configure:
+    desc: Configure the RelWithDebInfo build
+    cmds:
+      - cmake -S . -B {{.BUILD_DIR}} -G Ninja -DCMAKE_BUILD_TYPE={{.BUILD_TYPE}}
+
+  build:
+    desc: Build all targets
+    deps: [configure]
+    cmds:
+      - cmake --build {{.BUILD_DIR}} --parallel
+
+  test:
+    desc: Run unit, demo and integration tests
+    deps: [build]
+    cmds:
+      - ctest --test-dir {{.BUILD_DIR}} --output-on-failure
+
+  format:
+    desc: Format all C++ sources with clang-format
+    cmds:
+      - clang-format -i $(find include src -name '*.hpp' -o -name '*.cpp')
+
+  check-format:
+    desc: Verify formatting without modifying files
+    cmds:
+      - clang-format --dry-run --Werror $(find include src -name '*.hpp' -o -name '*.cpp')
+
+  nix-format:
+    desc: Format Nix files (when present)
+    cmds:
+      - find . -name '*.nix' -not -path './build*/*' -print0 | xargs -0 -r nixfmt
+
+  nix-check-format:
+    desc: Check Nix formatting (when present)
+    cmds:
+      - find . -name '*.nix' -not -path './build*/*' -print0 | xargs -0 -r nixfmt --check
+
+  nix-sanitizer-address:
+    desc: Run AddressSanitizer and LeakSanitizer
+    cmds:
+      - scripts/run-sanitizer.sh address
+
+  nix-sanitizer-undefined:
+    desc: Run UndefinedBehaviorSanitizer
+    cmds:
+      - scripts/run-sanitizer.sh undefined
+
+  nix-sanitizers:
+    desc: Run ASAN+LSAN and UBSAN
+    cmds:
+      - scripts/run-sanitizer.sh address
+      - scripts/run-sanitizer.sh undefined

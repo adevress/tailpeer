@@ -1,0 +1,11 @@
+prefix=${pcfiledir}/../..
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: tailpeer
+Description: Async peer-to-peer WireGuard and DERP tunnel library on Dojio
+Version: 0.1.0
+Requires: dojio
+Cflags: -I${includedir}
+Libs: -L${libdir} -ltailpeer
