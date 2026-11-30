@@ -93,8 +93,8 @@ Result<std::vector<std::uint8_t>> encode_derp_client_info(const NodePrivate& cli
   }
   std::vector<std::uint8_t> payload;
   payload.reserve(32U + 24U + box.size());
-  const auto raw = client_private.public_key().raw();
-  payload.insert(payload.end(), raw.begin(), raw.end());
+  const auto client_public = client_private.public_key();
+  payload.insert(payload.end(), client_public.raw().begin(), client_public.raw().end());
   payload.insert(payload.end(), nonce.begin(), nonce.end());
   payload.insert(payload.end(), box.begin(), box.end());
   return payload;

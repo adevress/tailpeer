@@ -189,7 +189,8 @@ Result<std::vector<std::uint8_t>> WireGuardHandshake::create_initiation() {
   chain_key_ = chain_after_es;
   key = key_after_es;
 
-  const auto static_public = local_private_.public_key().raw();
+  const auto static_public_key = local_private_.public_key();
+  const auto static_public = static_public_key.raw();
   const auto encrypted_static = crypto::chacha20poly1305_encrypt(key, make_nonce(0), static_public, hash_);
   hash_ = hash_concat(hash_, encrypted_static);
 
