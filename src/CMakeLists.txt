@@ -126,6 +126,7 @@ if(TAILPEER_BUILD_TESTS)
       tests/test_wire.cpp
       tests/test_filter.cpp
       tests/test_tunnel.cpp
+      tests/test_service_files.cpp
     LIBS tailpeer fmt::fmt
   )
 endif()

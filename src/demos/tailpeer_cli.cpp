@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -25,9 +26,9 @@ void print_usage() {
              "  tailpeer ping <tc-address>\n"
              "  tailpeer echo <tc-address> <port> <message>\n"
              "  tailpeer serve <port>\n"
-             "  tailpeer files <directory:ro|rw|wo|wo+> [port]\n"
-             "  tailpeer ls <tc-address> <path>\n"
-             "  tailpeer cp <tc-address> <source> <target>\n"
+             "  tailpeer serve files [<directory>]\n"
+             "  tailpeer ls [-l] <tc-address>[:path]\n"
+             "  tailpeer cp [-r] [-p] [-P <port>] <source> <target>\n"
              "  tailpeer send <tc-address> [port]\n"
              "  tailpeer recv [port]\n");
 }
@@ -163,6 +164,47 @@ int main(int argc, char** argv) {
       print_usage();
       return 1;
     }
+    if (std::string_view(argv[2]) == "files") {
+      std::string directory = ".";
+      if (argc >= 4) {
+        directory = argv[3];
+      }
+      // The CLI always serves read-only; a trailing :ro/:rw/:wo/:wo+ suffix is
+      // accepted for compatibility but ignored.
+      const auto colon = directory.rfind(':');
+      if (colon != std::string::npos) {
+        const auto suffix = directory.substr(colon + 1);
+        if (suffix == "ro" || suffix == "rw" || suffix == "wo" || suffix == "wo+") {
+          directory = directory.substr(0, colon);
+        }
+      }
+      services::FileServiceConfig config;
+      config.directory = directory;
+      config.mode = services::FileServeMode::ReadOnly;
+      ServerOptions options;
+      options.advertise_host = "127.0.0.1";
+      auto server_result = Server::create(*engine, options);
+      if (!server_result) {
+        fmt::print(stderr, "{}\n", server_result.error().message);
+        return 1;
+      }
+      auto server = std::shared_ptr<Server>(std::move(*server_result));
+      auto attached = services::attach_file_service(*engine, *server, config);
+      if (!attached) {
+        fmt::print(stderr, "{}\n", attached.error().message);
+        return 1;
+      }
+      server->start([](dojio::RingEngine&, Result<Addr> addr) {
+        if (addr) {
+          fmt::print(stderr, "server address: {}\n", addr->str());
+        }
+      });
+      engine->process(dojio::RingEngine::ProcessMode::Forever);
+      server->close();
+      return 0;
+    }
+
+    // Any other `serve` argument is the DERP port for the echo demo server.
     ServerOptions options;
     options.advertise_host = "127.0.0.1";
     options.derp_port = static_cast<std::uint16_t>(std::stoul(argv[2]));
@@ -205,83 +247,122 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  if (command == "files") {
-    if (argc < 3) {
-      print_usage();
-      return 1;
-    }
-    auto config = services::FileServiceConfig::parse(argv[2]);
-    if (!config) {
-      fmt::print(stderr, "{}\n", config.error().message);
-      return 1;
-    }
-    if (argc >= 4) {
-      config->port = static_cast<std::uint16_t>(std::stoul(argv[3]));
-    }
-    ServerOptions options;
-    options.advertise_host = "127.0.0.1";
-    auto server_result = Server::create(*engine, options);
-    if (!server_result) {
-      fmt::print(stderr, "{}\n", server_result.error().message);
-      return 1;
-    }
-    auto server = std::shared_ptr<Server>(std::move(*server_result));
-    auto attached = services::attach_file_service(*engine, *server, *config);
-    if (!attached) {
-      fmt::print(stderr, "{}\n", attached.error().message);
-      return 1;
-    }
-    server->start([](dojio::RingEngine&, Result<Addr> addr) {
-      if (addr) {
-        fmt::print("server address: {}\n", addr->str());
-      }
-    });
-    engine->process(dojio::RingEngine::ProcessMode::Forever);
-    server->close();
-    return 0;
-  }
-
   if (command == "ls") {
-    if (argc < 4) {
+    bool long_format = false;
+    int index = 2;
+    if (index < argc && std::strcmp(argv[index], "-l") == 0) {
+      long_format = true;
+      ++index;
+    }
+    if (index >= argc) {
       print_usage();
       return 1;
+    }
+    std::string host;
+    std::string path;
+    if (!services::split_remote_arg(argv[index], host, path)) {
+      host = argv[index];
+      path = ".";
+    }
+    if (path.empty()) {
+      path = ".";
     }
     services::LsOptions options;
-    options.client.server = Addr{argv[2]};
-    options.remote_path = argv[3];
+    options.client.server = Addr{host};
+    options.remote_path = path;
     bool done = false;
-    services::list_files(*engine, options, [&done](dojio::RingEngine& r, Result<std::vector<services::RemoteFileEntry>> entries) {
-      if (!entries) {
-        fmt::print(stderr, "{}\n", entries.error().message);
-      } else {
-        for (const auto& entry : *entries) {
-          fmt::print("{}\n", services::format_ls_entry(entry, true));
-        }
-      }
-      done = true;
-      r.request_stop();
-    });
-    engine->submit(dojio::Timer{std::chrono::seconds(10)}, [&done](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
-      if (!done) {
-        r.request_stop();
-      }
-    });
-    engine->process(dojio::RingEngine::ProcessMode::Forever);
-    return 0;
+    bool ok = true;
+    services::list_files(
+        *engine, options,
+        [&done, &ok, long_format](dojio::RingEngine& r,
+                                  Result<std::vector<services::RemoteFileEntry>> entries) {
+          if (!entries) {
+            ok = false;
+            fmt::print(stderr, "{}\n", entries.error().message);
+          } else {
+            for (const auto& entry : *entries) {
+              fmt::print("{}\n", services::format_ls_entry(entry, long_format));
+            }
+          }
+          done = true;
+          r.request_stop();
+        });
+    if (!done) {
+      engine->submit(dojio::Timer{std::chrono::seconds(10)},
+                     [&done, &ok](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
+                       if (!done) {
+                         ok = false;
+                         fmt::print(stderr, "operation timed out\n");
+                         r.request_stop();
+                       }
+                     });
+      engine->process(dojio::RingEngine::ProcessMode::Forever);
+    }
+    return ok ? 0 : 1;
   }
 
   if (command == "cp") {
-    if (argc < 5) {
-      print_usage();
+    bool recursive = false;
+    bool preserve = false;
+    std::uint16_t port = services::k_default_files_port;
+    int index = 2;
+    for (; index < argc; ++index) {
+      const std::string_view flag = argv[index];
+      if (flag == "-r") {
+        recursive = true;
+      } else if (flag == "-p") {
+        preserve = true;
+      } else if (flag == "-P" && index + 1 < argc) {
+        port = static_cast<std::uint16_t>(std::stoul(argv[++index]));
+      } else if (flag.starts_with("-P") && flag.size() > 2) {
+        port = static_cast<std::uint16_t>(std::stoul(std::string(flag.substr(2))));
+      } else {
+        break;
+      }
+    }
+    if (argc - index != 2) {
+      fmt::print(stderr, "cp requires exactly one source and one target\n");
+      return 1;
+    }
+    const std::string_view source_arg = argv[index];
+    const std::string_view target_arg = argv[index + 1];
+    std::string source_host;
+    std::string source_path;
+    std::string target_host;
+    std::string target_path;
+    const bool source_remote = services::split_remote_arg(source_arg, source_host, source_path);
+    const bool target_remote = services::split_remote_arg(target_arg, target_host, target_path);
+    if (source_remote == target_remote) {
+      fmt::print(stderr, "cp needs exactly one remote <tc-address>[:path] argument\n");
       return 1;
     }
     services::CpOptions options;
-    options.client.server = Addr{argv[2]};
-    options.sources.push_back(argv[3]);
-    options.target = argv[4];
+    options.port = port;
+    options.recursive = recursive;
+    options.preserve_attrs = preserve;
+    if (target_remote) {
+      options.direction = services::CopyDirection::Upload;
+      options.client.server = Addr{target_host};
+      options.sources.push_back(std::string(source_arg));
+      if (target_path.empty()) {
+        target_path = std::filesystem::path(source_arg).filename().string();
+      }
+      options.target = std::move(target_path);
+    } else {
+      options.direction = services::CopyDirection::Download;
+      options.client.server = Addr{source_host};
+      options.sources.push_back(source_path.empty() ? "." : std::move(source_path));
+      std::filesystem::path local_target(target_arg);
+      if (std::filesystem::is_directory(local_target)) {
+        local_target /= std::filesystem::path(options.sources.front()).filename();
+      }
+      options.target = local_target.string();
+    }
     bool done = false;
-    services::copy_files(*engine, options, [&done](dojio::RingEngine& r, Result<services::CopyStats> stats) {
+    bool ok = true;
+    services::copy_files(*engine, options, [&done, &ok](dojio::RingEngine& r, Result<services::CopyStats> stats) {
       if (!stats) {
+        ok = false;
         fmt::print(stderr, "{}\n", stats.error().message);
       } else {
         fmt::print("copied {} bytes\n", stats->bytes_copied);
@@ -289,13 +370,18 @@ int main(int argc, char** argv) {
       done = true;
       r.request_stop();
     });
-    engine->submit(dojio::Timer{std::chrono::seconds(30)}, [&done](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
-      if (!done) {
-        r.request_stop();
-      }
-    });
-    engine->process(dojio::RingEngine::ProcessMode::Forever);
-    return 0;
+    if (!done) {
+      engine->submit(dojio::Timer{std::chrono::seconds(30)},
+                     [&done, &ok](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
+                       if (!done) {
+                         ok = false;
+                         fmt::print(stderr, "operation timed out\n");
+                         r.request_stop();
+                       }
+                     });
+      engine->process(dojio::RingEngine::ProcessMode::Forever);
+    }
+    return ok ? 0 : 1;
   }
 
   if (command == "send") {

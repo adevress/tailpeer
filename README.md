@@ -8,7 +8,9 @@ The library provides:
 - Byte-exact Tailcat address (CBOR + base64url) and key primitives.
 - Meow discovery, DERP relay framing, STUN, and Disco wire codecs.
 - A userspace tunnel with encrypted frames, TCP streams, UDP flows, and listeners.
-- An async `Server` / `Client` API and the `tailpeer` CLI (`send`, `recv`, `ls`, `cp`, `serve`).
+- An async `Server` / `Client` API and the `tailpeer` CLI (`send`, `recv`, `ls`, `cp`, `serve files`).
+  `tailpeer serve files <dir>` serves a directory read-only; `tailpeer ls <tc-addr>[:path]` and
+  `tailpeer cp <source> <target>` use scp-style `<tc-addr>[:path]` remote arguments.
 - A hermetic loopback DERP/tunnel demo and unit tests.
 
 ## Build

@@ -735,6 +735,7 @@ dojio::OperationId TunnelStream::read_bytes(std::vector<std::byte> buffer, ReadC
     } else {
       front.erase(front.begin(), front.begin() + static_cast<std::ptrdiff_t>(count));
     }
+    buffer.resize(count);
     callback(ring_, std::move(buffer));
     return dojio::k_invalid_operation_id;
   }
@@ -815,6 +816,7 @@ void TunnelStream::satisfy_read() {
   auto callback = std::move(pending_callback_);
   auto buffer = std::move(pending_buffer_);
   if (read_queue_.empty()) {
+    buffer.clear();
     callback(ring_, std::move(buffer));
     return;
   }
