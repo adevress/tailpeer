@@ -12,8 +12,9 @@ bool is_meowed_packet(std::span<const std::uint8_t> packet) noexcept {
   return packet.size() >= 5U && is_meow_packet(packet) && packet[4] == k_meow_type_pong;
 }
 
-std::vector<std::uint8_t> encode_meow_ping(const NodePublic& node, const DiscoPublic& disco) {
-  std::vector<std::uint8_t> out;
+PmrVector<std::uint8_t> encode_meow_ping(const NodePublic& node, const DiscoPublic& disco,
+                                         std::pmr::memory_resource* resource) {
+  PmrVector<std::uint8_t> out(resource);
   out.reserve(k_meowed_size + 32U + 32U);
   out.insert(out.end(), std::begin(k_meow_magic), std::end(k_meow_magic));
   out.push_back(k_meow_type_ping);
@@ -24,8 +25,9 @@ std::vector<std::uint8_t> encode_meow_ping(const NodePublic& node, const DiscoPu
   return out;
 }
 
-std::vector<std::uint8_t> encode_meowed() {
-  std::vector<std::uint8_t> out;
+PmrVector<std::uint8_t> encode_meowed(std::pmr::memory_resource* resource) {
+  PmrVector<std::uint8_t> out(resource);
+  out.reserve(k_meowed_size);
   out.insert(out.end(), std::begin(k_meow_magic), std::end(k_meow_magic));
   out.push_back(k_meow_type_pong);
   return out;

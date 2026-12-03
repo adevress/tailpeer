@@ -2,12 +2,13 @@
 
 #include <array>
 #include <cstdint>
+#include <memory_resource>
 #include <span>
-#include <vector>
 
 #include <dojio/socket.hpp>
 #include <tailpeer/error.hpp>
 #include <tailpeer/key.hpp>
+#include <tailpeer/pmr.hpp>
 
 namespace tailpeer {
 
@@ -41,36 +42,57 @@ struct DiscoPong {
 };
 
 struct DiscoCallMeMaybe {
-  std::vector<dojio::Ipv6Endpoint> endpoints;
+  DiscoCallMeMaybe() = default;
+  explicit DiscoCallMeMaybe(std::pmr::memory_resource* resource) : endpoints(resource) {}
+
+  PmrVector<dojio::Ipv6Endpoint> endpoints;
 };
 
 /// Encodes a Disco Ping sealed with NaCl crypto_box.
-[[nodiscard]] Result<std::vector<std::uint8_t>> encode_disco_ping(const DiscoPrivate& sender_private,
-                                                                  const DiscoPublic& peer_public,
-                                                                  const NodePublic& sender_node,
-                                                                  const DiscoTxId& tx_id);
+[[nodiscard]] Result<PmrVector<std::uint8_t>>
+encode_disco_ping(const DiscoPrivate& sender_private, const DiscoPublic& peer_public, const NodePublic& sender_node,
+                  const DiscoTxId& tx_id, std::pmr::memory_resource* resource = default_resource());
 
 /// Encodes a Disco Pong sealed with NaCl crypto_box.
-[[nodiscard]] Result<std::vector<std::uint8_t>> encode_disco_pong(const DiscoPrivate& sender_private,
-                                                                  const DiscoPublic& peer_public,
-                                                                  const DiscoTxId& tx_id,
-                                                                  dojio::Ipv6Endpoint source);
+[[nodiscard]] Result<PmrVector<std::uint8_t>>
+encode_disco_pong(const DiscoPrivate& sender_private, const DiscoPublic& peer_public, const DiscoTxId& tx_id,
+                  dojio::Ipv6Endpoint source, std::pmr::memory_resource* resource = default_resource());
 
 /// Encodes a CallMeMaybe carrying IPv6 endpoints (ports big-endian).
-[[nodiscard]] Result<std::vector<std::uint8_t>> encode_disco_call_me_maybe(const DiscoPrivate& sender_private,
-                                                                          const DiscoPublic& peer_public,
-                                                                          const std::vector<dojio::Ipv6Endpoint>& endpoints);
+[[nodiscard]] Result<PmrVector<std::uint8_t>>
+encode_disco_call_me_maybe(const DiscoPrivate& sender_private, const DiscoPublic& peer_public,
+                           std::span<const dojio::Ipv6Endpoint> endpoints,
+                           std::pmr::memory_resource* resource = default_resource());
+
+/// In-place variants of the encoders above: they clear `out` and write the sealed
+/// envelope into it, so a caller recycling packet buffers performs no allocation.
+/// The wire format is byte-identical to the returning variants.
+[[nodiscard]] Result<void> encode_disco_ping_into(PmrVector<std::uint8_t>& out, const DiscoPrivate& sender_private,
+                                                  const DiscoPublic& peer_public, const NodePublic& sender_node,
+                                                  const DiscoTxId& tx_id);
+[[nodiscard]] Result<void> encode_disco_pong_into(PmrVector<std::uint8_t>& out, const DiscoPrivate& sender_private,
+                                                  const DiscoPublic& peer_public, const DiscoTxId& tx_id,
+                                                  dojio::Ipv6Endpoint source);
+[[nodiscard]] Result<void> encode_disco_call_me_maybe_into(PmrVector<std::uint8_t>& out,
+                                                           const DiscoPrivate& sender_private,
+                                                           const DiscoPublic& peer_public,
+                                                           std::span<const dojio::Ipv6Endpoint> endpoints,
+                                                           std::pmr::memory_resource* resource = default_resource());
 
 /// Decodes the common Disco envelope. The payload is returned in plaintext.
 struct DiscoEnvelope {
+  DiscoEnvelope() = default;
+  explicit DiscoEnvelope(std::pmr::memory_resource* resource) : plaintext(resource) {}
+
   DiscoPublic sender{};
   DiscoNonce nonce{};
-  std::vector<std::uint8_t> plaintext;
+  PmrVector<std::uint8_t> plaintext;
 };
 
 [[nodiscard]] Result<DiscoEnvelope> decode_disco_envelope(const DiscoPrivate& receiver_private,
                                                           const DiscoPublic& sender_public,
-                                                          std::span<const std::uint8_t> packet);
+                                                          std::span<const std::uint8_t> packet,
+                                                          std::pmr::memory_resource* resource = default_resource());
 
 /// Decodes a Ping from a plaintext Disco payload.
 [[nodiscard]] Result<DiscoPing> decode_disco_ping(std::span<const std::uint8_t> plaintext);
@@ -79,6 +101,8 @@ struct DiscoEnvelope {
 [[nodiscard]] Result<DiscoPong> decode_disco_pong(std::span<const std::uint8_t> plaintext);
 
 /// Decodes a CallMeMaybe from a plaintext Disco payload.
-[[nodiscard]] Result<DiscoCallMeMaybe> decode_disco_call_me_maybe(std::span<const std::uint8_t> plaintext);
+[[nodiscard]] Result<DiscoCallMeMaybe>
+decode_disco_call_me_maybe(std::span<const std::uint8_t> plaintext,
+                           std::pmr::memory_resource* resource = default_resource());
 
 } // namespace tailpeer

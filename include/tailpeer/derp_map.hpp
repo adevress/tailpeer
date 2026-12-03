@@ -2,14 +2,15 @@
 
 #include <chrono>
 #include <cstdint>
-#include <map>
+#include <memory_resource>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include <tailpeer/addr.hpp>
 #include <tailpeer/error.hpp>
+#include <tailpeer/pmr.hpp>
 
 namespace tailpeer {
 
@@ -18,7 +19,10 @@ inline constexpr auto k_derp_map_max_age = std::chrono::hours{1};
 
 /// A DERP map: region id -> region.
 struct DerpMap {
-  std::map<std::int64_t, DerpRegion> regions;
+  DerpMap() = default;
+  explicit DerpMap(std::pmr::memory_resource* resource) : regions(resource) {}
+
+  PmrMap<std::int64_t, DerpRegion> regions;
 
   [[nodiscard]] const DerpRegion* region(std::int64_t id) const;
   [[nodiscard]] const DerpRegion* find_region(std::int64_t id) const;
@@ -26,7 +30,8 @@ struct DerpMap {
 };
 
 /// Parses the JSON DERP map format used by tailscale/tailcfg.
-[[nodiscard]] Result<DerpMap> parse_derp_map_json(std::string_view json);
+[[nodiscard]] Result<DerpMap> parse_derp_map_json(
+    std::string_view json, std::pmr::memory_resource* resource = default_resource());
 
 /// In-memory ETag cache with the 1-hour max age from the Go implementation.
 class DerpMapCache {
@@ -55,6 +60,6 @@ struct RegionLatency {
 };
 
 /// Picks the lowest-latency region id.  Returns 0 when no sample is available.
-[[nodiscard]] std::int64_t pick_best_region(const std::vector<RegionLatency>& samples) noexcept;
+[[nodiscard]] std::int64_t pick_best_region(std::span<const RegionLatency> samples) noexcept;
 
 } // namespace tailpeer

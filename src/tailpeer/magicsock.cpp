@@ -1,0 +1,854 @@
+#include <tailpeer/magicsock.hpp>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <string>
+#include <utility>
+
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <dojio/operations.hpp>
+#include <dojio/timer.hpp>
+
+#include <tailpeer/stun.hpp>
+
+#include "crypto.hpp"
+
+namespace tailpeer {
+namespace {
+
+std::uint16_t read_be16(std::span<const std::uint8_t> data, std::size_t offset) {
+  return static_cast<std::uint16_t>((static_cast<std::uint16_t>(data[offset]) << 8U) |
+                                    static_cast<std::uint16_t>(data[offset + 1U]));
+}
+
+std::uint32_t read_be32(std::span<const std::uint8_t> data, std::size_t offset) {
+  return (static_cast<std::uint32_t>(data[offset]) << 24U) | (static_cast<std::uint32_t>(data[offset + 1U]) << 16U) |
+         (static_cast<std::uint32_t>(data[offset + 2U]) << 8U) | static_cast<std::uint32_t>(data[offset + 3U]);
+}
+
+bool starts_with_disco_magic(std::span<const std::uint8_t> packet) noexcept {
+  return packet.size() >= 6U && std::equal(std::begin(k_disco_magic), std::end(k_disco_magic), packet.begin());
+}
+
+bool is_stun_binding_response(std::span<const std::uint8_t> packet) noexcept {
+  return packet.size() >= 20U && read_be16(packet, 0) == k_stun_binding_response &&
+         read_be32(packet, 4) == k_stun_magic_cookie;
+}
+
+DiscoTxId random_tx_id() {
+  DiscoTxId tx_id{};
+  crypto::random_bytes(tx_id);
+  return tx_id;
+}
+
+} // namespace
+
+std::vector<IpEndpoint> stun_servers_from_derp_map(const PmrVector<DerpRegion>& regions) {
+  std::vector<IpEndpoint> out;
+  for (const auto& region : regions) {
+    for (const auto& node : region.nodes) {
+      if (node.stun_only || node.stun_port == -1) {
+        continue;
+      }
+      const auto port = static_cast<std::uint16_t>(node.stun_port == 0 ? 3478 : node.stun_port);
+      const std::string host = !node.ipv4.empty() ? node.ipv4 : node.host_name;
+      const auto v4 = dojio::Ipv4Endpoint::parse(host, port);
+      if (v4 && (v4->address >> 24U) != 127U) {
+        out.push_back(*v4);
+        continue;
+      }
+      const auto v6 = dojio::Ipv6Endpoint::parse(host, port);
+      if (v6) {
+        out.push_back(*v6);
+      }
+    }
+  }
+  return out;
+}
+
+bool is_v4_mapped(dojio::Ipv6Endpoint endpoint) noexcept {
+  for (std::size_t i = 0; i < 10U; i += 1U) {
+    if (endpoint.address[i] != 0U) {
+      return false;
+    }
+  }
+  return endpoint.address[10] == 0xFFU && endpoint.address[11] == 0xFFU;
+}
+
+IpEndpoint to_ip_endpoint(dojio::Ipv6Endpoint endpoint) noexcept {
+  if (is_v4_mapped(endpoint)) {
+    const std::uint32_t address = (static_cast<std::uint32_t>(endpoint.address[12]) << 24U) |
+                                  (static_cast<std::uint32_t>(endpoint.address[13]) << 16U) |
+                                  (static_cast<std::uint32_t>(endpoint.address[14]) << 8U) |
+                                  static_cast<std::uint32_t>(endpoint.address[15]);
+    return dojio::Ipv4Endpoint{address, endpoint.port};
+  }
+  return endpoint;
+}
+
+dojio::Ipv6Endpoint to_v6(const IpEndpoint& endpoint) noexcept {
+  return std::visit(
+      [](const auto& ep) -> dojio::Ipv6Endpoint {
+        using T = std::decay_t<decltype(ep)>;
+        if constexpr (std::is_same_v<T, dojio::Ipv4Endpoint>) {
+          dojio::Ipv6Endpoint out{};
+          out.address[10] = 0xFFU;
+          out.address[11] = 0xFFU;
+          out.address[12] = static_cast<std::uint8_t>((ep.address >> 24U) & 0xFFU);
+          out.address[13] = static_cast<std::uint8_t>((ep.address >> 16U) & 0xFFU);
+          out.address[14] = static_cast<std::uint8_t>((ep.address >> 8U) & 0xFFU);
+          out.address[15] = static_cast<std::uint8_t>(ep.address & 0xFFU);
+          out.port = ep.port;
+          return out;
+        } else {
+          return ep;
+        }
+      },
+      endpoint);
+}
+
+Magicsock::Magicsock(dojio::RingEngine& ring, NodePrivate node_key, MagicsockOptions options,
+                     std::pmr::memory_resource* resource)
+    : ring_(ring), resource_(resource), node_key_(node_key), disco_private_(disco_private_for_node(node_key)),
+      options_(std::move(options)), stun_servers_(resource), recv_buf4_(resource), recv_buf6_(resource),
+      peers_(resource), disco_index_(resource), endpoint_index_(resource), outstanding_(resource),
+      stun_pending_(resource), endpoints_(resource), advertised_(resource), send_free_(resource) {
+  stun_servers_.reserve(options_.stun_servers.size());
+  for (const auto& server : options_.stun_servers) {
+    stun_servers_.push_back(server);
+  }
+}
+
+void Magicsock::start() {
+  if (started_ || closed_) {
+    return;
+  }
+  started_ = true;
+
+  auto fd4 = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
+                                  dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+  if (fd4) {
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = 0;
+    if (::bind(fd4->value(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+      socklen_t len = sizeof(addr);
+      if (::getsockname(fd4->value(), reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+        port4_ = ntohs(addr.sin_port);
+        fd4_ = *fd4;
+      }
+    }
+    if (!fd4_) {
+      ::close(fd4->value());
+    }
+  }
+
+  auto fd6 = dojio::create_socket(dojio::AddressFamily::Inet6, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
+                                  dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+  if (fd6) {
+    sockaddr_in6 addr{};
+    addr.sin6_family = AF_INET6;
+    addr.sin6_addr = in6addr_any;
+    addr.sin6_port = 0;
+    if (::bind(fd6->value(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+      socklen_t len = sizeof(addr);
+      if (::getsockname(fd6->value(), reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+        port6_ = ntohs(addr.sin6_port);
+        fd6_ = *fd6;
+      }
+    }
+    if (!fd6_) {
+      ::close(fd6->value());
+    }
+  }
+
+  recv_buf4_ = PmrVector<std::uint8_t>(static_cast<std::size_t>(k_magicsock_udp_buffer_size), resource_);
+  recv_buf6_ = PmrVector<std::uint8_t>(static_cast<std::size_t>(k_magicsock_udp_buffer_size), resource_);
+  if (fd4_) {
+    recv_loop_v4();
+  }
+  if (fd6_) {
+    recv_loop_v6();
+  }
+
+  discover_local_endpoints();
+  if (!stun_servers_.empty()) {
+    stun_round();
+  }
+}
+
+void Magicsock::close() {
+  if (closed_) {
+    return;
+  }
+  closed_ = true;
+  if (stun_timer_ != dojio::k_invalid_operation_id) {
+    ring_.cancel(stun_timer_);
+    stun_timer_ = dojio::k_invalid_operation_id;
+  }
+  // Closing the fd does not complete a pending io_uring recv (the ring pins the
+  // file), so cancel the permanent receive loops explicitly.
+  if (recv_op4_ != dojio::k_invalid_operation_id) {
+    ring_.cancel(recv_op4_);
+    recv_op4_ = dojio::k_invalid_operation_id;
+  }
+  if (recv_op6_ != dojio::k_invalid_operation_id) {
+    ring_.cancel(recv_op6_);
+    recv_op6_ = dojio::k_invalid_operation_id;
+  }
+  for (auto& [tx_id, probe] : outstanding_) {
+    ring_.cancel(probe.timer);
+  }
+  outstanding_.clear();
+  for (auto& [tx_id, probe] : stun_pending_) {
+    ring_.cancel(probe.timer);
+  }
+  stun_pending_.clear();
+  for (auto& [node, peer] : peers_) {
+    if (peer.probe_timer != dojio::k_invalid_operation_id) {
+      ring_.cancel(peer.probe_timer);
+      peer.probe_timer = dojio::k_invalid_operation_id;
+    }
+    if (peer.heartbeat_timer != dojio::k_invalid_operation_id) {
+      ring_.cancel(peer.heartbeat_timer);
+      peer.heartbeat_timer = dojio::k_invalid_operation_id;
+    }
+  }
+  if (fd4_) {
+    ::close(fd4_.value());
+    fd4_ = dojio::FileDescriptor{};
+  }
+  if (fd6_) {
+    ::close(fd6_.value());
+    fd6_ = dojio::FileDescriptor{};
+  }
+  on_packet_ = nullptr;
+  derp_send_ = nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Peers
+// ---------------------------------------------------------------------------
+
+void Magicsock::add_peer(NodePublic node, DiscoPublic disco) {
+  const auto it = peers_.find(node);
+  if (it != peers_.end()) {
+    it->second.disco = disco;
+    disco_index_[disco.bytes()] = node;
+    return;
+  }
+  PeerState state(resource_);
+  state.node = node;
+  state.disco = disco;
+  peers_.emplace(node, std::move(state));
+  disco_index_[disco.bytes()] = node;
+}
+
+void Magicsock::remove_peer(const NodePublic& node) {
+  const auto it = peers_.find(node);
+  if (it == peers_.end()) {
+    return;
+  }
+  if (it->second.probe_timer != dojio::k_invalid_operation_id) {
+    ring_.cancel(it->second.probe_timer);
+  }
+  if (it->second.heartbeat_timer != dojio::k_invalid_operation_id) {
+    ring_.cancel(it->second.heartbeat_timer);
+  }
+  disco_index_.erase(it->second.disco.bytes());
+  peers_.erase(it);
+}
+
+bool Magicsock::has_peer(const NodePublic& node) const { return peers_.find(node) != peers_.end(); }
+
+Magicsock::PeerState* Magicsock::find_peer(const NodePublic& peer) {
+  const auto it = peers_.find(peer);
+  return it != peers_.end() ? &it->second : nullptr;
+}
+
+const Magicsock::PeerState* Magicsock::find_peer(const NodePublic& peer) const {
+  const auto it = peers_.find(peer);
+  return it != peers_.end() ? &it->second : nullptr;
+}
+
+bool Magicsock::fresh(const PeerState& state) const noexcept {
+  return std::chrono::steady_clock::now() - state.last_pong <= options_.heartbeat_timeout;
+}
+
+PeerPathState Magicsock::peer_state(const NodePublic& peer) const {
+  const auto* state = find_peer(peer);
+  return state != nullptr ? state->state : PeerPathState::NoPath;
+}
+
+bool Magicsock::has_direct_path(const NodePublic& peer) const {
+  const auto* state = find_peer(peer);
+  return state != nullptr && state->state == PeerPathState::DirectActive && fresh(*state);
+}
+
+std::optional<IpEndpoint> Magicsock::active_endpoint(const NodePublic& peer) const {
+  const auto* state = find_peer(peer);
+  return state != nullptr ? state->active : std::nullopt;
+}
+
+std::optional<std::uint16_t> Magicsock::udp4_port() const noexcept { return port4_; }
+std::optional<std::uint16_t> Magicsock::udp6_port() const noexcept { return port6_; }
+
+PmrVector<dojio::Ipv6Endpoint> Magicsock::endpoints() const { return endpoints_; }
+
+// ---------------------------------------------------------------------------
+// UDP receive loops and dispatch
+// ---------------------------------------------------------------------------
+
+void Magicsock::recv_loop_v4() {
+  if (closed_ || !fd4_) {
+    return;
+  }
+  recv_op4_ =
+      ring_.submit(dojio::recv_from(fd4_, std::move(recv_buf4_)),
+                   [self = shared_from_this()](dojio::RingEngine&,
+                                               dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
+                     if (self->closed_) {
+                       return;
+                     }
+                     if (!result) {
+                       self->stats_.udp_recv_errors += 1U;
+                       self->recv_buf4_ = PmrVector<std::uint8_t>(static_cast<std::size_t>(k_magicsock_udp_buffer_size),
+                                                                  self->resource_);
+                       self->recv_loop_v4();
+                       return;
+                     }
+                     const auto count = static_cast<std::size_t>(result->size);
+                     self->dispatch_udp(std::span<const std::uint8_t>(result->buffer.data(), count), result->peer);
+                     // Restore the full datagram capacity: dojio uses size() as the
+                     // recv length for regular vectors, so without this the next
+                     // recv_from would truncate to this datagram's size.
+                     self->recv_buf4_ = std::move(result->buffer);
+                     self->recv_buf4_.resize(static_cast<std::size_t>(k_magicsock_udp_buffer_size));
+                     self->recv_loop_v4();
+                   });
+}
+
+void Magicsock::recv_loop_v6() {
+  if (closed_ || !fd6_) {
+    return;
+  }
+  recv_op6_ =
+      ring_.submit(dojio::recv_from(fd6_, std::move(recv_buf6_)),
+                   [self = shared_from_this()](dojio::RingEngine&,
+                                               dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
+                     if (self->closed_) {
+                       return;
+                     }
+                     if (!result) {
+                       self->stats_.udp_recv_errors += 1U;
+                       self->recv_buf6_ = PmrVector<std::uint8_t>(static_cast<std::size_t>(k_magicsock_udp_buffer_size),
+                                                                  self->resource_);
+                       self->recv_loop_v6();
+                       return;
+                     }
+                     const auto count = static_cast<std::size_t>(result->size);
+                     self->dispatch_udp(std::span<const std::uint8_t>(result->buffer.data(), count), result->peer);
+                     // See recv_loop_v4: restore the full datagram capacity.
+                     self->recv_buf6_ = std::move(result->buffer);
+                     self->recv_buf6_.resize(static_cast<std::size_t>(k_magicsock_udp_buffer_size));
+                     self->recv_loop_v6();
+                   });
+}
+
+void Magicsock::dispatch_udp(std::span<const std::uint8_t> packet, IpEndpoint source) {
+  stats_.udp_packets_received += 1U;
+  if (starts_with_disco_magic(packet)) {
+    handle_disco_udp(packet, source);
+    return;
+  }
+  if (is_stun_binding_response(packet)) {
+    handle_stun_packet(packet);
+    return;
+  }
+  const auto sport = std::holds_alternative<dojio::Ipv4Endpoint>(source) ? std::get<dojio::Ipv4Endpoint>(source).port
+                                                                         : std::get<dojio::Ipv6Endpoint>(source).port;
+  handle_data_udp(packet, source);
+}
+
+void Magicsock::handle_data_udp(std::span<const std::uint8_t> packet, IpEndpoint source) {
+  stats_.data_packets_received += 1U;
+  const auto it = endpoint_index_.find(to_v6(source));
+  if (it == endpoint_index_.end()) {
+    return; // unknown source: drop silently (like WireGuard's unknown receiver index)
+  }
+  if (on_packet_) {
+    on_packet_(it->second, PmrVector<std::uint8_t>(packet.begin(), packet.end(), resource_));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Disco
+// ---------------------------------------------------------------------------
+
+void Magicsock::handle_disco_udp(std::span<const std::uint8_t> packet, IpEndpoint source) {
+  if (packet.size() < 62U) {
+    return;
+  }
+  KeyBytes sender_bytes{};
+  std::copy(packet.begin() + 6, packet.begin() + 38, sender_bytes.begin());
+  const auto node_it = disco_index_.find(sender_bytes);
+  if (node_it == disco_index_.end()) {
+    return; // disco from an unknown peer
+  }
+  const auto envelope = decode_disco_envelope(disco_private_, DiscoPublic{sender_bytes}, packet, resource_);
+  if (!envelope) {
+    return;
+  }
+  // The packet's source is a live endpoint of the sender.
+  endpoint_index_[to_v6(source)] = node_it->second;
+  handle_disco_message(node_it->second, envelope->plaintext, source);
+}
+
+void Magicsock::handle_derp_packet(const NodePublic& peer, PmrVector<std::uint8_t> payload) {
+  if (closed_ || !starts_with_disco_magic(payload)) {
+    return;
+  }
+  const auto* state = find_peer(peer);
+  if (state == nullptr) {
+    return;
+  }
+  KeyBytes sender_bytes{};
+  std::copy(payload.begin() + 6, payload.begin() + 38, sender_bytes.begin());
+  if (DiscoPublic{sender_bytes} != state->disco) {
+    return;
+  }
+  const auto envelope = decode_disco_envelope(disco_private_, state->disco, payload, resource_);
+  if (!envelope) {
+    return;
+  }
+  handle_disco_message(peer, envelope->plaintext, std::nullopt);
+}
+
+void Magicsock::handle_disco_message(const NodePublic& peer, std::span<const std::uint8_t> plaintext,
+                                     std::optional<IpEndpoint> udp_source) {
+  if (plaintext.size() < 2U) {
+    return;
+  }
+  switch (plaintext[0]) {
+  case k_disco_ping: {
+    const auto ping = decode_disco_ping(plaintext);
+    if (ping) {
+      on_disco_ping(peer, *ping, udp_source);
+    }
+    return;
+  }
+  case k_disco_pong: {
+    const auto pong = decode_disco_pong(plaintext);
+    if (pong) {
+      on_disco_pong(peer, *pong, udp_source);
+    }
+    return;
+  }
+  case k_disco_call_me_maybe: {
+    const auto message = decode_disco_call_me_maybe(plaintext, resource_);
+    if (message) {
+      on_disco_call_me_maybe(peer, *message);
+    }
+    return;
+  }
+  default:
+    return;
+  }
+}
+
+void Magicsock::on_disco_ping(const NodePublic& peer, const DiscoPing& ping, std::optional<IpEndpoint> udp_source) {
+  stats_.disco_pings_received += 1U;
+  auto* state = find_peer(peer);
+  if (state == nullptr) {
+    return;
+  }
+  // A ping proves the sender's source endpoint reaches us: record it as a
+  // candidate and punch back if we have no direct path yet.
+  if (udp_source) {
+    const dojio::Ipv6Endpoint source6 = to_v6(*udp_source);
+    endpoint_index_[source6] = peer;
+    if (std::find(state->candidates.begin(), state->candidates.end(), source6) == state->candidates.end()) {
+      state->candidates.push_back(source6);
+    }
+    if (state->state == PeerPathState::NoPath) {
+      start_probing(peer);
+    }
+  }
+  auto buffer = acquire_send_buffer();
+  const dojio::Ipv6Endpoint reported = udp_source ? to_v6(*udp_source) : dojio::Ipv6Endpoint{};
+  const auto encoded = encode_disco_pong_into(buffer, disco_private_, state->disco, ping.tx_id, reported);
+  if (!encoded) {
+    release_send_buffer(std::move(buffer));
+    return;
+  }
+  stats_.disco_pongs_sent += 1U;
+  if (udp_source) {
+    send_udp(std::move(buffer), *udp_source);
+  } else if (derp_send_) {
+    derp_send_(peer, std::move(buffer));
+  } else {
+    release_send_buffer(std::move(buffer));
+  }
+}
+
+void Magicsock::on_disco_pong(const NodePublic& peer, const DiscoPong& pong, std::optional<IpEndpoint> udp_source) {
+  stats_.disco_pongs_received += 1U;
+  auto* state = find_peer(peer);
+  if (state == nullptr) {
+    return;
+  }
+  const auto probe_it = outstanding_.find(pong.tx_id);
+  if (probe_it != outstanding_.end()) {
+    ring_.cancel(probe_it->second.timer);
+    outstanding_.erase(probe_it);
+    // Promote on the observed source: that is the endpoint the NAT let through.
+    const IpEndpoint observed = udp_source ? *udp_source : to_ip_endpoint(pong.source);
+    if (can_reach(observed)) {
+      promote(*state, observed);
+    }
+    return;
+  }
+  // A late pong (e.g. heartbeat) still refreshes the active path.
+  if (state->state == PeerPathState::DirectActive) {
+    state->last_pong = std::chrono::steady_clock::now();
+    if (udp_source && can_reach(*udp_source)) {
+      endpoint_index_[to_v6(*udp_source)] = peer;
+      if (state->active != *udp_source) {
+        state->active = *udp_source; // NAT rebinding / endpoint roaming
+      }
+    }
+  }
+}
+
+void Magicsock::on_disco_call_me_maybe(const NodePublic& peer, const DiscoCallMeMaybe& message) {
+  stats_.call_me_maybe_received += 1U;
+  auto* state = find_peer(peer);
+  if (state == nullptr) {
+    return;
+  }
+  for (const auto& endpoint : message.endpoints) {
+    if (std::find(state->candidates.begin(), state->candidates.end(), endpoint) == state->candidates.end()) {
+      state->candidates.push_back(endpoint);
+    }
+  }
+  if (!(state->state == PeerPathState::DirectActive && fresh(*state))) {
+    start_probing(peer);
+  }
+}
+
+void Magicsock::send_call_me_maybe(const NodePublic& peer) {
+  const auto* state = find_peer(peer);
+  if (state == nullptr || !derp_send_) {
+    return;
+  }
+  auto buffer = acquire_send_buffer();
+  const auto encoded = encode_disco_call_me_maybe_into(buffer, disco_private_, state->disco, endpoints_, resource_);
+  if (!encoded) {
+    release_send_buffer(std::move(buffer));
+    return;
+  }
+  stats_.call_me_maybe_sent += 1U;
+  derp_send_(peer, std::move(buffer));
+}
+
+void Magicsock::advertise_endpoints() {
+  for (const auto& [node, state] : peers_) {
+    (void)state;
+    send_call_me_maybe(node);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Probing, promotion, heartbeat (the path state machine)
+// ---------------------------------------------------------------------------
+
+void Magicsock::start_probing(const NodePublic& peer) {
+  auto* state = find_peer(peer);
+  if (state == nullptr || closed_) {
+    return;
+  }
+  if (state->probe_timer != dojio::k_invalid_operation_id) {
+    ring_.cancel(state->probe_timer);
+    state->probe_timer = dojio::k_invalid_operation_id;
+  }
+  state->state = PeerPathState::Probing;
+  state->probe_rounds_left = options_.probe_rounds;
+  probe_round(peer);
+}
+
+void Magicsock::probe_round(const NodePublic& peer) {
+  if (closed_) {
+    return;
+  }
+  auto* state = find_peer(peer);
+  if (state == nullptr || state->state != PeerPathState::Probing || state->probe_rounds_left == 0U) {
+    return;
+  }
+  state->probe_rounds_left -= 1U;
+  std::size_t sent = 0;
+  for (const auto& candidate : state->candidates) {
+    if (sent >= k_max_probe_candidates) {
+      break;
+    }
+    const IpEndpoint target = to_ip_endpoint(candidate);
+    if (!can_reach(target)) {
+      continue;
+    }
+    send_ping(*state, candidate);
+    sent += 1U;
+  }
+  if (state->probe_rounds_left > 0U) {
+    auto self = shared_from_this();
+    state->probe_timer = ring_.submit(
+        dojio::Timer{options_.probe_interval},
+        [self, peer](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { self->probe_round(peer); });
+  }
+}
+
+void Magicsock::send_ping(PeerState& state, dojio::Ipv6Endpoint target) {
+  const DiscoTxId tx_id = random_tx_id();
+  auto buffer = acquire_send_buffer();
+  const auto encoded = encode_disco_ping_into(buffer, disco_private_, state.disco, node_public(), tx_id);
+  if (!encoded) {
+    release_send_buffer(std::move(buffer));
+    return;
+  }
+  auto self = shared_from_this();
+  ProbeEntry entry{};
+  entry.peer = state.node;
+  entry.target = target;
+  entry.timer = ring_.submit(
+      dojio::Timer{options_.probe_timeout},
+      [self, tx_id](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { self->outstanding_.erase(tx_id); });
+  outstanding_.emplace(tx_id, entry);
+  stats_.disco_pings_sent += 1U;
+  send_udp(std::move(buffer), to_ip_endpoint(target));
+}
+
+void Magicsock::promote(PeerState& state, IpEndpoint observed) {
+  state.state = PeerPathState::DirectActive;
+  state.active = observed;
+  state.last_pong = std::chrono::steady_clock::now();
+  state.demoted_at = {};
+  state.probe_rounds_left = 0U;
+  if (state.probe_timer != dojio::k_invalid_operation_id) {
+    ring_.cancel(state.probe_timer);
+    state.probe_timer = dojio::k_invalid_operation_id;
+  }
+  endpoint_index_[to_v6(observed)] = state.node;
+  if (state.heartbeat_timer == dojio::k_invalid_operation_id) {
+    auto self = shared_from_this();
+    state.heartbeat_timer =
+        ring_.submit(dojio::Timer{options_.heartbeat_interval},
+                     [self, peer = state.node](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
+                       self->heartbeat_tick(peer);
+                     });
+  }
+}
+
+void Magicsock::heartbeat_tick(const NodePublic& peer) {
+  if (closed_) {
+    return;
+  }
+  auto* state = find_peer(peer);
+  if (state == nullptr) {
+    return;
+  }
+  if (state->state == PeerPathState::DirectActive && !fresh(*state)) {
+    // Silence beyond the heartbeat timeout: demote; DERP takes the traffic.
+    state->state = PeerPathState::Degraded;
+    state->demoted_at = std::chrono::steady_clock::now();
+  } else if (state->state == PeerPathState::Degraded &&
+             std::chrono::steady_clock::now() - state->demoted_at > options_.heartbeat_timeout) {
+    // Still no pong: drop the path entirely and punch again.
+    state->state = PeerPathState::NoPath;
+    state->active.reset();
+    start_probing(peer);
+    return;
+  }
+  if (state->state == PeerPathState::DirectActive && state->active) {
+    // Heartbeat: a Disco Ping on the direct path; the Pong refreshes last_pong.
+    send_ping(*state, to_v6(*state->active));
+  }
+  auto self = shared_from_this();
+  state->heartbeat_timer = ring_.submit(
+      dojio::Timer{options_.heartbeat_interval},
+      [self, peer](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { self->heartbeat_tick(peer); });
+}
+
+// ---------------------------------------------------------------------------
+// Sending
+// ---------------------------------------------------------------------------
+
+dojio::FileDescriptor Magicsock::socket_for(const IpEndpoint& target) const {
+  if (std::holds_alternative<dojio::Ipv4Endpoint>(target)) {
+    return fd4_;
+  }
+  return fd6_;
+}
+
+bool Magicsock::can_reach(const IpEndpoint& target) const noexcept { return static_cast<bool>(socket_for(target)); }
+
+void Magicsock::send_udp(PmrVector<std::uint8_t> packet, IpEndpoint target) {
+  const dojio::FileDescriptor fd = socket_for(target);
+  if (!fd) {
+    return;
+  }
+  stats_.udp_packets_sent += 1U;
+  auto self = shared_from_this();
+  ring_.submit(dojio::send_to(fd, std::move(packet), target),
+               [self](dojio::RingEngine&, dojio::Result<dojio::SendToResult<PmrVector<std::uint8_t>>> result) {
+                 if (result) {
+                   if (!self->closed_) {
+                     self->release_send_buffer(std::move(result->buffer));
+                   }
+                 } else {
+                 }
+               });
+}
+
+void Magicsock::send_packet(const NodePublic& peer, PmrVector<std::uint8_t> payload) {
+  if (closed_) {
+    return;
+  }
+  auto* state = find_peer(peer);
+  if (state != nullptr && state->state == PeerPathState::DirectActive && fresh(*state) && state->active) {
+    // Primary path: direct UDP hole-punched endpoint.
+    stats_.direct_sends += 1U;
+    send_udp(std::move(payload), *state->active);
+    return;
+  }
+  if (options_.disable_derp_fallback) {
+    stats_.derp_fallback_dropped += 1U;
+    return;
+  }
+  stats_.derp_fallback_sends += 1U;
+  if (derp_send_) {
+    derp_send_(peer, std::move(payload));
+  }
+}
+
+PmrVector<std::uint8_t> Magicsock::acquire_send_buffer() {
+  if (!send_free_.empty()) {
+    PmrVector<std::uint8_t> buffer = std::move(send_free_.back());
+    send_free_.pop_back();
+    buffer.clear();
+    return buffer;
+  }
+  return PmrVector<std::uint8_t>(resource_);
+}
+
+void Magicsock::release_send_buffer(PmrVector<std::uint8_t> buffer) {
+  buffer.clear();
+  if (send_free_.size() < k_max_send_buffers) {
+    send_free_.push_back(std::move(buffer));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint gathering and STUN
+// ---------------------------------------------------------------------------
+
+void Magicsock::discover_local_endpoints() {
+  ifaddrs* interfaces = nullptr;
+  if (::getifaddrs(&interfaces) != 0) {
+    return;
+  }
+  for (ifaddrs* it = interfaces; it != nullptr; it = it->ifa_next) {
+    if (it->ifa_addr == nullptr) {
+      continue;
+    }
+    if (it->ifa_addr->sa_family == AF_INET && port4_) {
+      const auto* in = reinterpret_cast<const sockaddr_in*>(it->ifa_addr);
+      const std::uint32_t address = ntohl(in->sin_addr.s_addr);
+      if (address == 0U) {
+        continue;
+      }
+      add_endpoint(to_v6(dojio::Ipv4Endpoint{address, *port4_}));
+    } else if (it->ifa_addr->sa_family == AF_INET6 && port6_) {
+      const auto* in6 = reinterpret_cast<const sockaddr_in6*>(it->ifa_addr);
+      dojio::Ipv6Endpoint endpoint{};
+      endpoint.address = std::bit_cast<std::array<std::uint8_t, 16>>(in6->sin6_addr);
+      // Skip link-local addresses (fe80::/10): they need a scope id to be useful.
+      if (endpoint.address[0] == 0xFEU && (endpoint.address[1] & 0xC0U) == 0x80U) {
+        continue;
+      }
+      endpoint.port = *port6_;
+      add_endpoint(endpoint);
+    }
+  }
+  ::freeifaddrs(interfaces);
+  notify_endpoints_changed();
+}
+
+void Magicsock::add_endpoint(dojio::Ipv6Endpoint endpoint) {
+  if (std::find(endpoints_.begin(), endpoints_.end(), endpoint) != endpoints_.end()) {
+    return;
+  }
+  endpoints_.push_back(endpoint);
+}
+
+void Magicsock::notify_endpoints_changed() {
+  if (endpoints_ == advertised_) {
+    return;
+  }
+  advertised_ = endpoints_;
+  advertise_endpoints();
+}
+
+void Magicsock::stun_round() {
+  if (closed_) {
+    return;
+  }
+  for (const auto& server : stun_servers_) {
+    const auto request = make_stun_binding_request();
+    // The encoded request moves straight into the send operation; its buffer is
+    // recycled into the free list when the send completes.
+    auto buffer = encode_stun_binding_request(request, "tailpeer", resource_);
+    StunProbe probe{};
+    probe.server = server;
+    auto self = shared_from_this();
+    probe.timer = ring_.submit(dojio::Timer{options_.stun_timeout},
+                               [self, tx_id = request.tx_id](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
+                                 self->stun_pending_.erase(tx_id);
+                               });
+    stun_pending_.emplace(request.tx_id, probe);
+    stats_.stun_requests_sent += 1U;
+    send_udp(std::move(buffer), server);
+  }
+  auto self = shared_from_this();
+  stun_timer_ = ring_.submit(dojio::Timer{options_.stun_interval},
+                             [self](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { self->stun_round(); });
+}
+
+void Magicsock::handle_stun_packet(std::span<const std::uint8_t> packet) {
+  StunTxId tx_id{};
+  std::copy(packet.begin() + 8, packet.begin() + 20, tx_id.begin());
+  const auto it = stun_pending_.find(tx_id);
+  if (it == stun_pending_.end()) {
+    return;
+  }
+  ring_.cancel(it->second.timer);
+  stun_pending_.erase(it);
+  const auto mapped = parse_stun_binding_response(packet, tx_id);
+  if (!mapped) {
+    return;
+  }
+  stats_.stun_responses += 1U;
+  if (mapped->is_ipv6) {
+    add_endpoint(mapped->ipv6);
+  } else {
+    add_endpoint(to_v6(mapped->ipv4));
+  }
+  notify_endpoints_changed();
+}
+
+} // namespace tailpeer

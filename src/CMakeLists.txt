@@ -83,6 +83,7 @@ set(TAILPEER_SOURCES
   tailpeer/filter.cpp
   tailpeer/key.cpp
   tailpeer/key_set.cpp
+  tailpeer/magicsock.cpp
   tailpeer/meow.cpp
   tailpeer/stun.cpp
   tailpeer/tunnel.cpp
@@ -127,6 +128,7 @@ if(TAILPEER_BUILD_TESTS)
       tests/test_filter.cpp
       tests/test_tunnel.cpp
       tests/test_service_files.cpp
+      tests/test_magicsock.cpp
     LIBS tailpeer fmt::fmt
   )
 endif()
@@ -151,6 +153,14 @@ if(TAILPEER_BUILD_DEMOS)
   )
   tailpeer_add_demo(tailpeer_cli
     SOURCES demos/tailpeer_cli.cpp
+    LIBS tailpeer fmt::fmt
+  )
+  tailpeer_add_demo(listen_connect_server
+    SOURCES demos/listen_connect_server.cpp
+    LIBS tailpeer fmt::fmt
+  )
+  tailpeer_add_demo(listen_connect_client
+    SOURCES demos/listen_connect_client.cpp
     LIBS tailpeer fmt::fmt
   )
   set_target_properties(tailpeer_cli PROPERTIES OUTPUT_NAME tailpeer)

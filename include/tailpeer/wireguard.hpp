@@ -2,12 +2,13 @@
 
 #include <array>
 #include <cstdint>
+#include <memory_resource>
 #include <optional>
 #include <span>
-#include <vector>
 
 #include <tailpeer/error.hpp>
 #include <tailpeer/key.hpp>
+#include <tailpeer/pmr.hpp>
 
 namespace tailpeer {
 
@@ -51,13 +52,15 @@ public:
   [[nodiscard]] const NodePublic& peer_public() const noexcept { return peer_public_; }
 
   /// Initiator: builds a 148-byte handshake initiation.
-  [[nodiscard]] Result<std::vector<std::uint8_t>> create_initiation();
+  [[nodiscard]] Result<PmrVector<std::uint8_t>> create_initiation(
+      std::pmr::memory_resource* resource = default_resource());
 
   /// Responder: consumes an initiation and derives the response.
   [[nodiscard]] Result<void> consume_initiation(std::span<const std::uint8_t> message);
 
   /// Responder: builds a 92-byte handshake response.
-  [[nodiscard]] Result<std::vector<std::uint8_t>> create_response();
+  [[nodiscard]] Result<PmrVector<std::uint8_t>> create_response(
+      std::pmr::memory_resource* resource = default_resource());
 
   /// Initiator: consumes the response and derives transport keys.
   [[nodiscard]] Result<void> consume_response(std::span<const std::uint8_t> message);
@@ -86,13 +89,14 @@ private:
 };
 
 /// Encrypts a plaintext packet into a WireGuard Type 4 transport message.
-[[nodiscard]] Result<std::vector<std::uint8_t>> wireguard_encrypt(const WgKey& key, std::uint32_t receiver_index,
-                                                                  std::uint64_t counter,
-                                                                  std::span<const std::uint8_t> plaintext);
+[[nodiscard]] Result<PmrVector<std::uint8_t>> wireguard_encrypt(
+    const WgKey& key, std::uint32_t receiver_index, std::uint64_t counter, std::span<const std::uint8_t> plaintext,
+    std::pmr::memory_resource* resource = default_resource());
 
 /// Decrypts a WireGuard Type 4 transport message. Returns the plaintext.
-[[nodiscard]] Result<std::vector<std::uint8_t>> wireguard_decrypt(const WgKey& key, std::uint64_t counter,
-                                                                  std::span<const std::uint8_t> packet);
+[[nodiscard]] Result<PmrVector<std::uint8_t>> wireguard_decrypt(
+    const WgKey& key, std::uint64_t counter, std::span<const std::uint8_t> packet,
+    std::pmr::memory_resource* resource = default_resource());
 
 /// Constant-time MAC1 for a handshake message prefix.
 [[nodiscard]] std::array<std::uint8_t, 16> wireguard_mac1(const NodePublic& peer_static,

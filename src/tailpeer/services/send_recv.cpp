@@ -4,7 +4,6 @@
 #include <chrono>
 #include <memory>
 #include <utility>
-#include <vector>
 
 #include <dojio/operations.hpp>
 
@@ -16,14 +15,15 @@ using StreamPtr = std::shared_ptr<TcpStream>;
 } // namespace
 
 void send_stream_impl(dojio::RingEngine& ring, SendOptions options,
-                      std::function<void(dojio::RingEngine&, Result<TransferStats>)> callback) {
-  auto client_result = Client::create(ring, options.client);
+                      std::function<void(dojio::RingEngine&, Result<TransferStats>)> callback,
+                      std::pmr::memory_resource* resource) {
+  auto client_result = Client::create(ring, options.client, resource);
   if (!client_result) {
     callback(ring, tl::unexpected(client_result.error()));
     return;
   }
   auto client = std::shared_ptr<Client>(std::move(*client_result));
-  client->dial_tcp_port(options.port, [client, options, callback = std::move(callback)](
+  client->dial_tcp_port(options.port, [client, options, callback = std::move(callback), resource](
                                          dojio::RingEngine& r, Result<TcpStream> stream_result) mutable {
     if (!stream_result) {
       callback(r, tl::unexpected(stream_result.error()));
@@ -32,12 +32,12 @@ void send_stream_impl(dojio::RingEngine& ring, SendOptions options,
     auto stream = std::make_shared<TcpStream>(std::move(*stream_result));
     auto stats = std::make_shared<TransferStats>();
     auto read_next = std::make_shared<std::function<void()>>();
-    *read_next = [client, options, callback, stream, stats, read_next]() {
-      auto buffer = std::vector<std::byte>(64U * 1024U);
+    *read_next = [client, options, callback, stream, stats, read_next, resource]() {
+      auto buffer = PmrVector<std::byte>(64U * 1024U, resource);
       client->ring().submit(
           dojio::read(options.input_fd, std::move(buffer)),
           [client, options, callback, stream, stats, read_next](
-              dojio::RingEngine& read_ring, dojio::Result<dojio::ReadResult<std::vector<std::byte>>> result) {
+              dojio::RingEngine& read_ring, dojio::Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
             if (!result) {
               callback(read_ring, tl::unexpected(make_error(ErrorOpcode::IoFailure, "send read failed")));
               return;
@@ -60,7 +60,7 @@ void send_stream_impl(dojio::RingEngine& ring, SendOptions options,
             data.resize(static_cast<std::size_t>(result->size));
             stats->bytes += result->size;
             stream->write(std::move(data), [read_next](dojio::RingEngine&,
-                                                       Result<dojio::WriteResult<std::vector<std::byte>>> wr) {
+                                                       Result<dojio::WriteResult<PmrVector<std::byte>>> wr) {
               if (!wr) {
                 return;
               }
@@ -74,8 +74,9 @@ void send_stream_impl(dojio::RingEngine& ring, SendOptions options,
 
 void recv_stream_impl(dojio::RingEngine& ring, RecvOptions options,
                       std::function<void(dojio::RingEngine&, Result<Addr>)> on_listening,
-                      std::function<void(dojio::RingEngine&, Result<TransferStats>)> callback) {
-  auto server_result = Server::create(ring, options.server);
+                      std::function<void(dojio::RingEngine&, Result<TransferStats>)> callback,
+                      std::pmr::memory_resource* resource) {
+  auto server_result = Server::create(ring, options.server, resource);
   if (!server_result) {
     callback(ring, tl::unexpected(server_result.error()));
     return;
@@ -84,16 +85,16 @@ void recv_stream_impl(dojio::RingEngine& ring, RecvOptions options,
   auto stats = std::make_shared<TransferStats>();
   auto finished = std::make_shared<bool>(false);
 
-  server->set_on_tcp([server, options, stats, finished, callback](dojio::RingEngine&, std::uint16_t,
-                                                                 TcpStream stream) {
+  server->set_on_tcp([server, options, stats, finished, callback, resource](dojio::RingEngine&, std::uint16_t,
+                                                                            TcpStream stream) {
     auto stream_state = std::make_shared<TcpStream>(std::move(stream));
     auto read_next = std::make_shared<std::function<void()>>();
-    *read_next = [server, options, stats, finished, callback, stream_state, read_next]() {
-      auto buffer = std::vector<std::byte>(64U * 1024U);
+    *read_next = [server, options, stats, finished, callback, stream_state, read_next, resource]() {
+      auto buffer = PmrVector<std::byte>(64U * 1024U, resource);
       stream_state->read(
           std::move(buffer),
           [server, options, stats, finished, callback, stream_state, read_next](
-              dojio::RingEngine& read_ring, Result<dojio::ReadResult<std::vector<std::byte>>> result) {
+              dojio::RingEngine& read_ring, Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
             if (!result) {
               if (!*finished) {
                 *finished = true;
@@ -114,7 +115,7 @@ void recv_stream_impl(dojio::RingEngine& ring, RecvOptions options,
             stats->bytes += result->size;
             server->ring().submit(
                 dojio::write(options.output_fd, std::move(data)),
-                [read_next](dojio::RingEngine&, dojio::Result<dojio::WriteResult<std::vector<std::byte>>> wr) {
+                [read_next](dojio::RingEngine&, dojio::Result<dojio::WriteResult<PmrVector<std::byte>>> wr) {
                   if (!wr) {
                     return;
                   }

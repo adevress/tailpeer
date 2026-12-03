@@ -1,7 +1,6 @@
 #include "base64url.hpp"
 
 #include <array>
-#include <vector>
 
 namespace tailpeer::base64url {
 namespace {
@@ -50,11 +49,11 @@ std::string encode(std::span<const std::uint8_t> data) {
   return out;
 }
 
-Result<std::vector<std::uint8_t>> decode(std::string_view text) {
+Result<PmrVector<std::uint8_t>> decode(std::string_view text, std::pmr::memory_resource* resource) {
   if (text.size() % 4U == 1U) {
     return tl::unexpected(make_error(ErrorOpcode::InvalidAddress, "invalid base64url length"));
   }
-  std::vector<std::uint8_t> out;
+  PmrVector<std::uint8_t> out(resource);
   out.reserve((text.size() / 4U) * 3U + 2U);
   std::uint32_t accumulator = 0;
   std::uint32_t bits = 0;

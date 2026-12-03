@@ -10,7 +10,7 @@ constexpr std::uint8_t k_next_header_udp = 17;
 constexpr std::uint8_t k_next_header_ipv6 = 41;
 constexpr std::uint8_t k_next_header_fragment = 44;
 
-bool port_in_ranges(std::uint16_t port, const std::vector<PortRange>& ranges) {
+bool port_in_ranges(std::uint16_t port, std::span<const PortRange> ranges) {
   for (const auto& range : ranges) {
     if (port >= range.first && port <= range.last) {
       return true;

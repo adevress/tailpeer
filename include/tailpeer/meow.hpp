@@ -2,10 +2,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory_resource>
 #include <span>
-#include <vector>
 
 #include <tailpeer/key.hpp>
+#include <tailpeer/pmr.hpp>
 
 namespace tailpeer {
 
@@ -22,10 +23,11 @@ inline constexpr std::size_t k_meowed_size = 5;
 [[nodiscard]] bool is_meowed_packet(std::span<const std::uint8_t> packet) noexcept;
 
 /// Encodes a 69-byte client MeowPing.
-[[nodiscard]] std::vector<std::uint8_t> encode_meow_ping(const NodePublic& node, const DiscoPublic& disco);
+[[nodiscard]] PmrVector<std::uint8_t> encode_meow_ping(const NodePublic& node, const DiscoPublic& disco,
+                                                       std::pmr::memory_resource* resource = default_resource());
 
 /// Encodes a 5-byte server Meowed packet.
-[[nodiscard]] std::vector<std::uint8_t> encode_meowed();
+[[nodiscard]] PmrVector<std::uint8_t> encode_meowed(std::pmr::memory_resource* resource = default_resource());
 
 struct MeowPing {
   NodePublic node_public{};

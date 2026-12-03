@@ -18,14 +18,14 @@ using Hash = std::array<std::uint8_t, 32>;
 using ChainKey = std::array<std::uint8_t, 32>;
 using SymmetricKey = std::array<std::uint8_t, 32>;
 
-void put_u32_le(std::vector<std::uint8_t>& out, std::uint32_t value) {
+void put_u32_le(PmrVector<std::uint8_t>& out, std::uint32_t value) {
   out.push_back(static_cast<std::uint8_t>(value & 0xffU));
   out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xffU));
   out.push_back(static_cast<std::uint8_t>((value >> 16U) & 0xffU));
   out.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xffU));
 }
 
-void put_u64_le(std::vector<std::uint8_t>& out, std::uint64_t value) {
+void put_u64_le(PmrVector<std::uint8_t>& out, std::uint64_t value) {
   for (std::uint32_t i = 0; i < 8U; i += 1U) {
     out.push_back(static_cast<std::uint8_t>((value >> (8U * i)) & 0xffU));
   }
@@ -52,15 +52,17 @@ Hash hash_bytes(std::span<const std::uint8_t> data) {
 }
 
 Hash hash_concat(std::span<const std::uint8_t> first, std::span<const std::uint8_t> second) {
-  std::vector<std::uint8_t> buffer;
-  buffer.reserve(first.size() + second.size());
-  buffer.insert(buffer.end(), first.begin(), first.end());
-  buffer.insert(buffer.end(), second.begin(), second.end());
-  return hash_bytes(buffer);
+  // Stream both spans through one BLAKE2s state instead of allocating a
+  // concatenation buffer.
+  crypto::detail::Blake2sState state;
+  state.update(first);
+  state.update(second);
+  return Hash{state.final()};
 }
 
-std::pair<ChainKey, SymmetricKey> kdf2(ChainKey chain_key, std::span<const std::uint8_t> input) {
-  const auto out = crypto::hkdf_blake2s(chain_key, input, 64);
+std::pair<ChainKey, SymmetricKey> kdf2(ChainKey chain_key, std::span<const std::uint8_t> input,
+                                        std::pmr::memory_resource* resource = default_resource()) {
+  const auto out = crypto::hkdf_blake2s(chain_key, input, 64, resource);
   ChainKey next{};
   SymmetricKey key{};
   std::copy(out.begin(), out.begin() + 32, next.begin());
@@ -74,8 +76,9 @@ struct Kdf3Result {
   SymmetricKey key{};
 };
 
-Kdf3Result kdf3(ChainKey chain_key, std::span<const std::uint8_t> input) {
-  const auto out = crypto::hkdf_blake2s(chain_key, input, 96);
+Kdf3Result kdf3(ChainKey chain_key, std::span<const std::uint8_t> input,
+                std::pmr::memory_resource* resource = default_resource()) {
+  const auto out = crypto::hkdf_blake2s(chain_key, input, 96, resource);
   Kdf3Result result;
   std::copy(out.begin(), out.begin() + 32, result.chain_key.begin());
   std::copy(out.begin() + 32, out.begin() + 64, result.tau.begin());
@@ -92,11 +95,9 @@ std::array<std::uint8_t, 12> make_nonce(std::uint64_t counter) {
 }
 
 std::array<std::uint8_t, 16> mac1_for(const NodePublic& peer_static, std::span<const std::uint8_t> prefix) {
-  std::vector<std::uint8_t> key_input;
-  key_input.reserve(k_mac1_label.size() + 32);
-  key_input.insert(key_input.end(), k_mac1_label.begin(), k_mac1_label.end());
-  key_input.insert(key_input.end(), peer_static.raw().begin(), peer_static.raw().end());
-  const auto key = crypto::blake2s_digest(key_input);
+  const auto key = hash_concat(
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(k_mac1_label.data()), k_mac1_label.size()),
+      peer_static.raw());
   const auto mac = crypto::blake2s_keyed_digest(key, prefix);
   std::array<std::uint8_t, 16> result{};
   std::copy(mac.begin(), mac.begin() + 16, result.begin());
@@ -170,7 +171,7 @@ Result<WireGuardHandshake> WireGuardHandshake::create_responder(const NodePrivat
   return handshake;
 }
 
-Result<std::vector<std::uint8_t>> WireGuardHandshake::create_initiation() {
+Result<PmrVector<std::uint8_t>> WireGuardHandshake::create_initiation(std::pmr::memory_resource* resource) {
   if (role_ != Role::Initiator) {
     return tl::unexpected(wg_error("not an initiator"));
   }
@@ -180,30 +181,30 @@ Result<std::vector<std::uint8_t>> WireGuardHandshake::create_initiation() {
   crypto::random_bytes(ephemeral_private_);
   ephemeral_public_ = crypto::x25519_public(ephemeral_private_);
 
-  auto [next_chain, key] = kdf2(chain_key_, ephemeral_public_);
+  auto [next_chain, key] = kdf2(chain_key_, ephemeral_public_, resource);
   chain_key_ = next_chain;
   hash_ = hash_concat(hash_, ephemeral_public_);
 
   const auto es = crypto::x25519_shared(ephemeral_private_, peer_static_.raw());
-  auto [chain_after_es, key_after_es] = kdf2(chain_key_, es);
+  auto [chain_after_es, key_after_es] = kdf2(chain_key_, es, resource);
   chain_key_ = chain_after_es;
   key = key_after_es;
 
   const auto static_public_key = local_private_.public_key();
   const auto static_public = static_public_key.raw();
-  const auto encrypted_static = crypto::chacha20poly1305_encrypt(key, make_nonce(0), static_public, hash_);
+  const auto encrypted_static = crypto::chacha20poly1305_encrypt(key, make_nonce(0), static_public, hash_, resource);
   hash_ = hash_concat(hash_, encrypted_static);
 
   const auto ss = crypto::x25519_shared(local_private_.bytes(), peer_static_.raw());
-  auto [chain_after_ss, key_after_ss] = kdf2(chain_key_, ss);
+  auto [chain_after_ss, key_after_ss] = kdf2(chain_key_, ss, resource);
   chain_key_ = chain_after_ss;
   key = key_after_ss;
 
   const auto timestamp = make_timestamp();
-  const auto encrypted_timestamp = crypto::chacha20poly1305_encrypt(key, make_nonce(0), timestamp, hash_);
+  const auto encrypted_timestamp = crypto::chacha20poly1305_encrypt(key, make_nonce(0), timestamp, hash_, resource);
   hash_ = hash_concat(hash_, encrypted_timestamp);
 
-  std::vector<std::uint8_t> message;
+  PmrVector<std::uint8_t> message(resource);
   message.reserve(k_wg_initiation_size);
   put_u32_le(message, 1U);
   put_u32_le(message, local_index_);
@@ -276,7 +277,7 @@ Result<void> WireGuardHandshake::consume_initiation(std::span<const std::uint8_t
   return {};
 }
 
-Result<std::vector<std::uint8_t>> WireGuardHandshake::create_response() {
+Result<PmrVector<std::uint8_t>> WireGuardHandshake::create_response(std::pmr::memory_resource* resource) {
   if (role_ != Role::Responder) {
     return tl::unexpected(wg_error("not a responder"));
   }
@@ -284,28 +285,28 @@ Result<std::vector<std::uint8_t>> WireGuardHandshake::create_response() {
   ephemeral_public_ = crypto::x25519_public(ephemeral_private_);
   hash_ = hash_concat(hash_, ephemeral_public_);
 
-  auto [next_chain, key] = kdf2(chain_key_, ephemeral_public_);
+  auto [next_chain, key] = kdf2(chain_key_, ephemeral_public_, resource);
   chain_key_ = next_chain;
 
   const auto ee = crypto::x25519_shared(ephemeral_private_, remote_ephemeral_);
-  auto [chain_after_ee, key_after_ee] = kdf2(chain_key_, ee);
+  auto [chain_after_ee, key_after_ee] = kdf2(chain_key_, ee, resource);
   chain_key_ = chain_after_ee;
   key = key_after_ee;
 
   const auto se = crypto::x25519_shared(ephemeral_private_, peer_static_.raw());
-  auto [chain_after_se, key_after_se] = kdf2(chain_key_, se);
+  auto [chain_after_se, key_after_se] = kdf2(chain_key_, se, resource);
   chain_key_ = chain_after_se;
   key = key_after_se;
 
-  auto kdf = kdf3(chain_key_, preshared_key_.raw());
+  auto kdf = kdf3(chain_key_, preshared_key_.raw(), resource);
   chain_key_ = kdf.chain_key;
   hash_ = hash_concat(hash_, kdf.tau);
   key = kdf.key;
 
-  const auto encrypted_empty = crypto::chacha20poly1305_encrypt(key, make_nonce(0), {}, hash_);
+  const auto encrypted_empty = crypto::chacha20poly1305_encrypt(key, make_nonce(0), {}, hash_, resource);
   hash_ = hash_concat(hash_, encrypted_empty);
 
-  std::vector<std::uint8_t> message;
+  PmrVector<std::uint8_t> message(resource);
   message.reserve(k_wg_response_size);
   put_u32_le(message, 2U);
   put_u32_le(message, local_index_);
@@ -388,20 +389,22 @@ Result<WireGuardTransportKeys> WireGuardHandshake::transport_keys() const {
   return keys;
 }
 
-Result<std::vector<std::uint8_t>> wireguard_encrypt(const WgKey& key, std::uint32_t receiver_index,
-                                                    std::uint64_t counter, std::span<const std::uint8_t> plaintext) {
-  std::vector<std::uint8_t> packet;
+Result<PmrVector<std::uint8_t>> wireguard_encrypt(const WgKey& key, std::uint32_t receiver_index,
+                                                  std::uint64_t counter, std::span<const std::uint8_t> plaintext,
+                                                  std::pmr::memory_resource* resource) {
+  PmrVector<std::uint8_t> packet(resource);
   packet.reserve(k_wg_transport_header_size + plaintext.size() + k_wg_tag_size);
   put_u32_le(packet, 4U);
   put_u32_le(packet, receiver_index);
   put_u64_le(packet, counter);
-  const auto ciphertext = crypto::chacha20poly1305_encrypt(key, make_nonce(counter), plaintext, {});
+  const auto ciphertext = crypto::chacha20poly1305_encrypt(key, make_nonce(counter), plaintext, {}, resource);
   packet.insert(packet.end(), ciphertext.begin(), ciphertext.end());
   return packet;
 }
 
-Result<std::vector<std::uint8_t>> wireguard_decrypt(const WgKey& key, std::uint64_t counter,
-                                                    std::span<const std::uint8_t> packet) {
+Result<PmrVector<std::uint8_t>> wireguard_decrypt(const WgKey& key, std::uint64_t counter,
+                                                  std::span<const std::uint8_t> packet,
+                                                  std::pmr::memory_resource* resource) {
   if (packet.size() < k_wg_transport_header_size + k_wg_tag_size) {
     return tl::unexpected(make_error(ErrorOpcode::WireGuardHandshake, "transport packet too short"));
   }
@@ -412,7 +415,8 @@ Result<std::vector<std::uint8_t>> wireguard_decrypt(const WgKey& key, std::uint6
   if (packet_counter != counter) {
     return tl::unexpected(make_error(ErrorOpcode::WireGuardHandshake, "transport counter mismatch"));
   }
-  return crypto::chacha20poly1305_decrypt(key, make_nonce(counter), packet.subspan(k_wg_transport_header_size), {});
+  return crypto::chacha20poly1305_decrypt(key, make_nonce(counter), packet.subspan(k_wg_transport_header_size), {},
+                                          resource);
 }
 
 } // namespace tailpeer

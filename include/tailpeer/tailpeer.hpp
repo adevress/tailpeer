@@ -11,6 +11,7 @@
 #include <tailpeer/key_set.hpp>
 #include <tailpeer/meow.hpp>
 #include <tailpeer/netstack.hpp>
+#include <tailpeer/pmr.hpp>
 #include <tailpeer/server.hpp>
 #include <tailpeer/services/files.hpp>
 #include <tailpeer/services/send_recv.hpp>

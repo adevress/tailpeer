@@ -149,7 +149,7 @@ Result<std::string> Reader::text() {
   return out;
 }
 
-Result<std::vector<std::uint8_t>> Reader::bytes() {
+Result<PmrVector<std::uint8_t>> Reader::bytes(std::pmr::memory_resource* resource) {
   std::uint8_t major = 0;
   const auto length = head(major);
   if (!length) {
@@ -161,8 +161,8 @@ Result<std::vector<std::uint8_t>> Reader::bytes() {
   if (data_.size() - pos_ < *length) {
     return tl::unexpected(cbor_error("truncated CBOR byte string"));
   }
-  std::vector<std::uint8_t> out(data_.begin() + static_cast<std::ptrdiff_t>(pos_),
-                                data_.begin() + static_cast<std::ptrdiff_t>(pos_ + *length));
+  PmrVector<std::uint8_t> out(data_.begin() + static_cast<std::ptrdiff_t>(pos_),
+                              data_.begin() + static_cast<std::ptrdiff_t>(pos_ + *length), resource);
   pos_ += static_cast<std::size_t>(*length);
   return out;
 }

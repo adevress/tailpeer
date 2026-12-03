@@ -21,7 +21,7 @@ void ensure_sodium() {
   });
 }
 
-Result<std::vector<std::uint8_t>> crypto_failure(std::string_view message) {
+Result<PmrVector<std::uint8_t>> crypto_failure(std::string_view message) {
   return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, std::string(message)));
 }
 
@@ -73,16 +73,19 @@ Digest32 hmac_blake2s(std::span<const std::uint8_t> key, std::span<const std::ui
   return Digest32{digest};
 }
 
-std::vector<std::uint8_t> hkdf_blake2s(std::span<const std::uint8_t> chain_key,
-                                      std::span<const std::uint8_t> input, std::size_t output_size) {
+PmrVector<std::uint8_t> hkdf_blake2s(std::span<const std::uint8_t> chain_key,
+                                    std::span<const std::uint8_t> input, std::size_t output_size,
+                                    std::pmr::memory_resource* resource) {
   const Digest32 prk = hmac_blake2s(chain_key, input);
-  std::vector<std::uint8_t> out;
+  PmrVector<std::uint8_t> out(resource);
   out.reserve(output_size);
+  // Reused across iterations so the HKDF loop allocates only `out`.
+  PmrVector<std::uint8_t> block(resource);
+  block.reserve(32U + input.size() + 1U);
   Digest32 previous{};
   std::uint8_t counter = 1;
   while (out.size() < output_size) {
-    std::vector<std::uint8_t> block;
-    block.reserve(previous.size() + input.size() + 1);
+    block.clear();
     block.insert(block.end(), previous.begin(), previous.end());
     block.insert(block.end(), input.begin(), input.end());
     block.push_back(counter);
@@ -95,12 +98,13 @@ std::vector<std::uint8_t> hkdf_blake2s(std::span<const std::uint8_t> chain_key,
   return out;
 }
 
-std::vector<std::uint8_t> chacha20poly1305_encrypt(std::span<const std::uint8_t> key,
-                                                   std::span<const std::uint8_t> nonce,
-                                                   std::span<const std::uint8_t> plaintext,
-                                                   std::span<const std::uint8_t> aad) {
+PmrVector<std::uint8_t> chacha20poly1305_encrypt(std::span<const std::uint8_t> key,
+                                                 std::span<const std::uint8_t> nonce,
+                                                 std::span<const std::uint8_t> plaintext,
+                                                 std::span<const std::uint8_t> aad,
+                                                 std::pmr::memory_resource* resource) {
   ensure_sodium();
-  std::vector<std::uint8_t> out(plaintext.size() + crypto_aead_chacha20poly1305_ietf_ABYTES);
+  PmrVector<std::uint8_t> out(plaintext.size() + crypto_aead_chacha20poly1305_ietf_ABYTES, resource);
   unsigned long long out_len = 0;
   crypto_aead_chacha20poly1305_ietf_encrypt(out.data(), &out_len, plaintext.data(), plaintext.size(),
                                             aad.data(), aad.size(), nullptr, nonce.data(), key.data());
@@ -108,15 +112,16 @@ std::vector<std::uint8_t> chacha20poly1305_encrypt(std::span<const std::uint8_t>
   return out;
 }
 
-Result<std::vector<std::uint8_t>> chacha20poly1305_decrypt(std::span<const std::uint8_t> key,
-                                                           std::span<const std::uint8_t> nonce,
-                                                           std::span<const std::uint8_t> ciphertext,
-                                                           std::span<const std::uint8_t> aad) {
+Result<PmrVector<std::uint8_t>> chacha20poly1305_decrypt(std::span<const std::uint8_t> key,
+                                                         std::span<const std::uint8_t> nonce,
+                                                         std::span<const std::uint8_t> ciphertext,
+                                                         std::span<const std::uint8_t> aad,
+                                                         std::pmr::memory_resource* resource) {
   ensure_sodium();
   if (ciphertext.size() < crypto_aead_chacha20poly1305_ietf_ABYTES) {
     return crypto_failure("chacha20poly1305 ciphertext too short");
   }
-  std::vector<std::uint8_t> out(ciphertext.size() - crypto_aead_chacha20poly1305_ietf_ABYTES);
+  PmrVector<std::uint8_t> out(ciphertext.size() - crypto_aead_chacha20poly1305_ietf_ABYTES, resource);
   unsigned long long out_len = 0;
   const int rc = crypto_aead_chacha20poly1305_ietf_decrypt(out.data(), &out_len, nullptr, ciphertext.data(),
                                                            ciphertext.size(), aad.data(), aad.size(),
@@ -128,12 +133,13 @@ Result<std::vector<std::uint8_t>> chacha20poly1305_decrypt(std::span<const std::
   return out;
 }
 
-std::vector<std::uint8_t> crypto_box_encrypt(std::span<const std::uint8_t> plaintext,
-                                             std::span<const std::uint8_t> nonce,
-                                             std::span<const std::uint8_t> recipient_public,
-                                             std::span<const std::uint8_t> sender_private) {
+PmrVector<std::uint8_t> crypto_box_encrypt(std::span<const std::uint8_t> plaintext,
+                                           std::span<const std::uint8_t> nonce,
+                                           std::span<const std::uint8_t> recipient_public,
+                                           std::span<const std::uint8_t> sender_private,
+                                           std::pmr::memory_resource* resource) {
   ensure_sodium();
-  std::vector<std::uint8_t> out(plaintext.size() + crypto_box_MACBYTES);
+  PmrVector<std::uint8_t> out(plaintext.size() + crypto_box_MACBYTES, resource);
   if (crypto_box_easy(out.data(), plaintext.data(), plaintext.size(), nonce.data(), recipient_public.data(),
                       sender_private.data()) != 0) {
     out.clear();
@@ -141,15 +147,16 @@ std::vector<std::uint8_t> crypto_box_encrypt(std::span<const std::uint8_t> plain
   return out;
 }
 
-Result<std::vector<std::uint8_t>> crypto_box_decrypt(std::span<const std::uint8_t> ciphertext,
-                                                     std::span<const std::uint8_t> nonce,
-                                                     std::span<const std::uint8_t> sender_public,
-                                                     std::span<const std::uint8_t> recipient_private) {
+Result<PmrVector<std::uint8_t>> crypto_box_decrypt(std::span<const std::uint8_t> ciphertext,
+                                                   std::span<const std::uint8_t> nonce,
+                                                   std::span<const std::uint8_t> sender_public,
+                                                   std::span<const std::uint8_t> recipient_private,
+                                                   std::pmr::memory_resource* resource) {
   ensure_sodium();
   if (ciphertext.size() < crypto_box_MACBYTES) {
     return crypto_failure("crypto_box ciphertext too short");
   }
-  std::vector<std::uint8_t> out(ciphertext.size() - crypto_box_MACBYTES);
+  PmrVector<std::uint8_t> out(ciphertext.size() - crypto_box_MACBYTES, resource);
   if (crypto_box_open_easy(out.data(), ciphertext.data(), ciphertext.size(), nonce.data(), sender_public.data(),
                            recipient_private.data()) != 0) {
     return crypto_failure("crypto_box authentication failed");

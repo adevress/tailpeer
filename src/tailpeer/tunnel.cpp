@@ -34,14 +34,7 @@ TailpeerError from_dojio(const dojio::ErrorCode& error, std::string_view context
   return make_error(ErrorOpcode::IoFailure, std::move(message));
 }
 
-void put_u16(std::vector<std::uint8_t>& out, std::uint16_t value) {
-  out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>(value & 0xFFU));
-}
-
-void put_u32(std::vector<std::uint8_t>& out, std::uint32_t value) {
-  out.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>((value >> 16U) & 0xFFU));
+void put_u16(PmrVector<std::uint8_t>& out, std::uint16_t value) {
   out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
   out.push_back(static_cast<std::uint8_t>(value & 0xFFU));
 }
@@ -52,10 +45,8 @@ std::uint16_t read_u16(std::span<const std::uint8_t> data, std::size_t offset) {
 }
 
 std::uint32_t read_u32(std::span<const std::uint8_t> data, std::size_t offset) {
-  return (static_cast<std::uint32_t>(data[offset]) << 24U) |
-         (static_cast<std::uint32_t>(data[offset + 1U]) << 16U) |
-         (static_cast<std::uint32_t>(data[offset + 2U]) << 8U) |
-         static_cast<std::uint32_t>(data[offset + 3U]);
+  return (static_cast<std::uint32_t>(data[offset]) << 24U) | (static_cast<std::uint32_t>(data[offset + 1U]) << 16U) |
+         (static_cast<std::uint32_t>(data[offset + 2U]) << 8U) | static_cast<std::uint32_t>(data[offset + 3U]);
 }
 
 std::array<std::uint8_t, 12> make_nonce(std::uint64_t counter) {
@@ -66,25 +57,31 @@ std::array<std::uint8_t, 12> make_nonce(std::uint64_t counter) {
   return nonce;
 }
 
-std::vector<std::byte> to_bytes(std::span<const std::uint8_t> bytes) {
-  std::vector<std::byte> out(bytes.size());
-  std::memcpy(out.data(), bytes.data(), bytes.size());
-  return out;
-}
-
 } // namespace
 
-std::vector<std::uint8_t> encode_tunnel_frame(const TunnelFrame& frame) {
-  std::vector<std::uint8_t> out;
-  out.reserve(9U + frame.payload.size());
-  out.push_back(static_cast<std::uint8_t>(frame.type));
-  put_u32(out, frame.id);
-  put_u32(out, static_cast<std::uint32_t>(frame.payload.size()));
-  out.insert(out.end(), frame.payload.begin(), frame.payload.end());
+PmrVector<std::uint8_t> encode_tunnel_frame(TunnelFrameType type, std::uint32_t id,
+                                            std::span<const std::uint8_t> payload,
+                                            std::pmr::memory_resource* resource) {
+  // resize() performs the single allocation; the header and payload are then
+  // written in place, so the frame is built with exactly one allocation.
+  PmrVector<std::uint8_t> out(9U + payload.size(), resource);
+  out[0] = static_cast<std::uint8_t>(type);
+  const std::uint32_t length = static_cast<std::uint32_t>(payload.size());
+  out[1] = static_cast<std::uint8_t>((id >> 24U) & 0xFFU);
+  out[2] = static_cast<std::uint8_t>((id >> 16U) & 0xFFU);
+  out[3] = static_cast<std::uint8_t>((id >> 8U) & 0xFFU);
+  out[4] = static_cast<std::uint8_t>(id & 0xFFU);
+  out[5] = static_cast<std::uint8_t>((length >> 24U) & 0xFFU);
+  out[6] = static_cast<std::uint8_t>((length >> 16U) & 0xFFU);
+  out[7] = static_cast<std::uint8_t>((length >> 8U) & 0xFFU);
+  out[8] = static_cast<std::uint8_t>(length & 0xFFU);
+  if (!payload.empty()) {
+    std::memcpy(out.data() + 9U, payload.data(), payload.size());
+  }
   return out;
 }
 
-Result<TunnelFrame> decode_tunnel_frame(std::span<const std::uint8_t> bytes) {
+Result<TunnelFrame> decode_tunnel_frame(std::span<const std::uint8_t> bytes, std::pmr::memory_resource* resource) {
   if (bytes.size() < 9U) {
     return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "tunnel frame too short"));
   }
@@ -94,7 +91,7 @@ Result<TunnelFrame> decode_tunnel_frame(std::span<const std::uint8_t> bytes) {
   if (bytes.size() != 9U + static_cast<std::size_t>(length)) {
     return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "tunnel frame length mismatch"));
   }
-  TunnelFrame frame;
+  TunnelFrame frame(resource);
   frame.type = type;
   frame.id = id;
   frame.payload.assign(bytes.begin() + 9, bytes.end());
@@ -106,8 +103,9 @@ Result<TunnelFrame> decode_tunnel_frame(std::span<const std::uint8_t> bytes) {
 // ---------------------------------------------------------------------------
 
 AsyncConnection::AsyncConnection(dojio::RingEngine& ring, dojio::FileDescriptor fd, FrameHandler on_frame,
-                                 CloseHandler on_close)
-    : ring_(ring), fd_(fd), on_frame_(std::move(on_frame)), on_close_(std::move(on_close)) {}
+                                 CloseHandler on_close, std::pmr::memory_resource* resource)
+    : ring_(ring), fd_(fd), resource_(resource), on_frame_(std::move(on_frame)), on_close_(std::move(on_close)),
+      parser_(resource), write_queue_(resource) {}
 
 AsyncConnection::~AsyncConnection() = default;
 
@@ -117,10 +115,12 @@ void AsyncConnection::read_loop() {
   if (closed_) {
     return;
   }
-  auto buffer = std::vector<std::byte>(64U * 1024U);
+  // std::uint8_t satisfies dojio::BufferLike, so the recv buffer feeds the
+  // parser directly without a std::byte conversion.
+  auto buffer = PmrVector<std::uint8_t>(64U * 1024U, resource_);
   ring_.submit(dojio::recv(fd_, std::move(buffer)),
                [self = shared_from_this()](dojio::RingEngine&,
-                                           dojio::Result<dojio::RecvResult<std::vector<std::byte>>> result) {
+                                           dojio::Result<dojio::RecvResult<PmrVector<std::uint8_t>>> result) {
                  if (self->closed_) {
                    return;
                  }
@@ -133,8 +133,7 @@ void AsyncConnection::read_loop() {
                    return;
                  }
                  const auto count = static_cast<std::size_t>(result->size);
-                 const auto span = std::span<const std::uint8_t>(
-                     reinterpret_cast<const std::uint8_t*>(result->buffer.data()), count);
+                 const auto span = std::span<const std::uint8_t>(result->buffer.data(), count);
                  auto frames = self->parser_.feed(span);
                  if (!frames) {
                    self->fail();
@@ -152,11 +151,11 @@ void AsyncConnection::read_loop() {
                });
 }
 
-void AsyncConnection::send_frame(DerpFrameType type, std::vector<std::uint8_t> payload) {
+void AsyncConnection::send_frame(DerpFrameType type, PmrVector<std::uint8_t> payload) {
   if (closed_) {
     return;
   }
-  write_queue_.push_back(encode_derp_frame(type, payload));
+  write_queue_.push_back(encode_derp_frame(type, payload, resource_));
   if (!writing_) {
     write_loop();
   }
@@ -168,11 +167,13 @@ void AsyncConnection::write_loop() {
     return;
   }
   writing_ = true;
-  auto bytes = to_bytes(write_queue_.front());
+  // Move the queued frame straight into the send operation: no intermediate
+  // std::byte copy, no extra allocation.
+  auto bytes = std::move(write_queue_.front());
   write_queue_.pop_front();
   ring_.submit(dojio::send(fd_, std::move(bytes)),
                [self = shared_from_this()](dojio::RingEngine&,
-                                           dojio::Result<dojio::SendResult<std::vector<std::byte>>> result) {
+                                           dojio::Result<dojio::SendResult<PmrVector<std::uint8_t>>> result) {
                  if (self->closed_) {
                    return;
                  }
@@ -182,12 +183,11 @@ void AsyncConnection::write_loop() {
                  }
                  const auto sent = static_cast<std::size_t>(result->size);
                  if (sent < result->buffer.size()) {
-                   std::vector<std::uint8_t> remainder;
-                   remainder.reserve(result->buffer.size() - sent);
-                   for (std::size_t i = sent; i < result->buffer.size(); i += 1U) {
-                     remainder.push_back(static_cast<std::uint8_t>(result->buffer[i]));
-                   }
-                   self->write_queue_.push_front(std::move(remainder));
+                   // Partial write: drop the sent prefix in place (memmove, no
+                   // allocation) and requeue the remainder.
+                   result->buffer.erase(result->buffer.begin(),
+                                        result->buffer.begin() + static_cast<std::ptrdiff_t>(sent));
+                   self->write_queue_.push_front(std::move(result->buffer));
                  }
                  if (!self->write_queue_.empty()) {
                    self->write_loop();
@@ -217,14 +217,10 @@ void AsyncConnection::fail() { close(); }
 // ---------------------------------------------------------------------------
 
 DerpConnection::DerpConnection(dojio::RingEngine& ring, std::shared_ptr<AsyncConnection> connection, bool is_server,
-                               NodePrivate local_key, NodePublic expected_remote, PresharedKey psk)
-    : ring_(ring),
-      connection_(std::move(connection)),
-      is_server_(is_server),
-      local_key_(local_key),
-      expected_remote_(expected_remote),
-      psk_(psk),
-      remote_key_(expected_remote) {}
+                               NodePrivate local_key, NodePublic expected_remote, PresharedKey psk,
+                               std::pmr::memory_resource* resource)
+    : ring_(ring), resource_(resource), connection_(std::move(connection)), is_server_(is_server),
+      local_key_(local_key), expected_remote_(expected_remote), psk_(psk), remote_key_(expected_remote) {}
 
 DerpConnection::~DerpConnection() = default;
 
@@ -238,7 +234,7 @@ void DerpConnection::start() {
     }
   };
   if (is_server_) {
-    connection_->send_frame(DerpFrameType::ServerKey, encode_derp_server_key(local_key_.public_key()));
+    connection_->send_frame(DerpFrameType::ServerKey, encode_derp_server_key(local_key_.public_key(), resource_));
   }
   connection_->start();
 }
@@ -268,7 +264,8 @@ void DerpConnection::handle_frame(DerpFrame frame) {
       return;
     }
     remote_key_ = *key;
-    const auto info = encode_derp_client_info(local_key_, remote_key_);
+    const auto info =
+        encode_derp_client_info(local_key_, remote_key_, R"({"version":2,"canAckPings":true})", resource_);
     if (!info) {
       close();
       return;
@@ -280,13 +277,14 @@ void DerpConnection::handle_frame(DerpFrame frame) {
     if (!is_server_) {
       return;
     }
-    const auto info = decode_derp_client_info(local_key_, frame.payload);
+    const auto info = decode_derp_client_info(local_key_, frame.payload, resource_);
     if (!info) {
       close();
       return;
     }
     remote_key_ = info->client;
-    const auto server_info = encode_derp_server_info(local_key_, remote_key_);
+    const auto server_info =
+        encode_derp_server_info(local_key_, remote_key_, R"({"version":2,"canAckPings":true})", resource_);
     if (!server_info) {
       close();
       return;
@@ -302,7 +300,7 @@ void DerpConnection::handle_frame(DerpFrame frame) {
     if (is_server_) {
       return;
     }
-    const auto info = decode_derp_server_info(local_key_, remote_key_, frame.payload);
+    const auto info = decode_derp_server_info(local_key_, remote_key_, frame.payload, resource_);
     if (!info) {
       close();
       return;
@@ -317,12 +315,16 @@ void DerpConnection::handle_frame(DerpFrame frame) {
     if (!is_server_) {
       return;
     }
-    const auto packet = decode_derp_packet(frame.payload);
+    const auto packet = decode_derp_packet(frame.payload, resource_);
     if (!packet) {
       close();
       return;
     }
     if (is_meow_packet(packet->second)) {
+      const auto meow = parse_meow_ping(packet->second);
+      if (meow && on_meow_) {
+        on_meow_(shared_from_this(), *meow);
+      }
       send_meowed();
       return;
     }
@@ -336,7 +338,7 @@ void DerpConnection::handle_frame(DerpFrame frame) {
     if (is_server_) {
       return;
     }
-    const auto packet = decode_derp_packet(frame.payload);
+    const auto packet = decode_derp_packet(frame.payload, resource_);
     if (!packet) {
       close();
       return;
@@ -356,22 +358,20 @@ void DerpConnection::handle_frame(DerpFrame frame) {
 
 void DerpConnection::send_meowed() {
   if (is_server_) {
-    send_packet(encode_meowed());
+    send_packet(encode_meowed(resource_));
   }
 }
 
-void DerpConnection::send_packet(std::vector<std::uint8_t> payload) {
+void DerpConnection::send_packet(PmrVector<std::uint8_t> payload) {
   if (is_server_) {
-    connection_->send_frame(DerpFrameType::RecvPacket,
-                            encode_derp_packet(local_key_.public_key(), payload));
+    connection_->send_frame(DerpFrameType::RecvPacket, encode_derp_packet(local_key_.public_key(), payload, resource_));
   } else {
-    connection_->send_frame(DerpFrameType::SendPacket,
-                            encode_derp_packet(expected_remote_, payload));
+    connection_->send_frame(DerpFrameType::SendPacket, encode_derp_packet(expected_remote_, payload, resource_));
   }
 }
 
 void DerpConnection::send_ping(std::array<std::uint8_t, 8> payload) {
-  connection_->send_frame(DerpFrameType::Ping, encode_derp_ping(payload));
+  connection_->send_frame(DerpFrameType::Ping, encode_derp_ping(payload, resource_));
 }
 
 void DerpConnection::close() {
@@ -385,12 +385,14 @@ void DerpConnection::close() {
 // ---------------------------------------------------------------------------
 
 TunnelSession::TunnelSession(dojio::RingEngine& ring, std::shared_ptr<DerpConnection> connection, NodePublic local_key,
-                             NodePublic remote_key, PresharedKey psk)
-    : ring_(ring),
-      connection_(std::move(connection)),
-      local_key_(local_key),
-      remote_key_(remote_key),
-      psk_(psk) {}
+                             NodePublic remote_key, PresharedKey psk, std::pmr::memory_resource* resource)
+    : TunnelSession(ring, std::make_shared<DerpTransport>(std::move(connection)), local_key, remote_key, psk,
+                    resource) {}
+
+TunnelSession::TunnelSession(dojio::RingEngine& ring, std::shared_ptr<PacketTransport> transport, NodePublic local_key,
+                             NodePublic remote_key, PresharedKey psk, std::pmr::memory_resource* resource)
+    : ring_(ring), resource_(resource), transport_(std::move(transport)), local_key_(local_key),
+      remote_key_(remote_key), psk_(psk), streams_(resource), flows_(resource), listeners_(resource) {}
 
 TunnelSession::~TunnelSession() = default;
 
@@ -423,9 +425,9 @@ Result<TcpStream> TunnelSession::open_tcp(std::uint16_t port) {
   }
   const std::uint32_t id = next_id();
   auto stream = std::make_shared<TunnelStream>(ring_, shared_from_this(), id, tc_addr_for_key(local_key_, port),
-                                               tc_addr_for_key(remote_key_, 0), remote_key_);
+                                               tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
   streams_[id] = stream;
-  TunnelFrame frame;
+  TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenTcp;
   frame.id = id;
   put_u16(frame.payload, port);
@@ -448,10 +450,10 @@ Result<TcpStream> TunnelSession::open_tcp_forward(IpEndpoint endpoint) {
         }
       },
       endpoint);
-  auto stream = std::make_shared<TunnelStream>(ring_, shared_from_this(), id, tc_addr_for_key(local_key_, 0),
-                                               target, remote_key_);
+  auto stream = std::make_shared<TunnelStream>(ring_, shared_from_this(), id, tc_addr_for_key(local_key_, 0), target,
+                                               remote_key_, resource_);
   streams_[id] = stream;
-  TunnelFrame frame;
+  TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenTcpForward;
   frame.id = id;
   frame.payload.assign(target.address.begin(), target.address.end());
@@ -466,9 +468,9 @@ Result<UdpFlow> TunnelSession::open_udp(std::uint16_t port) {
   }
   const std::uint32_t id = next_id();
   auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), id, tc_addr_for_key(local_key_, port),
-                                              tc_addr_for_key(remote_key_, 0), remote_key_);
+                                              tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
   flows_[id] = flow;
-  TunnelFrame frame;
+  TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenUdp;
   frame.id = id;
   put_u16(frame.payload, port);
@@ -491,10 +493,10 @@ Result<UdpFlow> TunnelSession::open_udp_forward(IpEndpoint endpoint) {
         }
       },
       endpoint);
-  auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), id, tc_addr_for_key(local_key_, 0),
-                                              target, remote_key_);
+  auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), id, tc_addr_for_key(local_key_, 0), target,
+                                              remote_key_, resource_);
   flows_[id] = flow;
-  TunnelFrame frame;
+  TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenUdpForward;
   frame.id = id;
   frame.payload.assign(target.address.begin(), target.address.end());
@@ -503,22 +505,22 @@ Result<UdpFlow> TunnelSession::open_udp_forward(IpEndpoint endpoint) {
   return UdpFlow{flow};
 }
 
-void TunnelSession::handle_payload(std::vector<std::uint8_t> payload) {
+void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
   if (closed_) {
     return;
   }
-  std::vector<std::uint8_t> plaintext = std::move(payload);
+  PmrVector<std::uint8_t> plaintext = std::move(payload);
   if (!psk_.is_zero()) {
     const auto key = psk_.raw();
     const auto nonce = make_nonce(recv_counter_);
     recv_counter_ += 1U;
-    auto decrypted = crypto::chacha20poly1305_decrypt(key, nonce, plaintext, {});
+    auto decrypted = crypto::chacha20poly1305_decrypt(key, nonce, plaintext, {}, resource_);
     if (!decrypted) {
       return;
     }
     plaintext = std::move(*decrypted);
   }
-  const auto frame = decode_tunnel_frame(plaintext);
+  const auto frame = decode_tunnel_frame(plaintext, resource_);
   if (!frame) {
     return;
   }
@@ -528,9 +530,9 @@ void TunnelSession::handle_payload(std::vector<std::uint8_t> payload) {
       return;
     }
     const std::uint16_t port = read_u16(frame->payload, 0);
-    auto stream = std::make_shared<TunnelStream>(ring_, shared_from_this(), frame->id,
-                                                 tc_addr_for_key(local_key_, port),
-                                                 tc_addr_for_key(remote_key_, 0), remote_key_);
+    auto stream =
+        std::make_shared<TunnelStream>(ring_, shared_from_this(), frame->id, tc_addr_for_key(local_key_, port),
+                                       tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
     streams_[frame->id] = stream;
     const auto listener = listeners_.find(port);
     if (listener != listeners_.end()) {
@@ -549,8 +551,8 @@ void TunnelSession::handle_payload(std::vector<std::uint8_t> payload) {
     dojio::Ipv6Endpoint endpoint{};
     std::copy(frame->payload.begin(), frame->payload.begin() + 16, endpoint.address.begin());
     endpoint.port = read_u16(frame->payload, 16);
-    auto stream = std::make_shared<TunnelStream>(ring_, shared_from_this(), frame->id,
-                                                 tc_addr_for_key(local_key_, 0), endpoint, remote_key_);
+    auto stream = std::make_shared<TunnelStream>(ring_, shared_from_this(), frame->id, tc_addr_for_key(local_key_, 0),
+                                                 endpoint, remote_key_, resource_);
     streams_[frame->id] = stream;
     if (on_tcp_forward_) {
       on_tcp_forward_(endpoint, TcpStream{stream});
@@ -564,9 +566,8 @@ void TunnelSession::handle_payload(std::vector<std::uint8_t> payload) {
       return;
     }
     const std::uint16_t port = read_u16(frame->payload, 0);
-    auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), frame->id,
-                                                tc_addr_for_key(local_key_, port),
-                                                tc_addr_for_key(remote_key_, 0), remote_key_);
+    auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), frame->id, tc_addr_for_key(local_key_, port),
+                                                tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
     flows_[frame->id] = flow;
     const auto listener = listeners_.find(port);
     if (listener != listeners_.end()) {
@@ -585,8 +586,8 @@ void TunnelSession::handle_payload(std::vector<std::uint8_t> payload) {
     dojio::Ipv6Endpoint endpoint{};
     std::copy(frame->payload.begin(), frame->payload.begin() + 16, endpoint.address.begin());
     endpoint.port = read_u16(frame->payload, 16);
-    auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), frame->id,
-                                                tc_addr_for_key(local_key_, 0), endpoint, remote_key_);
+    auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), frame->id, tc_addr_for_key(local_key_, 0),
+                                                endpoint, remote_key_, resource_);
     flows_[frame->id] = flow;
     if (on_udp_forward_) {
       on_udp_forward_(endpoint, UdpFlow{flow});
@@ -639,22 +640,27 @@ void TunnelSession::send_frame(const TunnelFrame& frame) {
   if (closed_) {
     return;
   }
-  auto bytes = encode_tunnel_frame(frame);
+  send_wire(encode_tunnel_frame(frame, resource_));
+}
+
+void TunnelSession::send_wire(PmrVector<std::uint8_t> bytes) {
+  if (closed_) {
+    return;
+  }
   if (!psk_.is_zero()) {
     const auto key = psk_.raw();
     const auto nonce = make_nonce(send_counter_);
     send_counter_ += 1U;
-    bytes = crypto::chacha20poly1305_encrypt(key, nonce, bytes, {});
+    bytes = crypto::chacha20poly1305_encrypt(key, nonce, bytes, {}, resource_);
   }
-  connection_->send_packet(std::move(bytes));
+  // The path-selection rule lives in the transport: magicsock sends direct over
+  // UDP when the hole-punched path is active and falls back to DERP otherwise.
+  transport_->send_packet(std::move(bytes));
 }
 
 void TunnelSession::send_data(std::uint32_t id, std::span<const std::uint8_t> bytes) {
-  TunnelFrame frame;
-  frame.type = TunnelFrameType::Data;
-  frame.id = id;
-  frame.payload.assign(bytes.begin(), bytes.end());
-  send_frame(frame);
+  // Encode straight from the caller's span: no intermediate TunnelFrame payload.
+  send_wire(encode_tunnel_frame(TunnelFrameType::Data, id, bytes, resource_));
 }
 
 void TunnelSession::send_fin(std::uint32_t id) {
@@ -672,11 +678,7 @@ void TunnelSession::send_reset(std::uint32_t id) {
 }
 
 void TunnelSession::send_datagram(std::uint32_t id, std::span<const std::uint8_t> bytes) {
-  TunnelFrame frame;
-  frame.type = TunnelFrameType::Datagram;
-  frame.id = id;
-  frame.payload.assign(bytes.begin(), bytes.end());
-  send_frame(frame);
+  send_wire(encode_tunnel_frame(TunnelFrameType::Datagram, id, bytes, resource_));
 }
 
 void TunnelSession::send_close_udp(std::uint32_t id) {
@@ -699,8 +701,8 @@ void TunnelSession::close() {
     flow->on_reset();
   }
   flows_.clear();
-  if (connection_) {
-    connection_->close();
+  if (transport_) {
+    transport_->close();
   }
 }
 
@@ -709,15 +711,12 @@ void TunnelSession::close() {
 // ---------------------------------------------------------------------------
 
 TunnelStream::TunnelStream(dojio::RingEngine& ring, std::shared_ptr<TunnelSession> session, std::uint32_t id,
-                           dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote, NodePublic peer)
-    : ring_(ring),
-      session_(session),
-      id_(id),
-      local_(local),
-      remote_(remote),
-      peer_(peer) {}
+                           dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote, NodePublic peer,
+                           std::pmr::memory_resource* resource)
+    : ring_(ring), resource_(resource), session_(session), id_(id), local_(local), remote_(remote), peer_(peer),
+      read_queue_(resource), pending_buffer_(resource) {}
 
-dojio::OperationId TunnelStream::read_bytes(std::vector<std::byte> buffer, ReadCallback callback) {
+dojio::OperationId TunnelStream::read_bytes(PmrVector<std::byte> buffer, ReadCallback callback) {
   if (closed_) {
     callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "stream closed")));
     return dojio::k_invalid_operation_id;
@@ -740,7 +739,7 @@ dojio::OperationId TunnelStream::read_bytes(std::vector<std::byte> buffer, ReadC
     return dojio::k_invalid_operation_id;
   }
   if (eof_) {
-    callback(ring_, std::vector<std::byte>{});
+    callback(ring_, PmrVector<std::byte>(resource_));
     return dojio::k_invalid_operation_id;
   }
   read_pending_ = true;
@@ -749,7 +748,7 @@ dojio::OperationId TunnelStream::read_bytes(std::vector<std::byte> buffer, ReadC
   return dojio::OperationId{1};
 }
 
-dojio::OperationId TunnelStream::write_bytes(std::vector<std::byte> bytes, WriteCallback callback) {
+dojio::OperationId TunnelStream::write_bytes(PmrVector<std::byte> bytes, WriteCallback callback) {
   if (closed_) {
     callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "stream closed")));
     return dojio::k_invalid_operation_id;
@@ -790,7 +789,7 @@ void TunnelStream::on_data(std::span<const std::uint8_t> bytes) {
   if (closed_) {
     return;
   }
-  read_queue_.push_back(std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
+  read_queue_.push_back(PmrVector<std::uint8_t>(bytes.begin(), bytes.end(), resource_));
   satisfy_read();
 }
 
@@ -846,15 +845,12 @@ void TunnelStream::fail_pending(ErrorOpcode opcode) {
 // ---------------------------------------------------------------------------
 
 TunnelUdpFlow::TunnelUdpFlow(dojio::RingEngine& ring, std::shared_ptr<TunnelSession> session, std::uint32_t id,
-                             dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote, NodePublic peer)
-    : ring_(ring),
-      session_(session),
-      id_(id),
-      local_(local),
-      remote_(remote),
-      peer_(peer) {}
+                             dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote, NodePublic peer,
+                             std::pmr::memory_resource* resource)
+    : ring_(ring), resource_(resource), session_(session), id_(id), local_(local), remote_(remote), peer_(peer),
+      datagrams_(resource), pending_buffer_(resource) {}
 
-dojio::OperationId TunnelUdpFlow::recv_datagram(std::vector<std::byte> buffer, ReadCallback callback) {
+dojio::OperationId TunnelUdpFlow::recv_datagram(PmrVector<std::byte> buffer, ReadCallback callback) {
   if (closed_) {
     callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "udp flow closed")));
     return dojio::k_invalid_operation_id;
@@ -878,7 +874,7 @@ dojio::OperationId TunnelUdpFlow::recv_datagram(std::vector<std::byte> buffer, R
   return dojio::OperationId{1};
 }
 
-dojio::OperationId TunnelUdpFlow::send_datagram(std::vector<std::byte> bytes, WriteCallback callback) {
+dojio::OperationId TunnelUdpFlow::send_datagram(PmrVector<std::byte> bytes, WriteCallback callback) {
   if (closed_) {
     callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "udp flow closed")));
     return dojio::k_invalid_operation_id;
@@ -889,7 +885,8 @@ dojio::OperationId TunnelUdpFlow::send_datagram(std::vector<std::byte> bytes, Wr
     return dojio::k_invalid_operation_id;
   }
   const std::size_t count = bytes.size();
-  session->send_datagram(id_, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.data()), count));
+  session->send_datagram(id_,
+                         std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.data()), count));
   callback(ring_, static_cast<std::uint64_t>(count));
   return dojio::k_invalid_operation_id;
 }
@@ -915,7 +912,7 @@ void TunnelUdpFlow::on_datagram(std::span<const std::uint8_t> bytes) {
   if (closed_) {
     return;
   }
-  datagrams_.push_back(std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
+  datagrams_.push_back(PmrVector<std::uint8_t>(bytes.begin(), bytes.end(), resource_));
   satisfy_read();
 }
 
@@ -947,7 +944,8 @@ void TunnelUdpFlow::satisfy_read() {
 // TunnelListener
 // ---------------------------------------------------------------------------
 
-TunnelListener::TunnelListener(dojio::RingEngine& ring, std::uint16_t port) : ring_(ring), port_(port) {}
+TunnelListener::TunnelListener(dojio::RingEngine& ring, std::uint16_t port, std::pmr::memory_resource* resource)
+    : ring_(ring), resource_(resource), port_(port), tcp_queue_(resource), udp_queue_(resource) {}
 
 dojio::OperationId TunnelListener::accept_tcp(TcpAcceptCallback callback) {
   if (closed_) {
@@ -1025,8 +1023,8 @@ void TunnelListener::close() {
 // DerpServer
 // ---------------------------------------------------------------------------
 
-DerpServer::DerpServer(dojio::RingEngine& ring, NodePrivate key, PresharedKey psk)
-    : ring_(ring), key_(key), psk_(psk) {}
+DerpServer::DerpServer(dojio::RingEngine& ring, NodePrivate key, PresharedKey psk, std::pmr::memory_resource* resource)
+    : ring_(ring), resource_(resource), key_(key), psk_(psk) {}
 
 DerpServer::~DerpServer() { close(); }
 
@@ -1070,8 +1068,7 @@ void DerpServer::accept_loop() {
     return;
   }
   ring_.submit(dojio::accept(fd_),
-               [self = shared_from_this()](dojio::RingEngine&,
-                                           dojio::Result<dojio::AcceptResult> result) {
+               [self = shared_from_this()](dojio::RingEngine&, dojio::Result<dojio::AcceptResult> result) {
                  if (self->closed_) {
                    return;
                  }
@@ -1082,11 +1079,10 @@ void DerpServer::accept_loop() {
                    return;
                  }
                  auto connection = std::make_shared<AsyncConnection>(
-                     self->ring_, result->fd,
-                     [](std::shared_ptr<AsyncConnection>, DerpFrame) {},
-                     [](std::shared_ptr<AsyncConnection>) {});
-                 auto derp = std::make_shared<DerpConnection>(self->ring_, connection, true, self->key_,
-                                                              NodePublic{}, self->psk_);
+                     self->ring_, result->fd, [](std::shared_ptr<AsyncConnection>, DerpFrame) {},
+                     [](std::shared_ptr<AsyncConnection>) {}, self->resource_);
+                 auto derp = std::make_shared<DerpConnection>(self->ring_, connection, true, self->key_, NodePublic{},
+                                                              self->psk_, self->resource_);
                  derp->start();
                  if (self->handler_) {
                    self->handler_(derp);
@@ -1109,8 +1105,9 @@ void DerpServer::close() {
 // DerpClient
 // ---------------------------------------------------------------------------
 
-DerpClient::DerpClient(dojio::RingEngine& ring, NodePrivate key, NodePublic server_key, PresharedKey psk)
-    : ring_(ring), key_(key), server_key_(server_key), psk_(psk) {}
+DerpClient::DerpClient(dojio::RingEngine& ring, NodePrivate key, NodePublic server_key, PresharedKey psk,
+                       std::pmr::memory_resource* resource)
+    : ring_(ring), resource_(resource), key_(key), server_key_(server_key), psk_(psk) {}
 
 DerpClient::~DerpClient() = default;
 
@@ -1122,9 +1119,8 @@ void DerpClient::connect(dojio::Ipv4Endpoint endpoint, ReadyHandler on_ready, Er
   }
   const dojio::FileDescriptor descriptor{fd};
   ring_.submit(dojio::connect(descriptor, endpoint),
-               [self = shared_from_this(), descriptor, on_ready = std::move(on_ready),
-                on_error = std::move(on_error)](dojio::RingEngine&,
-                                                dojio::Result<dojio::ConnectResult> result) mutable {
+               [self = shared_from_this(), descriptor, on_ready = std::move(on_ready), on_error = std::move(on_error)](
+                   dojio::RingEngine&, dojio::Result<dojio::ConnectResult> result) mutable {
                  if (self->closed_) {
                    ::close(descriptor.value());
                    return;
@@ -1136,13 +1132,12 @@ void DerpClient::connect(dojio::Ipv4Endpoint endpoint, ReadyHandler on_ready, Er
                  }
                  auto connection = std::make_shared<AsyncConnection>(
                      self->ring_, descriptor, [](std::shared_ptr<AsyncConnection>, DerpFrame) {},
-                     [](std::shared_ptr<AsyncConnection>) {});
+                     [](std::shared_ptr<AsyncConnection>) {}, self->resource_);
                  auto derp = std::make_shared<DerpConnection>(self->ring_, connection, false, self->key_,
-                                                              self->server_key_, self->psk_);
+                                                              self->server_key_, self->psk_, self->resource_);
                  self->connection_ = derp;
-                 derp->set_ready_handler([on_ready](std::shared_ptr<DerpConnection> conn, NodePublic) {
-                   on_ready(std::move(conn));
-                 });
+                 derp->set_ready_handler(
+                     [on_ready](std::shared_ptr<DerpConnection> conn, NodePublic) { on_ready(std::move(conn)); });
                  derp->start();
                });
 }

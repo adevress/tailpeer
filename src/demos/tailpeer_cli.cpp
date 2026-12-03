@@ -1,17 +1,22 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include <dojio/ring_engine.hpp>
+#include <dojio/timer.hpp>
 #include <fmt/format.h>
 #include <tailpeer/addr.hpp>
 #include <tailpeer/client.hpp>
+#include <tailpeer/magicsock.hpp>
 #include <tailpeer/server.hpp>
 #include <tailpeer/services/files.hpp>
 #include <tailpeer/services/send_recv.hpp>
@@ -23,14 +28,19 @@ using namespace tailpeer;
 void print_usage() {
   fmt::print("usage:\n"
              "  tailpeer parse <tc-address>\n"
-             "  tailpeer ping <tc-address>\n"
-             "  tailpeer echo <tc-address> <port> <message>\n"
-             "  tailpeer serve <port>\n"
+             "  tailpeer ping <tc-address> [--debug-path]\n"
+             "  tailpeer echo <tc-address> <port> <message> [--debug-path]\n"
+             "  tailpeer serve <port> [--advertise-host <host>] [--stun-port <port>] [--stun-server <host:port>]...\n"
              "  tailpeer serve files [<directory>]\n"
+             "  tailpeer stun <port>\n"
              "  tailpeer ls [-l] <tc-address>[:path]\n"
              "  tailpeer cp [-r] [-p] [-P <port>] <source> <target>\n"
              "  tailpeer send <tc-address> [port]\n"
-             "  tailpeer recv [port]\n");
+             "  tailpeer recv [port]\n"
+             "\n"
+             "--debug-path (or TAILPEER_DEBUG_PATH=1) is an internal debug flag: after the\n"
+             "operation it waits for the UDP hole punch and prints a machine-readable line\n"
+             "  path=direct-udp|derp endpoint=<ip:port> state=<...> direct_sends=<n> ...\n");
 }
 
 int run_engine_until_done(dojio::RingEngine& engine, std::chrono::seconds timeout) {
@@ -44,6 +54,100 @@ int run_engine_until_done(dojio::RingEngine& engine, std::chrono::seconds timeou
   engine.process(dojio::RingEngine::ProcessMode::Forever);
   done = true;
   return 0;
+}
+
+/// First positional argument (skipping --flags) in argv[2..].
+std::string_view first_positional(int argc, char** argv, int from = 2) {
+  for (int i = from; i < argc; i += 1) {
+    if (argv[i][0] != '-') {
+      return argv[i];
+    }
+  }
+  return {};
+}
+
+/// True when --debug-path is present on the command line or TAILPEER_DEBUG_PATH is set.
+bool debug_path_enabled(int argc, char** argv) {
+  for (int i = 0; i < argc; i += 1) {
+    if (std::strcmp(argv[i], "--debug-path") == 0) {
+      return true;
+    }
+  }
+  const char* env = std::getenv("TAILPEER_DEBUG_PATH");
+  return env != nullptr && std::strcmp(env, "0") != 0;
+}
+
+std::string endpoint_to_string(const IpEndpoint& endpoint) {
+  return std::visit(
+      [](const auto& ep) -> std::string {
+        using T = std::decay_t<decltype(ep)>;
+        if constexpr (std::is_same_v<T, dojio::Ipv4Endpoint>) {
+          return fmt::format("{}.{}.{}.{}:{}", (ep.address >> 24U) & 0xFFU, (ep.address >> 16U) & 0xFFU,
+                             (ep.address >> 8U) & 0xFFU, ep.address & 0xFFU, ep.port);
+        } else {
+          std::string groups;
+          for (std::size_t i = 0; i < 16U; i += 2U) {
+            if (i != 0U) {
+              groups += ':';
+            }
+            groups += fmt::format("{:02x}{:02x}", ep.address[i], ep.address[i + 1U]);
+          }
+          return fmt::format("[{}]:{}", groups, ep.port);
+        }
+      },
+      endpoint);
+}
+
+const char* path_state_name(PeerPathState state) {
+  switch (state) {
+  case PeerPathState::NoPath:
+    return "NoPath";
+  case PeerPathState::Probing:
+    return "Probing";
+  case PeerPathState::DirectActive:
+    return "DirectActive";
+  case PeerPathState::Degraded:
+    return "Degraded";
+  }
+  return "?";
+}
+
+/// Prints the internal debug line describing which path carries the data.
+void print_path_debug(const Client& client) {
+  const auto state = client.server_path_state();
+  const auto stats = client.magicsock_stats();
+  const auto endpoint = client.server_direct_endpoint();
+  fmt::print("path={} endpoint={} state={} direct_sends={} derp_fallback_sends={} derp_fallback_dropped={} "
+             "udp_packets_sent={} udp_packets_received={} disco_pings_sent={} disco_pongs_received={} "
+             "stun_responses={}\n",
+             state == PeerPathState::DirectActive ? "direct-udp" : "derp",
+             endpoint ? endpoint_to_string(*endpoint) : std::string("-"), path_state_name(state), stats.direct_sends,
+             stats.derp_fallback_sends, stats.derp_fallback_dropped, stats.udp_packets_sent, stats.udp_packets_received,
+             stats.disco_pings_sent, stats.disco_pongs_received, stats.stun_responses);
+}
+
+/// Waits (on the ring) until the direct UDP path is active or the deadline passes,
+/// then runs `next`.
+void wait_punch_then(dojio::RingEngine& engine, const std::shared_ptr<Client>& client,
+                     std::chrono::steady_clock::time_point deadline, std::function<void(dojio::RingEngine&)> next) {
+  if (client->server_path_state() == PeerPathState::DirectActive || std::chrono::steady_clock::now() >= deadline) {
+    next(engine);
+    return;
+  }
+  engine.submit(dojio::Timer{std::chrono::milliseconds{100}},
+                [&engine, client, deadline, next = std::move(next)](dojio::RingEngine&,
+                                                                    dojio::Result<dojio::TimeoutResult>) mutable {
+                  wait_punch_then(engine, client, deadline, std::move(next));
+                });
+}
+
+/// Waits for the hole punch, prints the debug path line, and stops the engine.
+void report_path_when_punched(dojio::RingEngine& engine, const std::shared_ptr<Client>& client,
+                              std::chrono::steady_clock::time_point deadline) {
+  wait_punch_then(engine, client, deadline, [engine_ptr = &engine, client](dojio::RingEngine&) {
+    print_path_debug(*client);
+    engine_ptr->request_stop();
+  });
 }
 
 } // namespace
@@ -81,24 +185,53 @@ int main(int argc, char** argv) {
       print_usage();
       return 1;
     }
+    const bool debug_path = debug_path_enabled(argc, argv);
+    const auto addr_arg = first_positional(argc, argv);
+    if (addr_arg.empty()) {
+      print_usage();
+      return 1;
+    }
     ClientOptions options;
-    options.server = Addr{argv[2]};
+    options.server = Addr{std::string(addr_arg)};
     auto client_result = Client::create(*engine, options);
     if (!client_result) {
       fmt::print(stderr, "{}\n", client_result.error().message);
       return 1;
     }
     auto client = std::shared_ptr<Client>(std::move(*client_result));
-    client->ping([client](dojio::RingEngine& r, Result<PingResult> result) {
+    client->ping([client, debug_path](dojio::RingEngine& r, Result<PingResult> result) {
       if (!result) {
         fmt::print(stderr, "{}\n", result.error().message);
-      } else {
-        fmt::print("ping: {} us\n", std::chrono::duration_cast<std::chrono::microseconds>(result->latency).count());
+        r.request_stop();
+        return;
       }
-      r.request_stop();
+      fmt::print("ping: {} us\n", std::chrono::duration_cast<std::chrono::microseconds>(result->latency).count());
+      if (debug_path) {
+        // Internal debug flag: wait for the hole punch, then report the data path.
+        report_path_when_punched(r, client, std::chrono::steady_clock::now() + std::chrono::seconds{5});
+      } else {
+        r.request_stop();
+      }
     });
-    run_engine_until_done(*engine, std::chrono::seconds(10));
+    run_engine_until_done(*engine, std::chrono::seconds(15));
     client->close();
+    return 0;
+  }
+
+  if (command == "stun") {
+    if (argc < 3) {
+      print_usage();
+      return 1;
+    }
+    auto stun_result = StunServer::create(*engine, static_cast<std::uint16_t>(std::stoul(argv[2])));
+    if (!stun_result) {
+      fmt::print(stderr, "{}\n", stun_result.error().message);
+      return 1;
+    }
+    auto stun = std::move(*stun_result);
+    fmt::print(stderr, "stun: listening on 0.0.0.0:{}\n", stun->port());
+    engine->process(dojio::RingEngine::ProcessMode::Forever);
+    stun->close();
     return 0;
   }
 
@@ -107,6 +240,7 @@ int main(int argc, char** argv) {
       print_usage();
       return 1;
     }
+    const bool debug_path = debug_path_enabled(argc, argv);
     ClientOptions options;
     options.server = Addr{argv[2]};
     const auto port = static_cast<std::uint16_t>(std::stoul(argv[3]));
@@ -117,44 +251,68 @@ int main(int argc, char** argv) {
       return 1;
     }
     auto client = std::shared_ptr<Client>(std::move(*client_result));
-    client->dial_tcp_port(port, [client, message](dojio::RingEngine& r, Result<TcpStream> stream_result) {
-      if (!stream_result) {
-        fmt::print(stderr, "{}\n", stream_result.error().message);
-        r.request_stop();
-        return;
-      }
-      auto stream = std::make_shared<TcpStream>(std::move(*stream_result));
-      auto bytes = std::vector<std::byte>(message.size());
-      std::memcpy(bytes.data(), message.data(), message.size());
-      stream->write(std::move(bytes), [stream](dojio::RingEngine& r2,
-                                               Result<dojio::WriteResult<std::vector<std::byte>>> wr) {
-        if (!wr) {
-          fmt::print(stderr, "{}\n", wr.error().message);
-          r2.request_stop();
+    // The actual echo exchange, started either immediately or (with --debug-path)
+    // once the UDP hole punch is active so the data provably travels direct.
+    auto run_echo = [client, port, message, debug_path](dojio::RingEngine& r) {
+      client->dial_tcp_port(port, [client, message, debug_path](dojio::RingEngine& r, Result<TcpStream> stream_result) {
+        if (!stream_result) {
+          fmt::print(stderr, "{}\n", stream_result.error().message);
+          r.request_stop();
           return;
         }
-        stream->close_write([](dojio::RingEngine&, Result<void>) {});
-        auto buffer = std::vector<std::byte>(4096);
-        stream->read(std::move(buffer), [stream](dojio::RingEngine& r3,
-                                                 Result<dojio::ReadResult<std::vector<std::byte>>> result) {
-          if (!result) {
-            fmt::print(stderr, "{}\n", result.error().message);
-            r3.request_stop();
-            return;
-          }
-          auto data = std::move(result->buffer);
-          data.resize(static_cast<std::size_t>(result->size));
-          std::string text;
-          for (const auto byte : data) {
-            text.push_back(static_cast<char>(byte));
-          }
-          fmt::print("{}", text);
-          stream->close();
-          r3.request_stop();
-        });
+        auto stream = std::make_shared<TcpStream>(std::move(*stream_result));
+        auto bytes = std::vector<std::byte>(message.size());
+        std::memcpy(bytes.data(), message.data(), message.size());
+        stream->write(
+            std::move(bytes),
+            [stream, client, debug_path](dojio::RingEngine& r2, Result<dojio::WriteResult<std::vector<std::byte>>> wr) {
+              if (!wr) {
+                fmt::print(stderr, "{}\n", wr.error().message);
+                r2.request_stop();
+                return;
+              }
+              stream->close_write([](dojio::RingEngine&, Result<void>) {});
+              auto buffer = std::vector<std::byte>(4096);
+              stream->read(std::move(buffer), [stream, client,
+                                               debug_path](dojio::RingEngine& r3,
+                                                           Result<dojio::ReadResult<std::vector<std::byte>>> result) {
+                if (!result) {
+                  fmt::print(stderr, "{}\n", result.error().message);
+                  r3.request_stop();
+                  return;
+                }
+                auto data = std::move(result->buffer);
+                data.resize(static_cast<std::size_t>(result->size));
+                std::string text;
+                for (const auto byte : data) {
+                  text.push_back(static_cast<char>(byte));
+                }
+                fmt::print("{}", text);
+                stream->close();
+                if (debug_path) {
+                  report_path_when_punched(r3, client, std::chrono::steady_clock::now() + std::chrono::seconds{3});
+                } else {
+                  r3.request_stop();
+                }
+              });
+            });
       });
-    });
-    run_engine_until_done(*engine, std::chrono::seconds(10));
+    };
+    if (debug_path) {
+      // Establish the control channel, then wait for the hole punch before sending.
+      client->ping([client, run_echo = std::move(run_echo)](dojio::RingEngine& r, Result<PingResult> result) mutable {
+        if (!result) {
+          fmt::print(stderr, "{}\n", result.error().message);
+          r.request_stop();
+          return;
+        }
+        wait_punch_then(r, client, std::chrono::steady_clock::now() + std::chrono::seconds{5},
+                        [run_echo = std::move(run_echo)](dojio::RingEngine& r2) mutable { run_echo(r2); });
+      });
+    } else {
+      run_echo(*engine);
+    }
+    run_engine_until_done(*engine, std::chrono::seconds(20));
     client->close();
     return 0;
   }
@@ -208,6 +366,20 @@ int main(int argc, char** argv) {
     ServerOptions options;
     options.advertise_host = "127.0.0.1";
     options.derp_port = static_cast<std::uint16_t>(std::stoul(argv[2]));
+    for (int i = 3; i < argc; i += 1) {
+      const std::string_view flag = argv[i];
+      if (flag == "--advertise-host" && i + 1 < argc) {
+        options.advertise_host = argv[++i];
+      } else if (flag == "--stun-port" && i + 1 < argc) {
+        options.stun_port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
+      } else if (flag == "--stun-server" && i + 1 < argc) {
+        options.stun_servers.emplace_back(argv[++i]);
+      } else {
+        fmt::print(stderr, "unknown serve option: {}\n", flag);
+        print_usage();
+        return 1;
+      }
+    }
     auto server_result = Server::create(*engine, options);
     if (!server_result) {
       fmt::print(stderr, "{}\n", server_result.error().message);
@@ -217,29 +389,27 @@ int main(int argc, char** argv) {
     server->set_on_tcp([](dojio::RingEngine&, std::uint16_t, TcpStream stream) {
       auto stream_state = std::make_shared<TcpStream>(std::move(stream));
       auto buffer = std::vector<std::byte>(4096);
-      stream_state->read(std::move(buffer),
-                         [stream_state](dojio::RingEngine&,
-                                        Result<dojio::ReadResult<std::vector<std::byte>>> result) {
-                           if (!result || result->size == 0) {
-                             stream_state->close();
-                             return;
-                           }
-                           auto data = std::move(result->buffer);
-                           data.resize(static_cast<std::size_t>(result->size));
-                           stream_state->write(std::move(data),
-                                               [stream_state](dojio::RingEngine&,
-                                                              Result<dojio::WriteResult<std::vector<std::byte>>> wr) {
-                                                 if (!wr) {
-                                                   stream_state->close();
-                                                   return;
-                                                 }
-                                                 stream_state->close_write([](dojio::RingEngine&, Result<void>) {});
-                                               });
-                         });
+      stream_state->read(std::move(buffer), [stream_state](dojio::RingEngine&,
+                                                           Result<dojio::ReadResult<std::vector<std::byte>>> result) {
+        if (!result || result->size == 0) {
+          stream_state->close();
+          return;
+        }
+        auto data = std::move(result->buffer);
+        data.resize(static_cast<std::size_t>(result->size));
+        stream_state->write(std::move(data),
+                            [stream_state](dojio::RingEngine&, Result<dojio::WriteResult<std::vector<std::byte>>> wr) {
+                              if (!wr) {
+                                stream_state->close();
+                                return;
+                              }
+                              stream_state->close_write([](dojio::RingEngine&, Result<void>) {});
+                            });
+      });
     });
     server->start([](dojio::RingEngine&, Result<Addr> addr) {
       if (addr) {
-        fmt::print("server address: {}\n", addr->str());
+        fmt::print(stderr, "server address: {}\n", addr->str());
       }
     });
     engine->process(dojio::RingEngine::ProcessMode::Forever);
@@ -274,8 +444,7 @@ int main(int argc, char** argv) {
     bool ok = true;
     services::list_files(
         *engine, options,
-        [&done, &ok, long_format](dojio::RingEngine& r,
-                                  Result<std::vector<services::RemoteFileEntry>> entries) {
+        [&done, &ok, long_format](dojio::RingEngine& r, Result<PmrVector<services::RemoteFileEntry>> entries) {
           if (!entries) {
             ok = false;
             fmt::print(stderr, "{}\n", entries.error().message);
@@ -404,11 +573,12 @@ int main(int argc, char** argv) {
       done = true;
       r.request_stop();
     });
-    engine->submit(dojio::Timer{std::chrono::seconds(30)}, [&done](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
-      if (!done) {
-        r.request_stop();
-      }
-    });
+    engine->submit(dojio::Timer{std::chrono::seconds(30)},
+                   [&done](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
+                     if (!done) {
+                       r.request_stop();
+                     }
+                   });
     engine->process(dojio::RingEngine::ProcessMode::Forever);
     return 0;
   }

@@ -2,14 +2,15 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory_resource>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include <dojio/ring_engine.hpp>
 #include <tailpeer/addr.hpp>
 #include <tailpeer/client.hpp>
 #include <tailpeer/error.hpp>
+#include <tailpeer/pmr.hpp>
 #include <tailpeer/server.hpp>
 
 namespace tailpeer::services {
@@ -53,7 +54,7 @@ enum class CopyDirection : std::uint8_t {
 struct CpOptions {
   ClientOptions client;
   CopyDirection direction = CopyDirection::Upload;
-  std::vector<std::string> sources;
+  PmrVector<std::string> sources;
   std::string target;
   bool recursive = false;
   bool preserve_attrs = false;
@@ -67,35 +68,46 @@ struct CopyStats {
 
 namespace detail {
 void attach_file_service_impl(dojio::RingEngine& ring, Server& server, FileServiceConfig config,
-                              std::function<void(dojio::RingEngine&, Result<void>)> callback);
+                              std::function<void(dojio::RingEngine&, Result<void>)> callback,
+                              std::pmr::memory_resource* resource = default_resource());
 void serve_files_impl(dojio::RingEngine& ring, ServerOptions server_opts, FileServiceConfig config,
                       std::function<void(dojio::RingEngine&, Result<Addr>)> on_listening,
-                      std::function<void(dojio::RingEngine&, Result<void>)> callback);
+                      std::function<void(dojio::RingEngine&, Result<void>)> callback,
+                      std::pmr::memory_resource* resource = default_resource());
 void list_files_impl(dojio::RingEngine& ring, LsOptions options,
-                     std::function<void(dojio::RingEngine&, Result<std::vector<RemoteFileEntry>>)> callback);
+                     std::function<void(dojio::RingEngine&, Result<PmrVector<RemoteFileEntry>>)> callback,
+                     std::pmr::memory_resource* resource = default_resource());
 void copy_files_impl(dojio::RingEngine& ring, CpOptions options,
-                     std::function<void(dojio::RingEngine&, Result<CopyStats>)> callback);
+                     std::function<void(dojio::RingEngine&, Result<CopyStats>)> callback,
+                     std::pmr::memory_resource* resource = default_resource());
 } // namespace detail
 
 /// Attaches the SFTP v3 file service to an existing server on config.port.
-Result<void> attach_file_service(dojio::RingEngine& ring, Server& server, FileServiceConfig config);
+Result<void> attach_file_service(dojio::RingEngine& ring, Server& server, FileServiceConfig config,
+                                 std::pmr::memory_resource* resource = default_resource());
 
 template <typename OnListening, typename Callback>
 void serve_files(dojio::RingEngine& ring, ServerOptions server_opts, FileServiceConfig config,
-                 OnListening on_listening, Callback callback) {
+                 OnListening on_listening, Callback callback,
+                 std::pmr::memory_resource* resource = default_resource()) {
   detail::serve_files_impl(ring, std::move(server_opts), std::move(config),
                            std::function<void(dojio::RingEngine&, Result<Addr>)>(std::move(on_listening)),
-                           std::function<void(dojio::RingEngine&, Result<void>)>(std::move(callback)));
+                           std::function<void(dojio::RingEngine&, Result<void>)>(std::move(callback)), resource);
 }
 
-template <typename Callback> void list_files(dojio::RingEngine& ring, LsOptions options, Callback callback) {
+template <typename Callback>
+void list_files(dojio::RingEngine& ring, LsOptions options, Callback callback,
+                std::pmr::memory_resource* resource = default_resource()) {
   detail::list_files_impl(ring, std::move(options),
-                          std::function<void(dojio::RingEngine&, Result<std::vector<RemoteFileEntry>>)>(std::move(callback)));
+                          std::function<void(dojio::RingEngine&, Result<PmrVector<RemoteFileEntry>>)>(std::move(callback)),
+                          resource);
 }
 
-template <typename Callback> void copy_files(dojio::RingEngine& ring, CpOptions options, Callback callback) {
+template <typename Callback>
+void copy_files(dojio::RingEngine& ring, CpOptions options, Callback callback,
+                std::pmr::memory_resource* resource = default_resource()) {
   detail::copy_files_impl(ring, std::move(options),
-                          std::function<void(dojio::RingEngine&, Result<CopyStats>)>(std::move(callback)));
+                          std::function<void(dojio::RingEngine&, Result<CopyStats>)>(std::move(callback)), resource);
 }
 
 [[nodiscard]] std::string format_ls_entry(const RemoteFileEntry& entry, bool long_format);

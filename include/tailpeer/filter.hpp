@@ -4,11 +4,11 @@
 #include <cstdint>
 #include <set>
 #include <span>
-#include <vector>
 
 #include <dojio/socket.hpp>
 #include <tailpeer/addr.hpp>
 #include <tailpeer/error.hpp>
+#include <tailpeer/pmr.hpp>
 
 namespace tailpeer {
 
@@ -42,8 +42,8 @@ public:
   PacketFilter() = default;
 
   void set_server_ula(dojio::Ipv6Endpoint address) noexcept { server_ula_ = address; }
-  void set_served_tcp_ranges(std::vector<PortRange> ranges) { served_tcp_ranges = std::move(ranges); }
-  void set_served_udp_ranges(std::vector<PortRange> ranges) { served_udp_ranges = std::move(ranges); }
+  void set_served_tcp_ranges(PmrVector<PortRange> ranges) { served_tcp_ranges = std::move(ranges); }
+  void set_served_udp_ranges(PmrVector<PortRange> ranges) { served_udp_ranges = std::move(ranges); }
   void add_listener_port(std::uint16_t port) { listener_ports.insert(port); }
   void remove_listener_port(std::uint16_t port) { listener_ports.erase(port); }
   void set_exit_node_enabled(bool enabled) noexcept { exit_node_enabled = enabled; }
@@ -52,8 +52,8 @@ public:
 
   [[nodiscard]] static bool is_nat64(std::span<const std::uint8_t, 16> address) noexcept;
 
-  std::vector<PortRange> served_tcp_ranges{};
-  std::vector<PortRange> served_udp_ranges{};
+  PmrVector<PortRange> served_tcp_ranges{};
+  PmrVector<PortRange> served_udp_ranges{};
   std::set<std::uint16_t> listener_ports{};
   bool exit_node_enabled = false;
 

@@ -1,17 +1,20 @@
 #pragma once
 
 #include <cstdint>
+#include <memory_resource>
 #include <span>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include <tailpeer/error.hpp>
+#include <tailpeer/pmr.hpp>
 
 namespace tailpeer::cbor {
 
 class Writer {
 public:
+  explicit Writer(std::pmr::memory_resource* resource = default_resource()) : out_(resource) {}
+
   void map(std::uint64_t count);
   void array(std::uint64_t count);
   void text(std::string_view value);
@@ -21,13 +24,13 @@ public:
   void boolean(bool value);
   void null();
 
-  [[nodiscard]] const std::vector<std::uint8_t>& data() const noexcept { return out_; }
-  [[nodiscard]] std::vector<std::uint8_t> take() { return std::move(out_); }
+  [[nodiscard]] const PmrVector<std::uint8_t>& data() const noexcept { return out_; }
+  [[nodiscard]] PmrVector<std::uint8_t> take() { return std::move(out_); }
 
 private:
   void head(std::uint8_t major, std::uint64_t value);
 
-  std::vector<std::uint8_t> out_{};
+  PmrVector<std::uint8_t> out_;
 };
 
 class Reader {
@@ -40,7 +43,7 @@ public:
   Result<std::uint64_t> map_start();
   Result<std::uint64_t> array_start();
   Result<std::string> text();
-  Result<std::vector<std::uint8_t>> bytes();
+  Result<PmrVector<std::uint8_t>> bytes(std::pmr::memory_resource* resource = default_resource());
   Result<std::uint64_t> uint();
   Result<std::int64_t> integer();
   Result<bool> boolean();

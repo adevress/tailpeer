@@ -4,12 +4,15 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <memory_resource>
 #include <optional>
 #include <string>
 
 #include <dojio/ring_engine.hpp>
 #include <tailpeer/addr.hpp>
 #include <tailpeer/error.hpp>
+#include <tailpeer/magicsock.hpp>
+#include <tailpeer/pmr.hpp>
 #include <tailpeer/stream.hpp>
 
 namespace tailpeer {
@@ -18,6 +21,9 @@ struct ClientOptions {
   Addr server;
   NodePrivate key{};
   std::string derp_map_url{};
+  /// Test hook: never relay tunnel data via DERP; the direct UDP path (hole
+  /// punching) is the only data path. Control traffic still uses DERP.
+  bool disable_derp_fallback = false;
 };
 
 struct PingResult {
@@ -37,7 +43,8 @@ class ClientImpl;
 
 class Client {
 public:
-  static Result<std::unique_ptr<Client>> create(dojio::RingEngine& ring, ClientOptions options);
+  static Result<std::unique_ptr<Client>> create(dojio::RingEngine& ring, ClientOptions options,
+                                                std::pmr::memory_resource* resource = default_resource());
   ~Client();
   Client(Client&&) noexcept;
   Client& operator=(Client&&) noexcept;
@@ -74,6 +81,12 @@ public:
 
   [[nodiscard]] NodePublic public_key() const noexcept;
   [[nodiscard]] dojio::RingEngine& ring() const noexcept;
+  /// Path state of the server's direct UDP path (hole punching status).
+  [[nodiscard]] PeerPathState server_path_state() const;
+  /// The direct UDP endpoint of the server when the path is DirectActive.
+  [[nodiscard]] std::optional<IpEndpoint> server_direct_endpoint() const;
+  /// Magicsock counters (direct vs DERP traffic, disco, STUN).
+  [[nodiscard]] MagicsockStats magicsock_stats() const;
   void close();
 
 private:
@@ -82,14 +95,11 @@ private:
   void ping_impl(std::function<void(dojio::RingEngine&, Result<PingResult>)> callback);
   void disco_ping_impl(std::chrono::nanoseconds timeout,
                        std::function<void(dojio::RingEngine&, Result<DiscoPingResult>)> callback);
-  void dial_tcp_port_impl(std::uint16_t port,
-                          std::function<void(dojio::RingEngine&, Result<TcpStream>)> callback);
+  void dial_tcp_port_impl(std::uint16_t port, std::function<void(dojio::RingEngine&, Result<TcpStream>)> callback);
   void dial_tcp_impl(IpEndpoint dst, std::function<void(dojio::RingEngine&, Result<TcpStream>)> callback);
-  void dial_udp_port_impl(std::uint16_t port,
-                          std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback);
+  void dial_udp_port_impl(std::uint16_t port, std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback);
   void dial_udp_impl(IpEndpoint dst, std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback);
-  void drain_tcp_impl(std::chrono::nanoseconds timeout,
-                      std::function<void(dojio::RingEngine&, Result<void>)> callback);
+  void drain_tcp_impl(std::chrono::nanoseconds timeout, std::function<void(dojio::RingEngine&, Result<void>)> callback);
 
   std::unique_ptr<detail::ClientImpl> impl_;
 };

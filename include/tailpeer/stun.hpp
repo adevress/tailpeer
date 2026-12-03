@@ -2,11 +2,13 @@
 
 #include <array>
 #include <cstdint>
+#include <memory_resource>
 #include <span>
-#include <vector>
+#include <string_view>
 
 #include <dojio/socket.hpp>
 #include <tailpeer/error.hpp>
+#include <tailpeer/pmr.hpp>
 
 namespace tailpeer {
 
@@ -28,8 +30,9 @@ struct StunBindingRequest {
 
 /// Encodes a binding request. The optional software string is appended as a
 /// SOFTWARE attribute (0x8022).
-[[nodiscard]] std::vector<std::uint8_t> encode_stun_binding_request(const StunBindingRequest& request,
-                                                                    std::string_view software = {});
+[[nodiscard]] PmrVector<std::uint8_t>
+encode_stun_binding_request(const StunBindingRequest& request, std::string_view software = {},
+                            std::pmr::memory_resource* resource = default_resource());
 
 /// A decoded XOR-MAPPED-ADDRESS / MAPPED-ADDRESS attribute.
 struct StunMappedAddress {
@@ -41,5 +44,12 @@ struct StunMappedAddress {
 /// Parses a STUN Binding Response and extracts the mapped address.
 [[nodiscard]] Result<StunMappedAddress> parse_stun_binding_response(std::span<const std::uint8_t> packet,
                                                                     const StunTxId& expected_tx_id);
+
+/// Builds a STUN Binding Response for `request` carrying XOR-MAPPED-ADDRESS =
+/// `mapped` (the observed source address of the request). Used by the built-in
+/// STUN responder (ServerOptions::stun_port / `tailpeer stun`).
+[[nodiscard]] PmrVector<std::uint8_t>
+encode_stun_binding_response(std::span<const std::uint8_t> request, const dojio::IpEndpoint& mapped,
+                             std::pmr::memory_resource* resource = default_resource());
 
 } // namespace tailpeer

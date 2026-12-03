@@ -51,7 +51,7 @@ std::string make_binary(std::size_t size) {
   return data;
 }
 
-const services::RemoteFileEntry* find_entry(const std::vector<services::RemoteFileEntry>& entries,
+const services::RemoteFileEntry* find_entry(std::span<const services::RemoteFileEntry> entries,
                                             const std::string& name) {
   for (const auto& entry : entries) {
     if (entry.name == name) {
@@ -65,7 +65,7 @@ struct FilesRun {
   bool done = false;
   bool timed_out = false;
   Result<Addr> server_addr = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
-  Result<std::vector<services::RemoteFileEntry>> entries =
+  Result<PmrVector<services::RemoteFileEntry>> entries =
       tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
   Result<services::CopyStats> download = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
   Result<services::CopyStats> upload = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
@@ -124,7 +124,7 @@ TEST_CASE("file service lists and downloads files over the tunnel") {
     ls_options.remote_path = ".";
     services::list_files(ring, ls_options,
                          [run, addr = *addr, download_path](dojio::RingEngine& list_ring,
-                                                            Result<std::vector<services::RemoteFileEntry>> entries) {
+                                                            Result<PmrVector<services::RemoteFileEntry>> entries) {
                            run->entries = entries;
                            if (!entries) {
                              run->finish(list_ring);

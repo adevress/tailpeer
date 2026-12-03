@@ -5,9 +5,11 @@
 #include <functional>
 #include <memory>
 #include <utility>
-#include <vector>
 
 #include <dojio/socket.hpp>
+
+#include <tailpeer/magicsock.hpp>
+#include <tailpeer/meow.hpp>
 
 #include "tunnel.hpp"
 
@@ -16,6 +18,10 @@ namespace tailpeer {
 namespace detail {
 
 namespace {
+
+bool is_disco_packet(const PmrVector<std::uint8_t>& payload) noexcept {
+  return payload.size() >= 6U && std::equal(std::begin(k_disco_magic), std::end(k_disco_magic), payload.begin());
+}
 
 Result<dojio::Ipv4Endpoint> endpoint_for(const ConnInfo& info) {
   if (info.region.empty() || info.region.front().nodes.empty()) {
@@ -46,8 +52,8 @@ Result<dojio::Ipv4Endpoint> endpoint_for(const ConnInfo& info) {
 
 class ClientImpl {
 public:
-  ClientImpl(dojio::RingEngine& ring, ClientOptions options)
-      : ring_(ring), options_(std::move(options)) {}
+  ClientImpl(dojio::RingEngine& ring, ClientOptions options, std::pmr::memory_resource* resource)
+      : ring_(ring), resource_(resource), options_(std::move(options)), waiters_(resource) {}
 
   ~ClientImpl() { close(); }
 
@@ -69,6 +75,25 @@ public:
       return tl::unexpected(endpoint.error());
     }
     endpoint_ = *endpoint;
+
+    // Magicsock: the direct UDP path selector. DERP stays the control channel
+    // and the fallback relay; data goes direct once hole punching succeeds.
+    MagicsockOptions ms_options;
+    ms_options.disable_derp_fallback = options_.disable_derp_fallback;
+    ms_options.stun_servers = stun_servers_from_derp_map(info_.region);
+    magicsock_ = Magicsock::create(ring_, key_, ms_options, resource_);
+    magicsock_->set_derp_send_handler([this](NodePublic, PmrVector<std::uint8_t> payload) {
+      if (derp_conn_) {
+        derp_conn_->send_packet(std::move(payload));
+      }
+    });
+    magicsock_->set_packet_handler([this](NodePublic, PmrVector<std::uint8_t> payload) {
+      if (session_) {
+        session_->handle_payload(std::move(payload));
+      }
+    });
+    magicsock_->add_peer(server_key_, info_.server_disco_public);
+    magicsock_->start();
     return {};
   }
 
@@ -86,25 +111,36 @@ public:
       return;
     }
     connecting_ = true;
-    derp_client_ = std::make_shared<DerpClient>(ring_, key_, server_key_, psk_);
+    derp_client_ = std::make_shared<DerpClient>(ring_, key_, server_key_, psk_, resource_);
     derp_client_->connect(
-        endpoint_,
-        [this](std::shared_ptr<DerpConnection> connection) { on_ready(std::move(connection)); },
+        endpoint_, [this](std::shared_ptr<DerpConnection> connection) { on_ready(std::move(connection)); },
         [this](TailpeerError error) { on_connect_error(std::move(error)); });
   }
 
   void on_ready(std::shared_ptr<DerpConnection> connection) {
     derp_conn_ = connection;
-    auto session = std::make_shared<TunnelSession>(ring_, connection, key_.public_key(), server_key_, psk_);
+    auto session = std::make_shared<TunnelSession>(ring_, std::make_shared<MagicsockTransport>(magicsock_, server_key_),
+                                                   key_.public_key(), server_key_, psk_, resource_);
     session->set_handlers(
-        [](std::uint16_t, TcpStream stream) { stream.close(); },
-        [](std::uint16_t, UdpFlow flow) { flow.close(); },
-        [](IpEndpoint, TcpStream stream) { stream.close(); },
-        [](IpEndpoint, UdpFlow flow) { flow.close(); });
-    connection->set_packet_handler([session](std::shared_ptr<DerpConnection>, std::vector<std::uint8_t> payload) {
+        [](std::uint16_t, TcpStream stream) { stream.close(); }, [](std::uint16_t, UdpFlow flow) { flow.close(); },
+        [](IpEndpoint, TcpStream stream) { stream.close(); }, [](IpEndpoint, UdpFlow flow) { flow.close(); });
+    connection->set_packet_handler([this, session](std::shared_ptr<DerpConnection>, PmrVector<std::uint8_t> payload) {
+      // DERP payloads: Disco (TS💬) packets go to magicsock (CallMeMaybe etc.);
+      // everything else is tunnel data (delivered via the DERP fallback path).
+      if (is_disco_packet(payload)) {
+        if (magicsock_) {
+          magicsock_->handle_derp_packet(server_key_, std::move(payload));
+        }
+        return;
+      }
       session->handle_payload(std::move(payload));
     });
     connection->set_meowed_handler([this](std::shared_ptr<DerpConnection>) {
+      // Meow handshake done: advertise our endpoints so the server starts
+      // hole punching (Disco Ping/Pong over direct UDP).
+      if (magicsock_) {
+        magicsock_->send_call_me_maybe(server_key_);
+      }
       if (ping_callback_) {
         auto callback = std::move(ping_callback_);
         ping_callback_ = nullptr;
@@ -122,6 +158,9 @@ public:
     });
     session_ = session;
     connecting_ = false;
+    // Register with the server (MeowPing) so it learns our NodePublic +
+    // DiscoPublic and answers our CallMeMaybe with its own.
+    connection->send_packet(encode_meow_ping(key_.public_key(), key_.disco_public_key(), resource_));
     auto waiters = std::move(waiters_);
     waiters_.clear();
     for (auto& waiter : waiters) {
@@ -155,7 +194,7 @@ public:
       }
       ping_callback_ = std::move(callback);
       ping_start_ = std::chrono::steady_clock::now();
-      derp_conn_->send_packet(encode_meow_ping(key_.public_key(), key_.disco_public_key()));
+      derp_conn_->send_packet(encode_meow_ping(key_.public_key(), key_.disco_public_key(), resource_));
     });
   }
 
@@ -173,8 +212,7 @@ public:
     });
   }
 
-  void dial_tcp_port(std::uint16_t port,
-                     std::function<void(dojio::RingEngine&, Result<TcpStream>)> callback) {
+  void dial_tcp_port(std::uint16_t port, std::function<void(dojio::RingEngine&, Result<TcpStream>)> callback) {
     ensure_connected([this, port, callback = std::move(callback)](Result<void> connected) mutable {
       if (!connected) {
         callback(ring_, tl::unexpected(connected.error()));
@@ -204,8 +242,7 @@ public:
     });
   }
 
-  void dial_udp_port(std::uint16_t port,
-                     std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback) {
+  void dial_udp_port(std::uint16_t port, std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback) {
     ensure_connected([this, port, callback = std::move(callback)](Result<void> connected) mutable {
       if (!connected) {
         callback(ring_, tl::unexpected(connected.error()));
@@ -235,8 +272,7 @@ public:
     });
   }
 
-  void drain_tcp(std::chrono::nanoseconds timeout,
-                 std::function<void(dojio::RingEngine&, Result<void>)> callback) {
+  void drain_tcp(std::chrono::nanoseconds timeout, std::function<void(dojio::RingEngine&, Result<void>)> callback) {
     if (!session_ || session_->active_streams() == 0) {
       callback(ring_, Result<void>{});
       return;
@@ -264,6 +300,13 @@ public:
 
   [[nodiscard]] NodePublic public_key() const noexcept { return key_.public_key(); }
   [[nodiscard]] dojio::RingEngine& ring() const noexcept { return ring_; }
+  [[nodiscard]] PeerPathState server_path_state() const {
+    return magicsock_ ? magicsock_->peer_state(server_key_) : PeerPathState::NoPath;
+  }
+  [[nodiscard]] std::optional<IpEndpoint> server_direct_endpoint() const {
+    return magicsock_ ? magicsock_->active_endpoint(server_key_) : std::nullopt;
+  }
+  [[nodiscard]] MagicsockStats magicsock_stats() const { return magicsock_ ? magicsock_->stats() : MagicsockStats{}; }
 
   void close() {
     if (closed_) {
@@ -280,11 +323,16 @@ public:
       derp_client_.reset();
     }
     derp_conn_.reset();
+    if (magicsock_) {
+      magicsock_->close();
+      magicsock_.reset();
+    }
     fail_waiters(make_error(ErrorOpcode::Closed, "client closed"));
   }
 
 private:
   dojio::RingEngine& ring_;
+  std::pmr::memory_resource* resource_;
   ClientOptions options_;
   ConnInfo info_;
   NodePrivate key_;
@@ -294,18 +342,20 @@ private:
   std::shared_ptr<DerpClient> derp_client_;
   std::shared_ptr<DerpConnection> derp_conn_;
   std::shared_ptr<TunnelSession> session_;
+  MagicsockPtr magicsock_;
   bool connecting_ = false;
   bool closed_ = false;
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
-  std::vector<std::function<void(Result<void>)>> waiters_;
+  PmrVector<std::function<void(Result<void>)>> waiters_;
   std::function<void(dojio::RingEngine&, Result<PingResult>)> ping_callback_;
   std::chrono::steady_clock::time_point ping_start_{};
 };
 
 } // namespace detail
 
-Result<std::unique_ptr<Client>> Client::create(dojio::RingEngine& ring, ClientOptions options) {
-  auto impl = std::make_unique<detail::ClientImpl>(ring, std::move(options));
+Result<std::unique_ptr<Client>> Client::create(dojio::RingEngine& ring, ClientOptions options,
+                                               std::pmr::memory_resource* resource) {
+  auto impl = std::make_unique<detail::ClientImpl>(ring, std::move(options), resource);
   auto initialized = impl->init();
   if (!initialized) {
     return tl::unexpected(initialized.error());
@@ -329,16 +379,13 @@ void Client::dial_tcp_port_impl(std::uint16_t port,
                                 std::function<void(dojio::RingEngine&, Result<TcpStream>)> callback) {
   impl_->dial_tcp_port(port, std::move(callback));
 }
-void Client::dial_tcp_impl(IpEndpoint dst,
-                           std::function<void(dojio::RingEngine&, Result<TcpStream>)> callback) {
+void Client::dial_tcp_impl(IpEndpoint dst, std::function<void(dojio::RingEngine&, Result<TcpStream>)> callback) {
   impl_->dial_tcp(std::move(dst), std::move(callback));
 }
-void Client::dial_udp_port_impl(std::uint16_t port,
-                                std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback) {
+void Client::dial_udp_port_impl(std::uint16_t port, std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback) {
   impl_->dial_udp_port(port, std::move(callback));
 }
-void Client::dial_udp_impl(IpEndpoint dst,
-                           std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback) {
+void Client::dial_udp_impl(IpEndpoint dst, std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback) {
   impl_->dial_udp(std::move(dst), std::move(callback));
 }
 void Client::drain_tcp_impl(std::chrono::nanoseconds timeout,
@@ -347,6 +394,9 @@ void Client::drain_tcp_impl(std::chrono::nanoseconds timeout,
 }
 NodePublic Client::public_key() const noexcept { return impl_->public_key(); }
 dojio::RingEngine& Client::ring() const noexcept { return impl_->ring(); }
+PeerPathState Client::server_path_state() const { return impl_->server_path_state(); }
+std::optional<IpEndpoint> Client::server_direct_endpoint() const { return impl_->server_direct_endpoint(); }
+MagicsockStats Client::magicsock_stats() const { return impl_->magicsock_stats(); }
 void Client::close() { impl_->close(); }
 
 } // namespace tailpeer

@@ -273,13 +273,13 @@ Result<DerpRegion> decode_region(cbor::Reader& reader) {
   return region;
 }
 
-Result<ConnInfo> decode_conn_info(std::span<const std::uint8_t> raw) {
+Result<ConnInfo> decode_conn_info(std::span<const std::uint8_t> raw, std::pmr::memory_resource* resource) {
   cbor::Reader reader(raw);
   const auto count = reader.map_start();
   if (!count) {
     return tl::unexpected(count.error());
   }
-  ConnInfo info;
+  ConnInfo info(resource);
   bool has_psk = false;
   std::size_t psk_length = 0;
   for (std::uint64_t i = 0; i < *count; i += 1) {
@@ -288,7 +288,7 @@ Result<ConnInfo> decode_conn_info(std::span<const std::uint8_t> raw) {
       return tl::unexpected(key.error());
     }
     if (*key == "p") {
-      const auto value = reader.bytes();
+      const auto value = reader.bytes(resource);
       if (!value) {
         return tl::unexpected(value.error());
       }
@@ -299,7 +299,7 @@ Result<ConnInfo> decode_conn_info(std::span<const std::uint8_t> raw) {
       std::copy(value->begin(), value->end(), bytes.begin());
       info.server_public = NodePublic{bytes};
     } else if (*key == "k") {
-      const auto value = reader.bytes();
+      const auto value = reader.bytes(resource);
       if (!value) {
         return tl::unexpected(value.error());
       }
@@ -310,7 +310,7 @@ Result<ConnInfo> decode_conn_info(std::span<const std::uint8_t> raw) {
       std::copy(value->begin(), value->end(), bytes.begin());
       info.server_disco_public = DiscoPublic{bytes};
     } else if (*key == "q") {
-      const auto value = reader.bytes();
+      const auto value = reader.bytes(resource);
       if (!value) {
         return tl::unexpected(value.error());
       }
@@ -493,9 +493,11 @@ std::string ConnInfo::to_addr() const {
   return "tc" + base64url::encode(writer.data());
 }
 
-Result<ConnInfo> Addr::parse() const { return parse_addr(raw_); }
+Result<ConnInfo> Addr::parse(std::pmr::memory_resource* resource) const { return parse_addr(raw_, resource); }
 
-Result<std::string> Addr::parse_raw_json() const { return parse_addr_raw_json(raw_); }
+Result<std::string> Addr::parse_raw_json(std::pmr::memory_resource* resource) const {
+  return parse_addr_raw_json(raw_, resource);
+}
 
 Result<Addr> Addr::resolve(const DerpMap& map) const {
   const auto info = parse();
@@ -532,19 +534,19 @@ Result<Addr> Addr::resolve(const DerpMap& map) const {
   return Addr{resolved.to_addr()};
 }
 
-Result<ConnInfo> parse_addr(std::string_view text) {
+Result<ConnInfo> parse_addr(std::string_view text, std::pmr::memory_resource* resource) {
   if (!text.starts_with("tc")) {
     return tl::unexpected(make_error(ErrorOpcode::InvalidAddress, "tailcat address doesn't start with \"tc\""));
   }
-  const auto decoded = base64url::decode(text.substr(2));
+  const auto decoded = base64url::decode(text.substr(2), resource);
   if (!decoded) {
     return tl::unexpected(decoded.error());
   }
-  return decode_conn_info(*decoded);
+  return decode_conn_info(*decoded, resource);
 }
 
-Result<std::string> parse_addr_raw_json(std::string_view text) {
-  const auto info = parse_addr(text);
+Result<std::string> parse_addr_raw_json(std::string_view text, std::pmr::memory_resource* resource) {
+  const auto info = parse_addr(text, resource);
   if (!info) {
     return tl::unexpected(info.error());
   }

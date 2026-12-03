@@ -2,16 +2,14 @@
 
 #include <cctype>
 #include <cmath>
-#include <map>
 #include <variant>
-#include <vector>
 
 namespace tailpeer {
 namespace {
 
 struct JsonValue;
-using JsonObject = std::map<std::string, JsonValue>;
-using JsonArray = std::vector<JsonValue>;
+using JsonObject = PmrMap<std::string, JsonValue>;
+using JsonArray = PmrVector<JsonValue>;
 
 struct JsonValue {
   std::variant<std::nullptr_t, bool, double, std::string, JsonArray, JsonObject> value{nullptr};
@@ -39,7 +37,8 @@ struct JsonValue {
 
 class JsonParser {
 public:
-  explicit JsonParser(std::string_view text) : text_(text) {}
+  explicit JsonParser(std::string_view text, std::pmr::memory_resource* resource = default_resource())
+      : text_(text), resource_(resource) {}
 
   Result<JsonValue> parse() {
     skip_ws();
@@ -107,7 +106,7 @@ private:
 
   Result<JsonValue> parse_object() {
     pos_ += 1;
-    JsonObject object;
+    JsonObject object(resource_);
     skip_ws();
     if (pos_ < text_.size() && text_[pos_] == '}') {
       pos_ += 1;
@@ -151,7 +150,7 @@ private:
 
   Result<JsonValue> parse_array() {
     pos_ += 1;
-    JsonArray array;
+    JsonArray array(resource_);
     skip_ws();
     if (pos_ < text_.size() && text_[pos_] == ']') {
       pos_ += 1;
@@ -323,6 +322,7 @@ private:
   }
 
   std::string_view text_;
+  std::pmr::memory_resource* resource_;
   std::size_t pos_ = 0;
 };
 
@@ -385,11 +385,12 @@ Result<DerpNode> parse_node(const JsonValue& value) {
   return node;
 }
 
-Result<DerpRegion> parse_region(const JsonValue& value, std::int64_t fallback_id) {
+Result<DerpRegion> parse_region(const JsonValue& value, std::int64_t fallback_id,
+                                std::pmr::memory_resource* resource) {
   if (!value.is_object()) {
     return tl::unexpected(make_error(ErrorOpcode::DerpMapFetch, "DERP region is not an object"));
   }
-  DerpRegion region;
+  DerpRegion region(resource);
   region.region_id = fallback_id;
   if (const auto* v = value.get("RegionID")) {
     region.region_id = json_int(*v);
@@ -424,8 +425,8 @@ const DerpRegion* DerpMap::region(std::int64_t id) const {
 
 const DerpRegion* DerpMap::find_region(std::int64_t id) const { return region(id); }
 
-Result<DerpMap> parse_derp_map_json(std::string_view json) {
-  JsonParser parser(json);
+Result<DerpMap> parse_derp_map_json(std::string_view json, std::pmr::memory_resource* resource) {
+  JsonParser parser(json, resource);
   auto root = parser.parse();
   if (!root) {
     return tl::unexpected(root.error());
@@ -437,7 +438,7 @@ Result<DerpMap> parse_derp_map_json(std::string_view json) {
   if (regions == nullptr) {
     return tl::unexpected(make_error(ErrorOpcode::DerpMapFetch, "DERP map has no Regions"));
   }
-  DerpMap map;
+  DerpMap map(resource);
   if (regions->is_object()) {
     for (const auto& [key, value] : regions->object()) {
       std::int64_t id = 0;
@@ -446,7 +447,7 @@ Result<DerpMap> parse_derp_map_json(std::string_view json) {
       } catch (...) {
         id = 0;
       }
-      auto region = parse_region(value, id);
+      auto region = parse_region(value, id, resource);
       if (!region) {
         return tl::unexpected(region.error());
       }
@@ -454,7 +455,7 @@ Result<DerpMap> parse_derp_map_json(std::string_view json) {
     }
   } else if (regions->is_array()) {
     for (const auto& value : regions->array()) {
-      auto region = parse_region(value, 0);
+      auto region = parse_region(value, 0, resource);
       if (!region) {
         return tl::unexpected(region.error());
       }
@@ -486,7 +487,7 @@ void DerpMapCache::store(DerpMap map, std::string etag, std::chrono::system_cloc
   entry_ = Entry{std::move(map), std::move(etag), now};
 }
 
-std::int64_t pick_best_region(const std::vector<RegionLatency>& samples) noexcept {
+std::int64_t pick_best_region(std::span<const RegionLatency> samples) noexcept {
   std::chrono::nanoseconds best = std::chrono::nanoseconds::max();
   std::int64_t best_id = 0;
   for (const auto& sample : samples) {

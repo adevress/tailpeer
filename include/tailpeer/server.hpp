@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <memory_resource>
 #include <optional>
 #include <string>
 #include <vector>
@@ -12,7 +13,9 @@
 #include <tailpeer/addr.hpp>
 #include <tailpeer/error.hpp>
 #include <tailpeer/filter.hpp>
+#include <tailpeer/magicsock.hpp>
 #include <tailpeer/netstack.hpp>
+#include <tailpeer/pmr.hpp>
 #include <tailpeer/stream.hpp>
 
 namespace tailpeer {
@@ -27,18 +30,51 @@ struct ServerOptions {
   std::string derp_map_url{};
   std::string advertise_host = "127.0.0.1";
   std::uint16_t derp_port = 0; ///< 0 = choose an ephemeral port
+  /// When non-zero, also serve STUN (RFC 5389 binding) on this UDP port and
+  /// advertise it in the tailcat address, so NAT'd clients can discover their
+  /// reflexive endpoint (like tailcat's derper). 0 = disabled.
+  std::uint16_t stun_port = 0;
+  /// Extra STUN servers ("host:port") this server's own magicsock should query
+  /// to learn its reflexive address (e.g. an outside STUN responder).
+  std::vector<std::string> stun_servers{};
   std::chrono::nanoseconds udp_idle_timeout = k_default_udp_idle_timeout;
-  std::vector<PortRange> served_tcp_ports{};
-  std::vector<PortRange> served_udp_ports{};
+  PmrVector<PortRange> served_tcp_ports{};
+  PmrVector<PortRange> served_udp_ports{};
+  /// Test hook: never relay tunnel data via DERP; the direct UDP path (hole
+  /// punching) is the only data path. Control traffic still uses DERP.
+  bool disable_derp_fallback = false;
 };
 
 namespace detail {
 class ServerImpl;
-}
+class StunResponder;
+} // namespace detail
+
+/// Handle to a standalone RFC 5389 STUN responder bound on 0.0.0.0:port,
+/// running on the ring (used by `tailpeer stun` and by Server when
+/// ServerOptions::stun_port is set).
+class StunServer {
+public:
+  static Result<std::unique_ptr<StunServer>> create(dojio::RingEngine& ring, std::uint16_t port,
+                                                    std::pmr::memory_resource* resource = default_resource());
+  ~StunServer();
+  StunServer(StunServer&&) noexcept;
+  StunServer& operator=(StunServer&&) noexcept;
+  StunServer(const StunServer&) = delete;
+  StunServer& operator=(const StunServer&) = delete;
+
+  void close();
+  [[nodiscard]] std::uint16_t port() const noexcept;
+
+private:
+  explicit StunServer(std::shared_ptr<detail::StunResponder> impl);
+  std::shared_ptr<detail::StunResponder> impl_;
+};
 
 class Server {
 public:
-  static Result<std::unique_ptr<Server>> create(dojio::RingEngine& ring, ServerOptions options = {});
+  static Result<std::unique_ptr<Server>> create(dojio::RingEngine& ring, ServerOptions options = {},
+                                                std::pmr::memory_resource* resource = default_resource());
   ~Server();
   Server(Server&&) noexcept;
   Server& operator=(Server&&) noexcept;
@@ -67,14 +103,17 @@ public:
   [[nodiscard]] dojio::Ipv6Endpoint local_ula_addr() const noexcept;
   [[nodiscard]] NodePublic public_key() const noexcept;
   [[nodiscard]] dojio::RingEngine& ring() const noexcept;
+  /// Path state of a client's direct UDP path (hole punching status).
+  [[nodiscard]] PeerPathState peer_path_state(const NodePublic& client_key) const;
+  /// Magicsock counters (direct vs DERP traffic, disco, STUN).
+  [[nodiscard]] MagicsockStats magicsock_stats() const;
   void close();
 
 private:
   explicit Server(std::unique_ptr<detail::ServerImpl> impl);
 
   void start_impl(std::function<void(dojio::RingEngine&, Result<Addr>)> callback);
-  void drain_tcp_impl(std::chrono::nanoseconds timeout,
-                      std::function<void(dojio::RingEngine&, Result<void>)> callback);
+  void drain_tcp_impl(std::chrono::nanoseconds timeout, std::function<void(dojio::RingEngine&, Result<void>)> callback);
 
   std::unique_ptr<detail::ServerImpl> impl_;
 };

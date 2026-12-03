@@ -39,93 +39,87 @@ inline void g(std::array<std::uint32_t, 16>& v, std::size_t a, std::size_t b, st
   v[b] = rotr(v[b] ^ v[c], 7U);
 }
 
-class Blake2s {
-public:
-  Blake2s(std::size_t output_size, std::span<const std::uint8_t> key) : output_size_(output_size) {
-    h_ = k_iv;
-    h_[0] ^= 0x01010000U ^ (static_cast<std::uint32_t>(key.size()) << 8U) ^ static_cast<std::uint32_t>(output_size);
-    if (!key.empty()) {
-      std::array<std::uint8_t, 64> block{};
-      std::copy(key.begin(), key.end(), block.begin());
-      update(std::span<const std::uint8_t>(block.data(), block.size()));
-    }
-  }
-
-  void update(std::span<const std::uint8_t> data) {
-    for (const std::uint8_t byte : data) {
-      if (buffer_size_ == 64U) {
-        t_ += 64U;
-        compress(false);
-        buffer_size_ = 0;
-      }
-      buffer_[buffer_size_++] = byte;
-    }
-  }
-
-  Blake2sDigest final() {
-    t_ += buffer_size_;
-    while (buffer_size_ < 64U) {
-      buffer_[buffer_size_++] = 0;
-    }
-    compress(true);
-    Blake2sDigest out{};
-    for (std::size_t i = 0; i < output_size_; i += 1) {
-      out[i] = static_cast<std::uint8_t>((h_[i / 4U] >> (8U * (i % 4U))) & 0xFFU);
-    }
-    return out;
-  }
-
-private:
-  void compress(bool last) {
-    std::array<std::uint32_t, 16> m{};
-    for (std::size_t i = 0; i < 16; i += 1) {
-      m[i] = static_cast<std::uint32_t>(buffer_[i * 4U]) | (static_cast<std::uint32_t>(buffer_[i * 4U + 1U]) << 8U) |
-             (static_cast<std::uint32_t>(buffer_[i * 4U + 2U]) << 16U) |
-             (static_cast<std::uint32_t>(buffer_[i * 4U + 3U]) << 24U);
-    }
-    std::array<std::uint32_t, 16> v{};
-    std::copy(h_.begin(), h_.end(), v.begin());
-    v[8] = 0x6A09E667U;
-    v[9] = 0xBB67AE85U;
-    v[10] = 0x3C6EF372U;
-    v[11] = 0xA54FF53AU;
-    v[12] = static_cast<std::uint32_t>(t_ & 0xFFFFFFFFU);
-    v[13] = static_cast<std::uint32_t>((t_ >> 32U) & 0xFFFFFFFFU);
-    v[14] = last ? 0xFFFFFFFFU : 0U;
-    v[15] = 0U;
-    for (std::size_t round = 0; round < 10; round += 1) {
-      const auto& s = k_sigma[round];
-      g(v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
-      g(v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
-      g(v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
-      g(v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
-      g(v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
-      g(v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
-      g(v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
-      g(v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
-    }
-    for (std::size_t i = 0; i < 8; i += 1) {
-      h_[i] ^= v[i] ^ v[i + 8U];
-    }
-  }
-
-  std::size_t output_size_ = 32;
-  std::array<std::uint32_t, 8> h_{};
-  std::array<std::uint8_t, 64> buffer_{};
-  std::size_t buffer_size_ = 0;
-  std::uint64_t t_ = 0;
-};
-
 } // namespace
 
+namespace detail {
+
+Blake2sState::Blake2sState(std::span<const std::uint8_t> key) {
+  h_ = k_iv;
+  h_[0] ^= 0x01010000U ^ (static_cast<std::uint32_t>(key.size()) << 8U) ^ static_cast<std::uint32_t>(output_size_);
+  if (!key.empty()) {
+    std::array<std::uint8_t, 64> block{};
+    std::copy(key.begin(), key.end(), block.begin());
+    update(std::span<const std::uint8_t>(block.data(), block.size()));
+  }
+}
+
+void Blake2sState::update(std::span<const std::uint8_t> data) {
+  for (const std::uint8_t byte : data) {
+    if (buffer_size_ == 64U) {
+      t_ += 64U;
+      compress(false);
+      buffer_size_ = 0;
+    }
+    buffer_[buffer_size_++] = byte;
+  }
+}
+
+Blake2sDigest Blake2sState::final() {
+  t_ += buffer_size_;
+  while (buffer_size_ < 64U) {
+    buffer_[buffer_size_++] = 0;
+  }
+  compress(true);
+  Blake2sDigest out{};
+  for (std::size_t i = 0; i < out.size(); i += 1) {
+    out[i] = static_cast<std::uint8_t>((h_[i / 4U] >> (8U * (i % 4U))) & 0xFFU);
+  }
+  return out;
+}
+
+void Blake2sState::compress(bool last) {
+  std::array<std::uint32_t, 16> m{};
+  for (std::size_t i = 0; i < 16; i += 1) {
+    m[i] = static_cast<std::uint32_t>(buffer_[i * 4U]) | (static_cast<std::uint32_t>(buffer_[i * 4U + 1U]) << 8U) |
+           (static_cast<std::uint32_t>(buffer_[i * 4U + 2U]) << 16U) |
+           (static_cast<std::uint32_t>(buffer_[i * 4U + 3U]) << 24U);
+  }
+  std::array<std::uint32_t, 16> v{};
+  std::copy(h_.begin(), h_.end(), v.begin());
+  v[8] = 0x6A09E667U;
+  v[9] = 0xBB67AE85U;
+  v[10] = 0x3C6EF372U;
+  v[11] = 0xA54FF53AU;
+  v[12] = static_cast<std::uint32_t>(t_ & 0xFFFFFFFFU);
+  v[13] = static_cast<std::uint32_t>((t_ >> 32U) & 0xFFFFFFFFU);
+  v[14] = last ? 0xFFFFFFFFU : 0U;
+  v[15] = 0U;
+  for (std::size_t round = 0; round < 10; round += 1) {
+    const auto& s = k_sigma[round];
+    g(v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+    g(v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+    g(v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+    g(v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+    g(v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+    g(v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+    g(v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+    g(v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+  }
+  for (std::size_t i = 0; i < 8; i += 1) {
+    h_[i] ^= v[i] ^ v[i + 8U];
+  }
+}
+
+} // namespace detail
+
 Blake2sDigest blake2s_digest(std::span<const std::uint8_t> data) {
-  Blake2s state(32, {});
+  detail::Blake2sState state;
   state.update(data);
   return state.final();
 }
 
 Blake2sDigest blake2s_keyed_digest(std::span<const std::uint8_t> key, std::span<const std::uint8_t> data) {
-  Blake2s state(32, key);
+  detail::Blake2sState state(key);
   state.update(data);
   return state.final();
 }
@@ -145,11 +139,11 @@ Blake2sDigest hmac_blake2s_digest(std::span<const std::uint8_t> key, std::span<c
     inner[i] = static_cast<std::uint8_t>(key_block[i] ^ 0x36U);
     outer[i] = static_cast<std::uint8_t>(key_block[i] ^ 0x5CU);
   }
-  Blake2s inner_state(32, {});
+  detail::Blake2sState inner_state;
   inner_state.update(inner);
   inner_state.update(data);
   const auto inner_digest = inner_state.final();
-  Blake2s outer_state(32, {});
+  detail::Blake2sState outer_state;
   outer_state.update(outer);
   outer_state.update(inner_digest);
   return outer_state.final();
