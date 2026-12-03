@@ -63,7 +63,7 @@ class StunResponder;
 } // namespace detail
 
 /// Handle to a standalone RFC 5389 STUN responder bound on 0.0.0.0:port,
-/// running on the ring (used by `tailpeer stun` and by Server when
+/// running on the ring (used by `tailpeer tool stun` and by Server when
 /// ServerOptions::stun_port is set).
 class StunServer {
 public:

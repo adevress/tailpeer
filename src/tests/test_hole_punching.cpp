@@ -324,7 +324,7 @@ TEST_CASE("connection failure explains a loopback DERP relay") {
   CHECK(message.find("127.0.0.1:") != std::string::npos);
   CHECK(message.find("errno 111") != std::string::npos);
   CHECK(message.find("loopback") != std::string::npos);
-  CHECK(message.find("--advertise-host") != std::string::npos);
+  CHECK(message.find("advertise_host") != std::string::npos);
 
   client->close();
 }

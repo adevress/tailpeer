@@ -7,7 +7,7 @@ Like tailcat, tailpeer allows to setup a direct connection between two hosts (ev
 
 - Tailpeer does that by miming the (amazing!) protocol of tailscale and miming the tailcat architecture
 - Tailpeer will prefer to uses UDP hole bunching by default and DERP as a last resort
-- Tailpeer uses the same DERP server than Tailcat but allow to setup your own
+- Tailpeer uses the same public DERP server than Tailcat but allow to setup your own if you need to
 
 
 Operations supported
@@ -28,6 +28,13 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
+
+## Good behavior
+
+This software uses the free and public infrastructure provided by Tailscale.
+- Please act consienciously, do not overload nor spam Tailscale infrastructure
+- Keep this software only for a fair usage and for a usage in accordance with the law
+- Please take a Tailscale subscription if you can (e.g VPN) as a give back. They do provide awesone products !).
 
 
 ## Layout

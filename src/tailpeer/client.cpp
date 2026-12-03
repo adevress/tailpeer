@@ -203,9 +203,9 @@ public:
     if (is_loopback(endpoint_)) {
       message +=
           fmt::format(". {} is a loopback address, so only the server host itself can connect to it and the tunnel "
-                      "can never bootstrap from another machine. Fix: restart the server advertising a reachable "
-                      "address, e.g. `tailpeer serve files <directory> --advertise-host <reachable-ip>` (the server "
-                      "binds the relay on all interfaces by default).",
+                      "can never bootstrap from another machine. Fix: run the server on a host with a reachable "
+                      "IPv4 address (ServerOptions::advertise_host overrides the address the server auto-detects; "
+                      "the server CLI always auto-detects it and binds the relay on all interfaces).",
                       relay);
     } else {
       message +=

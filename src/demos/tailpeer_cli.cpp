@@ -29,25 +29,25 @@ using namespace tailpeer;
 void print_usage() {
   fmt::print("usage:\n"
              "  tailpeer parse <tc-address>\n"
-             "  tailpeer ping <tc-address> [--debug-path]\n"
-             "  tailpeer echo <tc-address> <port> <message> [--debug-path]\n"
-             "  tailpeer serve <port> [--advertise-host <host>] [--bind-host <host>] [--stun-port <port>]\n"
-             "                    [--stun-server <host:port>]...\n"
-             "  tailpeer serve files [<directory>] [--advertise-host <host>] [--bind-host <host>]\n"
-             "                      [--derp-port <port>] [--stun-port <port>] [--no-stun]\n"
-             "  tailpeer stun <port>\n"
+             "  tailpeer tool ping <tc-address> [--debug-path]\n"
+             "  tailpeer tool stun <port>\n"
+             "  tailpeer serve <port> [--stun-port <port>] [--stun-server <host:port>]...\n"
+             "  tailpeer serve files [<directory>] [--derp-port <port>] [--stun-port <port>] [--no-stun]\n"
              "  tailpeer ls [-l] <tc-address>[:path]\n"
              "  tailpeer cp [-r] [-p] [-P <port>] <source> <target>\n"
-             "  tailpeer send <tc-address> [port]\n"
-             "  tailpeer recv [port]\n"
+             "  tailpeer pipe send <tc-address> [port]\n"
+             "  tailpeer pipe recv [port]\n"
              "\n"
              "--verbose (or TAILPEER_VERBOSE=1) traces every tunnel setup phase for both\n"
              "the client and the server: DERP relay connection, Meow handshake, endpoint\n"
              "advertisement, UDP hole punching (STUN/Disco Ping-Pong), path promotion and\n"
              "the file-service queries. Diagnostics go to stderr.\n"
              "\n"
-             "serve files advertises the DERP relay on a reachable address by default; pass\n"
-             "--advertise-host when the auto-detected address is not the one peers can use.\n"
+             "serve and serve files publish the DERP relay address in the tailcat address: the\n"
+             "first globally routable IPv4 of this host, falling back to a private one, and\n"
+             "bind all interfaces, so peers reach the relay at that address. Set\n"
+             "TAILPEER_ADVERTISE_HOST=<host> to publish another address instead (topologies\n"
+             "where the auto-detected one is not reachable by peers, e.g. port forwarding).\n"
              "\n"
              "--debug-path (or TAILPEER_DEBUG_PATH=1) is an internal debug flag: after the\n"
              "operation it waits for the UDP hole punch and prints a machine-readable line\n"
@@ -114,6 +114,15 @@ std::string_view first_positional(int argc, char** argv, int from = 2) {
     }
   }
   return {};
+}
+
+/// Host published in the tailcat address for the DERP relay, from
+/// TAILPEER_ADVERTISE_HOST. Empty leaves the choice to the server's
+/// auto-detection; the override exists for topologies (NAT, port forwarding)
+/// where the auto-detected address is not the one peers can use.
+std::string advertised_host_override() {
+  const char* env = std::getenv("TAILPEER_ADVERTISE_HOST");
+  return env != nullptr ? std::string(env) : std::string{};
 }
 
 /// True when --debug-path is present on the command line or TAILPEER_DEBUG_PATH is set.
@@ -197,6 +206,30 @@ int main(int argc, char** argv) {
     print_usage();
     return 1;
   }
+
+  // Commands are grouped by family: `tool <name>` for standalone wire tools and
+  // `pipe <direction>` for raw stdin/stdout streaming. The group word is dropped
+  // from argv so that the per-command positional parsing below (argv[2]..) is
+  // shared by every command.
+  if (std::string_view(argv[1]) == "tool" || std::string_view(argv[1]) == "pipe") {
+    const std::string_view group = argv[1];
+    if (argc < 3) {
+      fmt::print(stderr, "{} requires a subcommand\n", group);
+      print_usage();
+      return 1;
+    }
+    const std::string_view subcommand = argv[2];
+    const bool known =
+        group == "tool" ? subcommand == "ping" || subcommand == "stun" : subcommand == "send" || subcommand == "recv";
+    if (!known) {
+      fmt::print(stderr, "unknown {} subcommand: {}\n", group, subcommand);
+      print_usage();
+      return 1;
+    }
+    filtered.erase(filtered.begin() + 1);
+    argc -= 1;
+    argv = filtered.data();
+  }
   const std::string_view command = argv[1];
 
   if (command == "parse") {
@@ -275,88 +308,6 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  if (command == "echo") {
-    if (argc < 5) {
-      print_usage();
-      return 1;
-    }
-    const bool debug_path = debug_path_enabled(argc, argv);
-    ClientOptions options;
-    options.server = Addr{argv[2]};
-    const auto port = static_cast<std::uint16_t>(std::stoul(argv[3]));
-    const std::string message = argv[4];
-    auto client_result = Client::create(*engine, options);
-    if (!client_result) {
-      fmt::print(stderr, "{}\n", client_result.error().message);
-      return 1;
-    }
-    auto client = std::shared_ptr<Client>(std::move(*client_result));
-    // The actual echo exchange, started either immediately or (with --debug-path)
-    // once the UDP hole punch is active so the data provably travels direct.
-    auto run_echo = [client, port, message, debug_path](dojio::RingEngine& r) {
-      client->dial_tcp_port(port, [client, message, debug_path](dojio::RingEngine& r, Result<TcpStream> stream_result) {
-        if (!stream_result) {
-          fmt::print(stderr, "{}\n", stream_result.error().message);
-          r.request_stop();
-          return;
-        }
-        auto stream = std::make_shared<TcpStream>(std::move(*stream_result));
-        auto bytes = std::vector<std::byte>(message.size());
-        std::memcpy(bytes.data(), message.data(), message.size());
-        stream->write(
-            std::move(bytes),
-            [stream, client, debug_path](dojio::RingEngine& r2, Result<dojio::WriteResult<std::vector<std::byte>>> wr) {
-              if (!wr) {
-                fmt::print(stderr, "{}\n", wr.error().message);
-                r2.request_stop();
-                return;
-              }
-              stream->close_write([](dojio::RingEngine&, Result<void>) {});
-              auto buffer = std::vector<std::byte>(4096);
-              stream->read(std::move(buffer), [stream, client,
-                                               debug_path](dojio::RingEngine& r3,
-                                                           Result<dojio::ReadResult<std::vector<std::byte>>> result) {
-                if (!result) {
-                  fmt::print(stderr, "{}\n", result.error().message);
-                  r3.request_stop();
-                  return;
-                }
-                auto data = std::move(result->buffer);
-                data.resize(static_cast<std::size_t>(result->size));
-                std::string text;
-                for (const auto byte : data) {
-                  text.push_back(static_cast<char>(byte));
-                }
-                fmt::print("{}", text);
-                stream->close();
-                if (debug_path) {
-                  report_path_when_punched(r3, client, std::chrono::steady_clock::now() + std::chrono::seconds{3});
-                } else {
-                  r3.request_stop();
-                }
-              });
-            });
-      });
-    };
-    if (debug_path) {
-      // Establish the control channel, then wait for the hole punch before sending.
-      client->ping([client, run_echo = std::move(run_echo)](dojio::RingEngine& r, Result<PingResult> result) mutable {
-        if (!result) {
-          fmt::print(stderr, "{}\n", result.error().message);
-          r.request_stop();
-          return;
-        }
-        wait_punch_then(r, client, std::chrono::steady_clock::now() + std::chrono::seconds{5},
-                        [run_echo = std::move(run_echo)](dojio::RingEngine& r2) mutable { run_echo(r2); });
-      });
-    } else {
-      run_echo(*engine);
-    }
-    run_engine_until_done(*engine, std::chrono::seconds(20));
-    client->close();
-    return 0;
-  }
-
   if (command == "serve") {
     if (argc < 3) {
       print_usage();
@@ -365,17 +316,14 @@ int main(int argc, char** argv) {
     if (std::string_view(argv[2]) == "files") {
       std::string directory = ".";
       ServerOptions options;
+      options.advertise_host = advertised_host_override();
       // Hole punching needs a reachable DERP relay (control channel) and a STUN
       // responder so NAT'd peers learn their externally mapped endpoint, so both
       // are enabled by default here.
       options.enable_stun = true;
       for (int index = 3; index < argc; index += 1) {
         const std::string_view flag = argv[index];
-        if (flag == "--advertise-host" && index + 1 < argc) {
-          options.advertise_host = argv[++index];
-        } else if (flag == "--bind-host" && index + 1 < argc) {
-          options.derp_bind_host = argv[++index];
-        } else if (flag == "--derp-port" && index + 1 < argc) {
+        if (flag == "--derp-port" && index + 1 < argc) {
           options.derp_port = parse_port(argv[++index], "DERP port");
         } else if (flag == "--stun-port" && index + 1 < argc) {
           options.stun_port = parse_port(argv[++index], "STUN port");
@@ -424,17 +372,14 @@ int main(int argc, char** argv) {
       return 0;
     }
 
-    // Any other `serve` argument is the DERP port for the echo demo server.
+    // Any other `serve` argument is the DERP port for the demo TCP echo server.
     ServerOptions options;
+    options.advertise_host = advertised_host_override();
     options.enable_stun = true;
     options.derp_port = parse_port(argv[2], "DERP port");
     for (int i = 3; i < argc; i += 1) {
       const std::string_view flag = argv[i];
-      if (flag == "--advertise-host" && i + 1 < argc) {
-        options.advertise_host = argv[++i];
-      } else if (flag == "--bind-host" && i + 1 < argc) {
-        options.derp_bind_host = argv[++i];
-      } else if (flag == "--stun-port" && i + 1 < argc) {
+      if (flag == "--stun-port" && i + 1 < argc) {
         options.stun_port = parse_port(argv[++i], "STUN port");
       } else if (flag == "--stun-server" && i + 1 < argc) {
         options.stun_servers.emplace_back(argv[++i]);

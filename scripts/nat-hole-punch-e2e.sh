@@ -8,22 +8,23 @@
 #   peerB (10.2.0.2) -- natB (10.2.0.1 / 192.168.100.3, MASQUERADE,    --/
 #                        DNAT 3479/tcp + 3478/udp -> 10.2.0.2)
 #
-#   natA also runs a standalone STUN responder (`tailpeer stun 3478`) so peerB
+#   natA also runs a standalone STUN responder (`tailpeer tool stun 3478`) so peerB
 #   can learn its reflexive address 192.168.100.3:<port>; peerA learns its own
 #   192.168.100.2:<port> via peerB's STUN responder (DNAT'd 3478/udp).
 #
-# peerB runs `tailpeer serve 3479 --advertise-host 192.168.100.3 --stun-port 3478
-# --stun-server 192.168.100.2:3478` (DERP + STUN + TCP echo). peerA runs
-# `tailpeer ping --debug-path <tc-addr>` and `tailpeer echo ... --debug-path`.
+# peerB runs `TAILPEER_ADVERTISE_HOST=192.168.100.3 tailpeer serve 3479
+# --stun-port 3478 --stun-server 192.168.100.2:3478` (DERP + STUN + TCP echo).
+# peerA runs `tailpeer tool ping --debug-path <tc-addr>`. TAILPEER_ADVERTISE_HOST
+# is needed here because the auto-detected address (peerB's private 10.2.0.2) is
+# not the one peerA can reach: the DERP port is DNAT'd on the NAT's WAN address.
 #
 # The internal debug flag (--debug-path / TAILPEER_DEBUG_PATH=1) makes the CLI
 # print a machine-readable line after the operation:
 #   path=direct-udp|derp endpoint=<ip:port> state=<...> direct_sends=<n> derp_fallback_sends=<n> ...
 # This script asserts:
-#   1. ping  reports path=direct-udp with a 192.168.100.x (NAT'd public) endpoint
-#   2. echo  returns the payload AND reports path=direct-udp with direct_sends>0
-#      and derp_fallback_sends=0 (all data over the punched UDP path)
-#   3. negative control: with UDP forwarding dropped on natA, a fresh client
+#   1. `tool ping` reports path=direct-udp with a 192.168.100.x (NAT'd public)
+#      endpoint
+#   2. negative control: with UDP forwarding dropped on natA, a fresh client
 #      reports path=derp (the debug flag really reflects the path)
 #
 # Usage:
@@ -184,10 +185,10 @@ setup_netns() {
 run_netns() {
   setup_netns
   # STUN responder on natA's WAN address, so peerB can learn 192.168.100.3:<port>.
-  ip netns exec "$NS_NAT_A" "$BIN" stun "$STUN_PORT" >"$LOG_DIR/stun-nat-a.log" 2>&1 &
+  ip netns exec "$NS_NAT_A" "$BIN" tool stun "$STUN_PORT" >"$LOG_DIR/stun-nat-a.log" 2>&1 &
   PIDS+=($!)
-  # tailpeer server (DERP+STUN+echo) in peer B, behind natB with DNAT.
-  ip netns exec "$NS_B" "$BIN" serve "$DERP_PORT" --advertise-host "$WAN_B" --stun-port "$STUN_PORT" \
+  # tailpeer server (DERP+STUN+TCP echo demo) in peer B, behind natB with DNAT.
+  ip netns exec "$NS_B" env TAILPEER_ADVERTISE_HOST="$WAN_B" "$BIN" serve "$DERP_PORT" --stun-port "$STUN_PORT" \
       --stun-server "$WAN_A:$STUN_PORT" >"$LOG_DIR/serve-b.log" 2>&1 &
   PIDS+=($!)
   wait_for_addr "$LOG_DIR/serve-b.log"
@@ -214,12 +215,12 @@ setup_docker() {
   docker run -d --name tp-e2e-peer-b --network tp-e2e-b --ip "$PEER_B" "${vols[@]}" "$image" sleep infinity >/dev/null
   # STUN responder on the host (peers STUN the host WAN address -> their own
   # docker MASQUERADE mapping is reported back).
-  "$BIN" stun "$STUN_PORT" >"$LOG_DIR/stun-host.log" 2>&1 &
+  "$BIN" tool stun "$STUN_PORT" >"$LOG_DIR/stun-host.log" 2>&1 &
   PIDS+=($!)
   # DNAT the DERP port on the host WAN IP to the peer-b container.
   iptables -t nat -A PREROUTING -d "$HOST_WAN_IP" -p tcp --dport "$DERP_PORT" -j DNAT --to-destination "$PEER_B:$DERP_PORT"
   # start the tailpeer server in peer-b
-  docker exec -d tp-e2e-peer-b /tailpeer serve "$DERP_PORT" --advertise-host "$HOST_WAN_IP" \
+  docker exec -d -e TAILPEER_ADVERTISE_HOST="$HOST_WAN_IP" tp-e2e-peer-b /tailpeer serve "$DERP_PORT" \
       --stun-port "$STUN_PORT" --stun-server "$HOST_WAN_IP:$STUN_PORT" >"$LOG_DIR/serve-b.log" 2>&1
   wait_for_addr "$LOG_DIR/serve-b.log"
 }
@@ -268,10 +269,9 @@ main() {
   preflight
   if [ "$CHECK_ONLY" = 1 ]; then
     log "preflight OK (backend=$BACKEND_RESOLVED). Would build the NAT topology and run:"
-    log "  peerB: tailpeer serve $DERP_PORT --advertise-host <wanB> --stun-port $STUN_PORT --stun-server <wanA>:$STUN_PORT"
-    log "  peerA: tailpeer ping <tc> --debug-path      -> expect path=direct-udp endpoint=192.168.100.x"
-    log "  peerA: tailpeer echo <tc> 1234 msg --debug-path -> expect echo + direct_sends>0 derp_fallback_sends=0"
-    log "  negative control (UDP dropped on natA):    -> expect path=derp"
+    log "  peerB: TAILPEER_ADVERTISE_HOST=<wanB> tailpeer serve $DERP_PORT --stun-port $STUN_PORT --stun-server <wanA>:$STUN_PORT"
+    log "  peerA: tailpeer tool ping <tc> --debug-path -> expect path=direct-udp endpoint=192.168.100.x"
+    log "  negative control (UDP dropped on natA):      -> expect path=derp"
     return 0
   fi
 
@@ -282,21 +282,13 @@ main() {
 
   # 1. ping with the debug flag: hole punch must establish a direct UDP path
   #    whose endpoint is the NAT'd public address (not a 10.x private one).
-  run_in_peer_a ping "$TC" --debug-path >"$LOG_DIR/ping-a.log" 2>&1 || die "ping failed (see $LOG_DIR/ping-a.log)"
-  PING_LINE="$(check_path_line "$LOG_DIR/ping-a.log" direct-udp "ping --debug-path")"
+  run_in_peer_a tool ping "$TC" --debug-path >"$LOG_DIR/ping-a.log" 2>&1 || die "ping failed (see $LOG_DIR/ping-a.log)"
+  PING_LINE="$(check_path_line "$LOG_DIR/ping-a.log" direct-udp "tool ping --debug-path")"
   echo "$PING_LINE" | grep -q "endpoint=192\.168\.100\." || die "ping endpoint is not a NAT'd public address: $PING_LINE"
   echo "$PING_LINE" | grep -q "stun_responses=[1-9]" && log "STUN reflexive discovery confirmed on the client" \
     || log "note: stun_responses=0 on client (loopback-skip is expected only on 127.x; here it should be >0)"
 
-  # 2. echo (TCP overlay) with the debug flag: data must ride the direct UDP path.
-  run_in_peer_a echo "$TC" 1234 "nat-punch-pong" --debug-path >"$LOG_DIR/echo-a.log" 2>&1 || die "echo failed (see $LOG_DIR/echo-a.log)"
-  grep -q "nat-punch-pong" "$LOG_DIR/echo-a.log" || die "echo payload not returned (see $LOG_DIR/echo-a.log)"
-  ECHO_LINE="$(check_path_line "$LOG_DIR/echo-a.log" direct-udp "echo --debug-path")"
-  echo "$ECHO_LINE" | grep -qE "direct_sends=[1-9]" || die "echo data did not go direct: $ECHO_LINE"
-  echo "$ECHO_LINE" | grep -q "derp_fallback_sends=0" || die "echo used the DERP fallback: $ECHO_LINE"
-  log "echo round-trip OK and fully on direct UDP (direct_sends>0, derp_fallback_sends=0)"
-
-  # 3. negative control: drop UDP forwarding on natA -> fresh client must stay on DERP.
+  # 2. negative control: drop UDP forwarding on natA -> fresh client must stay on DERP.
   if [ "$BACKEND_RESOLVED" = "netns" ]; then
     ip netns exec "$NS_NAT_A" iptables -A FORWARD -o veth-e2e-wan-a -p udp -j DROP
   else
@@ -304,7 +296,7 @@ main() {
     iptables -A FORWARD -s "$LAN_A_NET" -p udp -j DROP
   fi
   sleep 1
-  run_in_peer_a ping "$TC" --debug-path >"$LOG_DIR/ping-blocked.log" 2>&1 || true
+  run_in_peer_a tool ping "$TC" --debug-path >"$LOG_DIR/ping-blocked.log" 2>&1 || true
   check_path_line "$LOG_DIR/ping-blocked.log" derp "negative control (UDP blocked)" >/dev/null
   if [ "$BACKEND_RESOLVED" = "netns" ]; then
     ip netns exec "$NS_NAT_A" iptables -D FORWARD -o veth-e2e-wan-a -p udp -j DROP
@@ -313,7 +305,7 @@ main() {
   fi
   log "negative control OK: with UDP blocked the debug flag reports path=derp"
 
-  log "PASS: tailpeer ping-pong between two NAT'd namespaces runs over direct UDP (hole punched), DERP only as control/fallback"
+  log "PASS: tailpeer tool ping between two NAT'd namespaces runs over direct UDP (hole punched), DERP only as control/fallback"
 }
 
 main "$@"
