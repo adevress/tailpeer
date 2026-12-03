@@ -3,15 +3,23 @@
 `libtailpeer` is a C++20, asynchronous reimplementation of the Tailcat peer-to-peer
 tunnel on top of [dojio](https://github.com/radiostreams/dojio) (`io_uring`).
 
-The library provides:
+Like tailcat, tailpeer allows to setup a direct connection between two hosts (even if these hosts are behind firewall)
 
-- Byte-exact Tailcat address (CBOR + base64url) and key primitives.
-- Meow discovery, DERP relay framing, STUN, and Disco wire codecs.
-- A userspace tunnel with encrypted frames, TCP streams, UDP flows, and listeners.
-- An async `Server` / `Client` API and the `tailpeer` CLI (`send`, `recv`, `ls`, `cp`, `serve files`).
-  `tailpeer serve files <dir>` serves a directory read-only; `tailpeer ls <tc-addr>[:path]` and
-  `tailpeer cp <source> <target>` use scp-style `<tc-addr>[:path]` remote arguments.
-- A hermetic loopback DERP/tunnel demo and unit tests.
+- Tailpeer does that by miming the (amazing!) protocol of tailscale and miming the tailcat architecture
+- Tailpeer will prefer to uses UDP hole bunching by default and DERP as a last resort
+- Tailpeer uses the same DERP server than Tailcat but allow to setup your own
+
+
+Operations supported
+- serve/copy/list files
+- forward ports
+- data pipes
+
+## What is the difference with tailcat ?
+
+Tailcat is a go binary
+Tailpeer is a C++ library that can also be integrated within an application for P2P communication.
+
 
 ## Build
 
@@ -21,12 +29,6 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-If libsodium/OpenSSL are installed in a non-standard prefix, set `PKG_CONFIG_PATH`
-before configuring. The demo can be run with:
-
-```sh
-./build/src/demo_loopback_derp_tunnel
-```
 
 ## Layout
 
