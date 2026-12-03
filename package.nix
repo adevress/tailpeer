@@ -21,7 +21,8 @@
   nixpkgs ? <nixpkgs>,
   system ? builtins.currentSystem,
   # Optional override for the dojio checkout (path or derivation).  Defaults to
-  # the upstream revision pinned below.
+  # the in-tree `base/dojio` checkout, then to the upstream revision pinned
+  # below.
   dojioSrc ? null,
   # Source tree to build; defaults to the directory containing this file.
   src ? ./.,
@@ -57,15 +58,23 @@ let
     in
     if parsed == null then "0.0.0" else builtins.head parsed;
 
+  # dojio is developed in lock-step with tailpeer and currently carries socket
+  # extensions that are not upstream yet (unconnected UDP `send_to`/`recv_from`,
+  # `IpEndpoint`, dual-stack `connect`).  Mirror `external/CMakeLists.txt` and
+  # prefer the in-tree checkout under `base/dojio`; the upstream fetch is only a
+  # last-resort placeholder for a tree that lacks `base/dojio`.
+  inTreeDojio = ./base/dojio;
   dojio =
     if dojioSrc != null then
       dojioSrc
+    else if builtins.pathExists (inTreeDojio + "/CMakeLists.txt") then
+      inTreeDojio
     else
       pkgs.fetchFromGitHub {
         owner = "radiostreams";
         repo = "dojio";
-        rev = "339796f9721071d574b18157f9720f4339b69639";
-        hash = "sha256-Lb9rg0YAEAyTeTTwnbdSKdpW93ty/P81KzwhJCXMKuA=";
+        rev = "a8e4a1d9dce97bf32fbdabbf5c6312b41f41bdd5";
+        hash = "sha256-7sI+8//frJrIkwMTuiYSJJN7vHK7YgoWdWX5Q/nAkDM=";
       };
 
   bool = b: if b then "ON" else "OFF";
@@ -94,6 +103,9 @@ let
       "-DFETCHCONTENT_SOURCE_DIR_NANOBENCH=${pkgs.nanobench.src}"
       "-DFETCHCONTENT_SOURCE_DIR_TL_EXPECTED=${pkgs.tl-expected.src}"
       "-DFETCHCONTENT_SOURCE_DIR_FMT=${pkgs.fmt.src}"
+      # dojio's demos parse their CLI with cxxopts; point FetchContent at the
+      # nixpkgs source so the build never needs the network.
+      "-DFETCHCONTENT_SOURCE_DIR_CXXOPTS=${pkgs.cxxopts.src}"
     ]
     ++ extraCmakeFlags;
 

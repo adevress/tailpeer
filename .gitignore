@@ -1,7 +1,11 @@
 build/
 build-*/
 .cache/
-base/
+# `base/tailcat` is a local reference checkout (kept out of the repository),
+# but `base/dojio` is the dojio fork tailpeer builds against and must ship with
+# the package so the flake source (which honours .gitignore) can see it.
+base/*
+!base/dojio/
 instructions/
 compile_commands.json
 *.o
