@@ -7,10 +7,12 @@
 #include <utility>
 
 #include <dojio/socket.hpp>
+#include <fmt/format.h>
 
 #include <tailpeer/magicsock.hpp>
 #include <tailpeer/meow.hpp>
 
+#include "log.hpp"
 #include "tunnel.hpp"
 
 namespace tailpeer {
@@ -22,6 +24,8 @@ namespace {
 bool is_disco_packet(const PmrVector<std::uint8_t>& payload) noexcept {
   return payload.size() >= 6U && std::equal(std::begin(k_disco_magic), std::end(k_disco_magic), payload.begin());
 }
+
+bool is_loopback(const dojio::Ipv4Endpoint& endpoint) noexcept { return (endpoint.address >> 24U) == 127U; }
 
 Result<dojio::Ipv4Endpoint> endpoint_for(const ConnInfo& info) {
   if (info.region.empty() || info.region.front().nodes.empty()) {
@@ -75,6 +79,14 @@ public:
       return tl::unexpected(endpoint.error());
     }
     endpoint_ = *endpoint;
+    log(LogLevel::Debug, "client: tailcat address parsed, server node key {}, DERP relay {}", server_key_.to_string(),
+        endpoint_to_string(endpoint_));
+    if (is_loopback(endpoint_)) {
+      log(LogLevel::Warn,
+          "client: the tailcat address advertises loopback DERP relay {}; it is only reachable from the "
+          "server host itself",
+          endpoint_to_string(endpoint_));
+    }
 
     // Magicsock: the direct UDP path selector. DERP stays the control channel
     // and the fallback relay; data goes direct once hole punching succeeds.
@@ -111,6 +123,7 @@ public:
       return;
     }
     connecting_ = true;
+    log(LogLevel::Debug, "client: opening DERP control channel to {} for tunnel setup", endpoint_to_string(endpoint_));
     derp_client_ = std::make_shared<DerpClient>(ring_, key_, server_key_, psk_, resource_);
     derp_client_->connect(
         endpoint_, [this](std::shared_ptr<DerpConnection> connection) { on_ready(std::move(connection)); },
@@ -138,6 +151,7 @@ public:
     connection->set_meowed_handler([this](std::shared_ptr<DerpConnection>) {
       // Meow handshake done: advertise our endpoints so the server starts
       // hole punching (Disco Ping/Pong over direct UDP).
+      log(LogLevel::Debug, "client: Meow handshake complete, advertising local endpoints (CallMeMaybe)");
       if (magicsock_) {
         magicsock_->send_call_me_maybe(server_key_);
       }
@@ -149,6 +163,7 @@ public:
       }
     });
     connection->set_close_handler([this](std::shared_ptr<DerpConnection>) {
+      log(LogLevel::Warn, "client: DERP relay connection closed");
       session_.reset();
       derp_conn_.reset();
       connecting_ = false;
@@ -158,6 +173,7 @@ public:
     });
     session_ = session;
     connecting_ = false;
+    log(LogLevel::Debug, "client: DERP session ready, sending MeowPing to register with the server");
     // Register with the server (MeowPing) so it learns our NodePublic +
     // DiscoPublic and answers our CallMeMaybe with its own.
     connection->send_packet(encode_meow_ping(key_.public_key(), key_.disco_public_key(), resource_));
@@ -171,7 +187,33 @@ public:
   void on_connect_error(TailpeerError error) {
     connecting_ = false;
     derp_client_.reset();
-    fail_waiters(std::move(error));
+    auto described = describe_connect_failure(std::move(error));
+    // The enriched error is returned to the caller (which reports it); log it
+    // only in --verbose so it is not printed twice.
+    log(LogLevel::Debug, "client: tunnel setup failed: {}", described.message);
+    fail_waiters(std::move(described));
+  }
+
+  /// Turns a bare connect failure into an actionable diagnostic: which relay
+  /// was tried, why it failed, and how to fix a loopback/self-advertised relay.
+  [[nodiscard]] TailpeerError describe_connect_failure(TailpeerError error) const {
+    const std::string relay = endpoint_to_string(endpoint_);
+    std::string message =
+        fmt::format("cannot reach the DERP relay advertised by this tailcat address: {}", error.message);
+    if (is_loopback(endpoint_)) {
+      message +=
+          fmt::format(". {} is a loopback address, so only the server host itself can connect to it and the tunnel "
+                      "can never bootstrap from another machine. Fix: restart the server advertising a reachable "
+                      "address, e.g. `tailpeer serve files <directory> --advertise-host <reachable-ip>` (the server "
+                      "binds the relay on all interfaces by default).",
+                      relay);
+    } else {
+      message +=
+          fmt::format(". Check that the server is running, that its DERP relay listens on {}{}, and that no firewall "
+                      "blocks TCP to it",
+                      relay, error.sys_errno != 0 ? fmt::format(" (errno {})", error.sys_errno) : std::string{});
+    }
+    return make_error(error.opcode, std::move(message), error.sys_errno);
   }
 
   void fail_waiters(TailpeerError error) {
@@ -218,6 +260,7 @@ public:
         callback(ring_, tl::unexpected(connected.error()));
         return;
       }
+      log(LogLevel::Debug, "client: requesting tunnel TCP stream to remote port {}", port);
       auto stream = session_->open_tcp(port);
       if (!stream) {
         callback(ring_, tl::unexpected(stream.error()));

@@ -6,6 +6,7 @@
 #include <memory>
 #include <memory_resource>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include <dojio/fd.hpp>
@@ -52,6 +53,9 @@ enum class PeerPathState : std::uint8_t {
   Degraded = 3,     ///< direct path silent beyond the heartbeat timeout
 };
 
+/// Short name of a path state ("NoPath", "Probing", "DirectActive", "Degraded").
+[[nodiscard]] std::string_view to_string(PeerPathState state) noexcept;
+
 struct MagicsockOptions {
   /// STUN servers (RFC 5389 binding) used to discover reflexive endpoints.
   std::vector<IpEndpoint> stun_servers;
@@ -85,6 +89,7 @@ struct MagicsockStats {
   std::uint64_t stun_responses = 0;
   std::uint64_t data_packets_received = 0; ///< non-disco UDP datagrams delivered to the handler
   std::uint64_t udp_recv_errors = 0;
+  std::uint64_t udp_send_errors = 0; ///< direct-path sends rejected by the kernel (e.g. message too large)
 };
 
 class Magicsock;

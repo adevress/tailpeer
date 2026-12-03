@@ -4,6 +4,7 @@
 #include <tailpeer/client.hpp>
 #include <tailpeer/derp_frame.hpp>
 #include <tailpeer/derp_map.hpp>
+#include <tailpeer/diagnostics.hpp>
 #include <tailpeer/disco.hpp>
 #include <tailpeer/error.hpp>
 #include <tailpeer/filter.hpp>

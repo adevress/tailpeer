@@ -7,16 +7,19 @@
 #include <utility>
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <dojio/operations.hpp>
+#include <fmt/format.h>
 
 #include <tailpeer/magicsock.hpp>
 #include <tailpeer/meow.hpp>
 #include <tailpeer/stun.hpp>
 
+#include "log.hpp"
 #include "tunnel.hpp"
 
 namespace tailpeer {
@@ -33,6 +36,78 @@ std::uint16_t read_be16(std::span<const std::uint8_t> data, std::size_t offset) 
 std::uint32_t read_be32(std::span<const std::uint8_t> data, std::size_t offset) {
   return (static_cast<std::uint32_t>(data[offset]) << 24U) | (static_cast<std::uint32_t>(data[offset + 1U]) << 16U) |
          (static_cast<std::uint32_t>(data[offset + 2U]) << 8U) | static_cast<std::uint32_t>(data[offset + 3U]);
+}
+
+bool is_private_ipv4(std::uint32_t address) noexcept {
+  const std::uint32_t first = (address >> 24U) & 0xFFU;
+  const std::uint32_t second = (address >> 16U) & 0xFFU;
+  if (first == 10U || first == 127U || first == 0U) {
+    return true;
+  }
+  if (first == 172U && second >= 16U && second <= 31U) {
+    return true;
+  }
+  if (first == 192U && second == 168U) {
+    return true;
+  }
+  // 169.254.0.0/16 link-local and 100.64.0.0/10 CGNAT (carrier NAT, overlays).
+  if (first == 169U && second == 254U) {
+    return true;
+  }
+  return first == 100U && second >= 64U && second <= 127U;
+}
+
+std::string format_ipv4(std::uint32_t address) {
+  return fmt::format("{}.{}.{}.{}", (address >> 24U) & 0xFFU, (address >> 16U) & 0xFFU, (address >> 8U) & 0xFFU,
+                     address & 0xFFU);
+}
+
+/// Picks the address advertised in the tailcat address: the first globally
+/// routable IPv4 of this host, falling back to a private one. Returns an empty
+/// string when the host has no usable address.
+std::string detect_advertise_host() {
+  ifaddrs* interfaces = nullptr;
+  if (::getifaddrs(&interfaces) != 0) {
+    return {};
+  }
+  std::string global_choice;
+  std::string private_choice;
+  for (ifaddrs* it = interfaces; it != nullptr; it = it->ifa_next) {
+    if (it->ifa_addr == nullptr || it->ifa_addr->sa_family != AF_INET) {
+      continue;
+    }
+    const auto* address = reinterpret_cast<const sockaddr_in*>(it->ifa_addr);
+    const std::uint32_t host_address = ntohl(address->sin_addr.s_addr);
+    if (host_address == 0U) {
+      continue;
+    }
+    if (is_private_ipv4(host_address)) {
+      if (private_choice.empty()) {
+        private_choice = format_ipv4(host_address);
+      }
+      continue;
+    }
+    if (global_choice.empty()) {
+      global_choice = format_ipv4(host_address);
+    }
+  }
+  ::freeifaddrs(interfaces);
+  return !global_choice.empty() ? global_choice : private_choice;
+}
+
+/// Resolves ServerOptions::derp_bind_host to a host-order IPv4 address;
+/// empty (or "0.0.0.0"/"*") means all interfaces.
+Result<std::uint32_t> resolve_bind_address(const std::string& host) {
+  if (host.empty() || host == "0.0.0.0" || host == "*") {
+    return 0U;
+  }
+  const auto parsed = dojio::Ipv4Endpoint::parse(host, 0);
+  if (!parsed) {
+    return tl::unexpected(
+        make_error(ErrorOpcode::InvalidAddress,
+                   fmt::format("DERP bind host '{}' is not an IPv4 address (use 0.0.0.0 for all interfaces)", host)));
+  }
+  return parsed->address;
 }
 
 } // namespace
@@ -153,22 +228,37 @@ public:
       psk_ = options_.preshared_key;
     }
 
+    if (options_.advertise_host.empty()) {
+      options_.advertise_host = detect_advertise_host();
+      if (options_.advertise_host.empty()) {
+        options_.advertise_host = "127.0.0.1";
+      }
+      log(LogLevel::Debug, "server: advertise_host not set, auto-detected {}", options_.advertise_host);
+    }
+    const auto bind_address = resolve_bind_address(options_.derp_bind_host);
+    if (!bind_address) {
+      return tl::unexpected(bind_address.error());
+    }
+
     derp_ = std::make_shared<DerpServer>(ring_, key_, psk_, resource_);
     auto started = derp_->start(
-        options_.derp_port,
+        *bind_address, options_.derp_port,
         [this](std::shared_ptr<DerpConnection> connection) { on_derp_connection(std::move(connection)); },
         [](TailpeerError error) { (void)error; });
     if (!started) {
       return tl::unexpected(started.error());
     }
+    log(LogLevel::Debug, "server: DERP relay listening on {}:{}",
+        options_.derp_bind_host.empty() ? std::string("0.0.0.0") : options_.derp_bind_host, derp_->port());
 
     // Optional built-in STUN responder (advertised in the tailcat address).
-    if (options_.stun_port != 0) {
+    if (options_.stun_port != 0 || options_.enable_stun) {
       stun_ = std::make_shared<StunResponder>(ring_, resource_);
       auto started_stun = stun_->start(options_.stun_port);
       if (!started_stun) {
         return tl::unexpected(started_stun.error());
       }
+      log(LogLevel::Debug, "server: STUN responder listening on 0.0.0.0:{}", stun_->port());
     }
 
     // Magicsock: the direct UDP path selector. DERP stays the control channel
@@ -180,6 +270,17 @@ public:
       regions.push_back(*options_.region);
     }
     ms_options.stun_servers = stun_servers_from_derp_map(regions);
+    // Discover our own reflexive endpoint through our STUN responder: a server
+    // behind NAT must advertise its mapped address, not just its private
+    // interface addresses. Harmless when hairpin NAT is unavailable (timeout).
+    if (stun_) {
+      const auto advertised_stun = dojio::Ipv4Endpoint::parse(options_.advertise_host, stun_->port());
+      if (advertised_stun) {
+        ms_options.stun_servers.push_back(*advertised_stun);
+        log(LogLevel::Debug, "server: magicsock STUN server {} (self, for reflexive endpoint discovery)",
+            endpoint_to_string(*advertised_stun));
+      }
+    }
     for (const auto& server : options_.stun_servers) {
       const auto colon = server.rfind(':');
       if (colon == std::string::npos) {
@@ -213,6 +314,7 @@ public:
     magicsock_->start();
 
     build_addr();
+    log(LogLevel::Info, "server: ready, tailcat address {}", addr_.str());
     return {};
   }
 
@@ -240,6 +342,7 @@ public:
     auto listener = std::make_shared<TunnelListener>(ring_, port, resource_);
     listener->set_close_handler([this, port]() { listeners_.erase(port); });
     listeners_[port] = listener;
+    log(LogLevel::Debug, "server: listening on tunnel TCP port {}", port);
     for (auto& [key, session] : sessions_) {
       session->register_listener(port, listener);
     }
@@ -250,6 +353,7 @@ public:
     auto listener = std::make_shared<TunnelListener>(ring_, port, resource_);
     listener->set_close_handler([this, port]() { listeners_.erase(port); });
     listeners_[port] = listener;
+    log(LogLevel::Debug, "server: listening on tunnel UDP port {}", port);
     for (auto& [key, session] : sessions_) {
       session->register_listener(port, listener);
     }
@@ -347,6 +451,10 @@ private:
     info.preshared_key = psk_;
     info.hybrid = options_.hybrid;
 
+    // The STUN responder binds an ephemeral port when enable_stun is set, so
+    // advertise the port it actually got.
+    const auto stun_port = stun_ ? stun_->port() : options_.stun_port;
+
     DerpRegion region;
     if (options_.region.has_value()) {
       region = *options_.region;
@@ -375,8 +483,8 @@ private:
         if (node.derp_port == 0) {
           node.derp_port = static_cast<std::int32_t>(derp_->port());
         }
-        if (options_.stun_port != 0) {
-          node.stun_port = options_.stun_port;
+        if (stun_port != 0) {
+          node.stun_port = static_cast<std::int32_t>(stun_port);
         }
         node.insecure_for_tests = true;
       }
@@ -389,8 +497,8 @@ private:
       node.region_id = region.region_id;
       node.host_name = options_.advertise_host;
       node.derp_port = static_cast<std::int32_t>(derp_->port());
-      if (options_.stun_port != 0) {
-        node.stun_port = options_.stun_port;
+      if (stun_port != 0) {
+        node.stun_port = static_cast<std::int32_t>(stun_port);
       }
       node.insecure_for_tests = true;
       region.nodes.push_back(std::move(node));
@@ -403,9 +511,11 @@ private:
   void on_derp_connection(std::shared_ptr<DerpConnection> connection) {
     connection->set_ready_handler([this](std::shared_ptr<DerpConnection> conn, NodePublic client_key) {
       if (allow_client_ && !allow_client_(client_key)) {
+        log(LogLevel::Warn, "server: rejecting client {} (not allowed)", client_key.to_string());
         conn->close();
         return;
       }
+      log(LogLevel::Debug, "server: DERP session established with client {}", client_key.to_string());
       conns_[client_key] = conn;
       auto session =
           std::make_shared<TunnelSession>(ring_, std::make_shared<MagicsockTransport>(magicsock_, client_key),
@@ -457,12 +567,15 @@ private:
       // The MeowPing carries the client's NodePublic + DiscoPublic: register the
       // peer in magicsock and advertise our endpoints via CallMeMaybe (DERP).
       conn->set_meow_handler([this](std::shared_ptr<DerpConnection>, MeowPing meow) {
+        log(LogLevel::Debug, "server: MeowPing from client {} (disco {}), registering for hole punching",
+            meow.node_public.to_string(), meow.disco_public.to_string());
         if (magicsock_) {
           magicsock_->add_peer(meow.node_public, meow.disco_public);
           magicsock_->send_call_me_maybe(meow.node_public);
         }
       });
       conn->set_close_handler([this, client_key](std::shared_ptr<DerpConnection>) {
+        log(LogLevel::Debug, "server: DERP session with client {} closed", client_key.to_string());
         conns_.erase(client_key);
         if (magicsock_) {
           magicsock_->remove_peer(client_key);

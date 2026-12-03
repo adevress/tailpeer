@@ -28,12 +28,24 @@ struct ServerOptions {
   std::optional<DerpRegion> region{};
   std::int64_t region_id = 0;
   std::string derp_map_url{};
-  std::string advertise_host = "127.0.0.1";
+  /// Host advertised in the tailcat address for the DERP relay (and STUN).
+  /// Empty (default) auto-detects a non-loopback IPv4 address of this host so
+  /// that remote peers can bootstrap the tunnel; "127.0.0.1" keeps the server
+  /// local-only (tests, loopback demos).
+  std::string advertise_host{};
+  /// Local address the DERP relay TCP listener binds to. Empty (default) binds
+  /// all interfaces (0.0.0.0) so that remote peers can reach the relay;
+  /// "127.0.0.1" restricts it to this host.
+  std::string derp_bind_host{};
   std::uint16_t derp_port = 0; ///< 0 = choose an ephemeral port
   /// When non-zero, also serve STUN (RFC 5389 binding) on this UDP port and
   /// advertise it in the tailcat address, so NAT'd clients can discover their
   /// reflexive endpoint (like tailcat's derper). 0 = disabled.
   std::uint16_t stun_port = 0;
+  /// When true, serve STUN on an ephemeral UDP port (unless stun_port is set)
+  /// and advertise that port in the tailcat address. Needed for hole punching
+  /// through NAT: peers learn their externally mapped endpoint from it.
+  bool enable_stun = false;
   /// Extra STUN servers ("host:port") this server's own magicsock should query
   /// to learn its reflexive address (e.g. an outside STUN responder).
   std::vector<std::string> stun_servers{};

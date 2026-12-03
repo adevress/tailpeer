@@ -16,6 +16,7 @@
 #include <fmt/format.h>
 #include <tailpeer/addr.hpp>
 #include <tailpeer/client.hpp>
+#include <tailpeer/diagnostics.hpp>
 #include <tailpeer/magicsock.hpp>
 #include <tailpeer/server.hpp>
 #include <tailpeer/services/files.hpp>
@@ -30,13 +31,23 @@ void print_usage() {
              "  tailpeer parse <tc-address>\n"
              "  tailpeer ping <tc-address> [--debug-path]\n"
              "  tailpeer echo <tc-address> <port> <message> [--debug-path]\n"
-             "  tailpeer serve <port> [--advertise-host <host>] [--stun-port <port>] [--stun-server <host:port>]...\n"
-             "  tailpeer serve files [<directory>]\n"
+             "  tailpeer serve <port> [--advertise-host <host>] [--bind-host <host>] [--stun-port <port>]\n"
+             "                    [--stun-server <host:port>]...\n"
+             "  tailpeer serve files [<directory>] [--advertise-host <host>] [--bind-host <host>]\n"
+             "                      [--derp-port <port>] [--stun-port <port>] [--no-stun]\n"
              "  tailpeer stun <port>\n"
              "  tailpeer ls [-l] <tc-address>[:path]\n"
              "  tailpeer cp [-r] [-p] [-P <port>] <source> <target>\n"
              "  tailpeer send <tc-address> [port]\n"
              "  tailpeer recv [port]\n"
+             "\n"
+             "--verbose (or TAILPEER_VERBOSE=1) traces every tunnel setup phase for both\n"
+             "the client and the server: DERP relay connection, Meow handshake, endpoint\n"
+             "advertisement, UDP hole punching (STUN/Disco Ping-Pong), path promotion and\n"
+             "the file-service queries. Diagnostics go to stderr.\n"
+             "\n"
+             "serve files advertises the DERP relay on a reachable address by default; pass\n"
+             "--advertise-host when the auto-detected address is not the one peers can use.\n"
              "\n"
              "--debug-path (or TAILPEER_DEBUG_PATH=1) is an internal debug flag: after the\n"
              "operation it waits for the UDP hole punch and prints a machine-readable line\n"
@@ -57,6 +68,45 @@ int run_engine_until_done(dojio::RingEngine& engine, std::chrono::seconds timeou
 }
 
 /// First positional argument (skipping --flags) in argv[2..].
+/// True when --verbose is present on the command line or TAILPEER_VERBOSE is set.
+bool verbose_enabled(int argc, char** argv) {
+  for (int i = 0; i < argc; i += 1) {
+    if (std::strcmp(argv[i], "--verbose") == 0) {
+      return true;
+    }
+  }
+  const char* env = std::getenv("TAILPEER_VERBOSE");
+  return env != nullptr && std::strcmp(env, "0") != 0;
+}
+
+/// Routes tailpeer diagnostics to stderr. Always installed so that warnings and
+/// errors reach the user; --verbose lowers the threshold to LogLevel::Debug.
+void install_diagnostics(bool verbose) {
+  set_log_level(verbose ? LogLevel::Debug : LogLevel::Warn);
+  const auto start = std::chrono::steady_clock::now();
+  set_log_handler([start](LogLevel level, std::string_view message) {
+    // Relative timestamps make the ordering of tunnel phases and hole-punch
+    // attempts readable (e.g. "how long did promotion take?").
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+    const double seconds = static_cast<double>(elapsed.count()) / 1000.0;
+    fmt::print(stderr, "[{:>8.3f}s] [tailpeer {}] {}\n", seconds, to_string(level), message);
+  });
+}
+
+std::uint16_t parse_port(const char* text, const char* what) {
+  try {
+    const auto value = std::stoul(text);
+    if (value > 65535U) {
+      throw std::out_of_range("port");
+    }
+    return static_cast<std::uint16_t>(value);
+  } catch (const std::exception&) {
+    fmt::print(stderr, "invalid {}: {}\n", what, text);
+    std::exit(1);
+  }
+}
+
 std::string_view first_positional(int argc, char** argv, int from = 2) {
   for (int i = from; i < argc; i += 1) {
     if (argv[i][0] != '-') {
@@ -75,27 +125,6 @@ bool debug_path_enabled(int argc, char** argv) {
   }
   const char* env = std::getenv("TAILPEER_DEBUG_PATH");
   return env != nullptr && std::strcmp(env, "0") != 0;
-}
-
-std::string endpoint_to_string(const IpEndpoint& endpoint) {
-  return std::visit(
-      [](const auto& ep) -> std::string {
-        using T = std::decay_t<decltype(ep)>;
-        if constexpr (std::is_same_v<T, dojio::Ipv4Endpoint>) {
-          return fmt::format("{}.{}.{}.{}:{}", (ep.address >> 24U) & 0xFFU, (ep.address >> 16U) & 0xFFU,
-                             (ep.address >> 8U) & 0xFFU, ep.address & 0xFFU, ep.port);
-        } else {
-          std::string groups;
-          for (std::size_t i = 0; i < 16U; i += 2U) {
-            if (i != 0U) {
-              groups += ':';
-            }
-            groups += fmt::format("{:02x}{:02x}", ep.address[i], ep.address[i + 1U]);
-          }
-          return fmt::format("[{}]:{}", groups, ep.port);
-        }
-      },
-      endpoint);
 }
 
 const char* path_state_name(PeerPathState state) {
@@ -153,6 +182,17 @@ void report_path_when_punched(dojio::RingEngine& engine, const std::shared_ptr<C
 } // namespace
 
 int main(int argc, char** argv) {
+  install_diagnostics(verbose_enabled(argc, argv));
+  // Drop --verbose so the per-subcommand positional parsing stays unchanged.
+  std::vector<char*> filtered;
+  filtered.reserve(static_cast<std::size_t>(argc));
+  for (int i = 0; i < argc; i += 1) {
+    if (std::strcmp(argv[i], "--verbose") != 0) {
+      filtered.push_back(argv[i]);
+    }
+  }
+  argc = static_cast<int>(filtered.size());
+  argv = filtered.data();
   if (argc < 2) {
     print_usage();
     return 1;
@@ -324,8 +364,30 @@ int main(int argc, char** argv) {
     }
     if (std::string_view(argv[2]) == "files") {
       std::string directory = ".";
-      if (argc >= 4) {
-        directory = argv[3];
+      ServerOptions options;
+      // Hole punching needs a reachable DERP relay (control channel) and a STUN
+      // responder so NAT'd peers learn their externally mapped endpoint, so both
+      // are enabled by default here.
+      options.enable_stun = true;
+      for (int index = 3; index < argc; index += 1) {
+        const std::string_view flag = argv[index];
+        if (flag == "--advertise-host" && index + 1 < argc) {
+          options.advertise_host = argv[++index];
+        } else if (flag == "--bind-host" && index + 1 < argc) {
+          options.derp_bind_host = argv[++index];
+        } else if (flag == "--derp-port" && index + 1 < argc) {
+          options.derp_port = parse_port(argv[++index], "DERP port");
+        } else if (flag == "--stun-port" && index + 1 < argc) {
+          options.stun_port = parse_port(argv[++index], "STUN port");
+        } else if (flag == "--no-stun") {
+          options.enable_stun = false;
+        } else if (flag.starts_with("-")) {
+          fmt::print(stderr, "unknown serve files option: {}\n", flag);
+          print_usage();
+          return 1;
+        } else {
+          directory = argv[index];
+        }
       }
       // The CLI always serves read-only; a trailing :ro/:rw/:wo/:wo+ suffix is
       // accepted for compatibility but ignored.
@@ -339,8 +401,6 @@ int main(int argc, char** argv) {
       services::FileServiceConfig config;
       config.directory = directory;
       config.mode = services::FileServeMode::ReadOnly;
-      ServerOptions options;
-      options.advertise_host = "127.0.0.1";
       auto server_result = Server::create(*engine, options);
       if (!server_result) {
         fmt::print(stderr, "{}\n", server_result.error().message);
@@ -352,10 +412,12 @@ int main(int argc, char** argv) {
         fmt::print(stderr, "{}\n", attached.error().message);
         return 1;
       }
-      server->start([](dojio::RingEngine&, Result<Addr> addr) {
-        if (addr) {
-          fmt::print(stderr, "server address: {}\n", addr->str());
+      server->start([directory](dojio::RingEngine&, Result<Addr> addr) {
+        if (!addr) {
+          fmt::print(stderr, "{}\n", addr.error().message);
+          return;
         }
+        fmt::print(stderr, "serving {} read-only\nserver address: {}\n", directory, addr->str());
       });
       engine->process(dojio::RingEngine::ProcessMode::Forever);
       server->close();
@@ -364,14 +426,16 @@ int main(int argc, char** argv) {
 
     // Any other `serve` argument is the DERP port for the echo demo server.
     ServerOptions options;
-    options.advertise_host = "127.0.0.1";
-    options.derp_port = static_cast<std::uint16_t>(std::stoul(argv[2]));
+    options.enable_stun = true;
+    options.derp_port = parse_port(argv[2], "DERP port");
     for (int i = 3; i < argc; i += 1) {
       const std::string_view flag = argv[i];
       if (flag == "--advertise-host" && i + 1 < argc) {
         options.advertise_host = argv[++i];
+      } else if (flag == "--bind-host" && i + 1 < argc) {
+        options.derp_bind_host = argv[++i];
       } else if (flag == "--stun-port" && i + 1 < argc) {
-        options.stun_port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
+        options.stun_port = parse_port(argv[++i], "STUN port");
       } else if (flag == "--stun-server" && i + 1 < argc) {
         options.stun_servers.emplace_back(argv[++i]);
       } else {
@@ -585,9 +649,9 @@ int main(int argc, char** argv) {
 
   if (command == "recv") {
     services::RecvOptions options;
-    options.server.advertise_host = "127.0.0.1";
+    options.server.enable_stun = true;
     if (argc >= 3) {
-      options.server.derp_port = static_cast<std::uint16_t>(std::stoul(argv[2]));
+      options.server.derp_port = parse_port(argv[2], "DERP port");
     }
     bool done = false;
     services::recv_stream(

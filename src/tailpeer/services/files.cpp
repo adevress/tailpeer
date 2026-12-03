@@ -20,6 +20,8 @@
 #include <dojio/operations.hpp>
 #include <fmt/format.h>
 
+#include "log.hpp"
+
 namespace tailpeer::services {
 namespace {
 
@@ -60,9 +62,7 @@ std::string safe_join(const std::string& root, std::string_view relative) {
   return joined_text;
 }
 
-bool has_read_access(FileServeMode mode) {
-  return mode == FileServeMode::ReadOnly || mode == FileServeMode::ReadWrite;
-}
+bool has_read_access(FileServeMode mode) { return mode == FileServeMode::ReadOnly || mode == FileServeMode::ReadWrite; }
 
 bool has_write_access(FileServeMode mode) { return mode != FileServeMode::ReadOnly; }
 
@@ -110,8 +110,7 @@ bool write_all(int fd, const std::byte* data, std::size_t size) {
 // ---------------------------------------------------------------------------
 class FileSession : public std::enable_shared_from_this<FileSession> {
 public:
-  FileSession(dojio::RingEngine& ring, TcpStream stream, FileServiceConfig config,
-              std::pmr::memory_resource* resource)
+  FileSession(dojio::RingEngine& ring, TcpStream stream, FileServiceConfig config, std::pmr::memory_resource* resource)
       : ring_(ring), resource_(resource), stream_(std::move(stream)), config_(std::move(config)) {}
 
   void start() { read_line(); }
@@ -119,28 +118,28 @@ public:
 private:
   void read_line() {
     auto buffer = PmrVector<std::byte>(4096, resource_);
-    stream_.read(std::move(buffer),
-                 [self = shared_from_this()](dojio::RingEngine&,
-                                             Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
-                   if (!result || result->size == 0) {
-                     return;
-                   }
-                   auto bytes = std::move(result->buffer);
-                   const auto count = static_cast<std::size_t>(result->size);
-                   bytes.resize(count);
-                   append_bytes(self->line_buffer_, bytes, count);
-                   auto newline = self->line_buffer_.find('\n');
-                   if (newline == std::string::npos) {
-                     self->read_line();
-                     return;
-                   }
-                   auto line = self->line_buffer_.substr(0, newline);
-                   self->line_buffer_.erase(0, newline + 1);
-                   self->handle(trim(line));
-                 });
+    stream_.read(std::move(buffer), [self = shared_from_this()](
+                                        dojio::RingEngine&, Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
+      if (!result || result->size == 0) {
+        return;
+      }
+      auto bytes = std::move(result->buffer);
+      const auto count = static_cast<std::size_t>(result->size);
+      bytes.resize(count);
+      append_bytes(self->line_buffer_, bytes, count);
+      auto newline = self->line_buffer_.find('\n');
+      if (newline == std::string::npos) {
+        self->read_line();
+        return;
+      }
+      auto line = self->line_buffer_.substr(0, newline);
+      self->line_buffer_.erase(0, newline + 1);
+      self->handle(trim(line));
+    });
   }
 
   void handle(const std::string& text) {
+    tailpeer::detail::log(LogLevel::Debug, "files: server received request \"{}\"", text);
     if (text.starts_with("LS ")) {
       handle_ls(trim(text.substr(3)));
     } else if (text.starts_with("GET ")) {
@@ -148,14 +147,14 @@ private:
     } else if (text.starts_with("PUT ")) {
       handle_put(trim(text.substr(4)));
     } else {
+      tailpeer::detail::log(LogLevel::Warn, "files: server rejected unknown request \"{}\"", text);
       write_text("ERROR unknown command\n");
     }
   }
 
   void write_text(std::string text) {
     stream_.write(to_bytes(text, resource_),
-                  [self = shared_from_this()](dojio::RingEngine&,
-                                              Result<dojio::WriteResult<PmrVector<std::byte>>>) {
+                  [self = shared_from_this()](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>>) {
                     self->read_line();
                   });
   }
@@ -168,9 +167,11 @@ private:
     const auto full = safe_join(config_.directory, path);
     std::string response;
     response.reserve(256U);
+    std::size_t entries = 0;
     std::error_code error;
     if (std::filesystem::is_directory(full, error)) {
       for (const auto& entry : std::filesystem::directory_iterator(full, error)) {
+        entries += 1U;
         if (error) {
           break;
         }
@@ -192,6 +193,7 @@ private:
       response = "ERROR not found\n";
     }
     response += "END\n";
+    tailpeer::detail::log(LogLevel::Debug, "files: server listing \"{}\" -> {} entries", full, entries);
     write_text(std::move(response));
   }
 
@@ -211,12 +213,11 @@ private:
       write_text("ERROR stat failed\n");
       return;
     }
+    tailpeer::detail::log(LogLevel::Debug, "files: server sending \"{}\" ({} bytes)", full, size);
     auto header = fmt::format("SIZE {}\n", size);
     stream_.write(to_bytes(header, resource_),
-                  [self = shared_from_this(), full](dojio::RingEngine&,
-                                                    Result<dojio::WriteResult<PmrVector<std::byte>>>) {
-                    self->send_file(full);
-                  });
+                  [self = shared_from_this(), full](
+                      dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>>) { self->send_file(full); });
   }
 
   void send_file(const std::string& path) {
@@ -236,19 +237,19 @@ private:
         return;
       }
       buffer.resize(static_cast<std::size_t>(count));
-      self->stream_.write(std::move(buffer),
-                          [self, fd, step](dojio::RingEngine&,
-                                           Result<dojio::WriteResult<PmrVector<std::byte>>> written) {
-                            if (!written) {
-                              if (*fd >= 0) {
-                                ::close(*fd);
-                                *fd = -1;
-                              }
-                              self->stream_.close();
-                              return;
-                            }
-                            (*step)();
-                          });
+      self->stream_.write(
+          std::move(buffer),
+          [self, fd, step](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>> written) {
+            if (!written) {
+              if (*fd >= 0) {
+                ::close(*fd);
+                *fd = -1;
+              }
+              self->stream_.close();
+              return;
+            }
+            (*step)();
+          });
     };
     (*step)();
   }
@@ -259,11 +260,12 @@ private:
       return;
     }
     const auto full = safe_join(config_.directory, path);
-    stream_.write(to_bytes("READY\n", resource_),
-                  [self = shared_from_this(), full](dojio::RingEngine&,
-                                                    Result<dojio::WriteResult<PmrVector<std::byte>>>) {
-                    self->receive_file(full);
-                  });
+    tailpeer::detail::log(LogLevel::Debug, "files: server receiving \"{}\"", full);
+    stream_.write(
+        to_bytes("READY\n", resource_),
+        [self = shared_from_this(), full](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>>) {
+          self->receive_file(full);
+        });
   }
 
   void receive_file(const std::string& path) {
@@ -275,44 +277,41 @@ private:
     auto step = std::make_shared<std::function<void()>>();
     *step = [self = shared_from_this(), fd, step]() {
       auto buffer = PmrVector<std::byte>(k_transfer_chunk, self->resource_);
-      self->stream_.read(
-          std::move(buffer),
-          [self, fd, step](dojio::RingEngine&,
-                           Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
-            if (!result) {
-              if (*fd >= 0) {
-                ::close(*fd);
-                *fd = -1;
-              }
-              self->stream_.close();
-              return;
-            }
-            if (result->size == 0) {
-              if (*fd >= 0) {
-                ::close(*fd);
-                *fd = -1;
-              }
-              self->acknowledge_write();
-              return;
-            }
-            auto bytes = std::move(result->buffer);
-            const auto count = static_cast<std::size_t>(result->size);
-            if (!write_all(*fd, bytes.data(), count)) {
-              ::close(*fd);
-              *fd = -1;
-              self->stream_.close();
-              return;
-            }
-            (*step)();
-          });
+      self->stream_.read(std::move(buffer),
+                         [self, fd, step](dojio::RingEngine&, Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
+                           if (!result) {
+                             if (*fd >= 0) {
+                               ::close(*fd);
+                               *fd = -1;
+                             }
+                             self->stream_.close();
+                             return;
+                           }
+                           if (result->size == 0) {
+                             if (*fd >= 0) {
+                               ::close(*fd);
+                               *fd = -1;
+                             }
+                             self->acknowledge_write();
+                             return;
+                           }
+                           auto bytes = std::move(result->buffer);
+                           const auto count = static_cast<std::size_t>(result->size);
+                           if (!write_all(*fd, bytes.data(), count)) {
+                             ::close(*fd);
+                             *fd = -1;
+                             self->stream_.close();
+                             return;
+                           }
+                           (*step)();
+                         });
     };
     (*step)();
   }
 
   void acknowledge_write() {
     stream_.write(to_bytes("OK\n", resource_),
-                  [self = shared_from_this()](dojio::RingEngine&,
-                                              Result<dojio::WriteResult<PmrVector<std::byte>>>) {
+                  [self = shared_from_this()](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>>) {
                     self->stream_.close_write([](dojio::RingEngine&, Result<void>) {});
                   });
   }
@@ -340,32 +339,31 @@ public:
 private:
   void read_more() {
     auto buffer = PmrVector<std::byte>(4096, resource_);
-    stream_.read(std::move(buffer),
-                 [self = shared_from_this()](dojio::RingEngine& ring,
-                                             Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
-                   if (!result) {
-                     self->callback_(ring, tl::unexpected(result.error()));
-                     return;
-                   }
-                   if (result->size == 0) {
-                     self->callback_(ring, tl::unexpected(make_error(
-                                               ErrorOpcode::Closed, "connection closed before response")));
-                     return;
-                   }
-                   auto bytes = std::move(result->buffer);
-                   const auto count = static_cast<std::size_t>(result->size);
-                   bytes.resize(count);
-                   append_bytes(self->buffer_, bytes, count);
-                   auto newline = self->buffer_.find('\n');
-                   if (newline == std::string::npos) {
-                     self->read_more();
-                     return;
-                   }
-                   auto header = self->buffer_.substr(0, newline);
-                   auto rest = self->buffer_.substr(newline + 1);
-                   auto callback = std::move(self->callback_);
-                   callback(ring, std::make_pair(std::move(header), std::move(rest)));
-                 });
+    stream_.read(
+        std::move(buffer),
+        [self = shared_from_this()](dojio::RingEngine& ring, Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
+          if (!result) {
+            self->callback_(ring, tl::unexpected(result.error()));
+            return;
+          }
+          if (result->size == 0) {
+            self->callback_(ring, tl::unexpected(make_error(ErrorOpcode::Closed, "connection closed before response")));
+            return;
+          }
+          auto bytes = std::move(result->buffer);
+          const auto count = static_cast<std::size_t>(result->size);
+          bytes.resize(count);
+          append_bytes(self->buffer_, bytes, count);
+          auto newline = self->buffer_.find('\n');
+          if (newline == std::string::npos) {
+            self->read_more();
+            return;
+          }
+          auto header = self->buffer_.substr(0, newline);
+          auto rest = self->buffer_.substr(newline + 1);
+          auto callback = std::move(self->callback_);
+          callback(ring, std::make_pair(std::move(header), std::move(rest)));
+        });
   }
 
   TcpStream stream_;
@@ -388,47 +386,48 @@ std::optional<std::uint64_t> parse_size_header(const std::string& header) {
 /// Client for `LS <path>`: reads until the "END" terminator and parses entries.
 class LsOperation : public std::enable_shared_from_this<LsOperation> {
 public:
-  LsOperation(dojio::RingEngine& ring, std::shared_ptr<Client> client, TcpStream stream,
-              std::string remote_path, LsCallback callback, std::pmr::memory_resource* resource)
+  LsOperation(dojio::RingEngine& ring, std::shared_ptr<Client> client, TcpStream stream, std::string remote_path,
+              LsCallback callback, std::pmr::memory_resource* resource)
       : client_(std::move(client)), ring_(ring), resource_(resource), stream_(std::move(stream)),
         remote_path_(std::move(remote_path)), callback_(std::move(callback)) {}
 
   void start() {
-    stream_.write(to_bytes(fmt::format("LS {}\n", remote_path_), resource_),
-                  [self = shared_from_this()](dojio::RingEngine&,
-                                              Result<dojio::WriteResult<PmrVector<std::byte>>> written) {
-                    if (!written) {
-                      self->callback_(self->ring_, tl::unexpected(written.error()));
-                      return;
-                    }
-                    self->read_more();
-                  });
+    tailpeer::detail::log(LogLevel::Debug, "files: client requesting LS \"{}\" over the tunnel", remote_path_);
+    stream_.write(
+        to_bytes(fmt::format("LS {}\n", remote_path_), resource_),
+        [self = shared_from_this()](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>> written) {
+          if (!written) {
+            self->callback_(self->ring_, tl::unexpected(written.error()));
+            return;
+          }
+          self->read_more();
+        });
   }
 
 private:
   void read_more() {
     auto buffer = PmrVector<std::byte>(k_transfer_chunk, resource_);
-    stream_.read(std::move(buffer),
-                 [self = shared_from_this()](dojio::RingEngine& ring,
-                                             Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
-                   if (!result) {
-                     self->callback_(ring, tl::unexpected(result.error()));
-                     return;
-                   }
-                   if (result->size == 0) {
-                     self->finish(ring);
-                     return;
-                   }
-                   auto bytes = std::move(result->buffer);
-                   const auto count = static_cast<std::size_t>(result->size);
-                   bytes.resize(count);
-                   append_bytes(self->buffer_, bytes, count);
-                   if (self->complete()) {
-                     self->finish(ring);
-                     return;
-                   }
-                   self->read_more();
-                 });
+    stream_.read(
+        std::move(buffer),
+        [self = shared_from_this()](dojio::RingEngine& ring, Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
+          if (!result) {
+            self->callback_(ring, tl::unexpected(result.error()));
+            return;
+          }
+          if (result->size == 0) {
+            self->finish(ring);
+            return;
+          }
+          auto bytes = std::move(result->buffer);
+          const auto count = static_cast<std::size_t>(result->size);
+          bytes.resize(count);
+          append_bytes(self->buffer_, bytes, count);
+          if (self->complete()) {
+            self->finish(ring);
+            return;
+          }
+          self->read_more();
+        });
   }
 
   bool complete() const {
@@ -480,6 +479,7 @@ private:
       entry.is_dir = line.substr(third + 1) == "1";
       entries.push_back(std::move(entry));
     }
+    tailpeer::detail::log(LogLevel::Debug, "files: LS \"{}\" complete, {} entries", remote_path_, entries.size());
     callback_(ring, std::move(entries));
   }
 
@@ -495,23 +495,22 @@ private:
 /// Client for `GET <path>`: streams the remote file into a local path.
 class DownloadOperation : public std::enable_shared_from_this<DownloadOperation> {
 public:
-  DownloadOperation(dojio::RingEngine& ring, std::shared_ptr<Client> client, TcpStream stream,
-                    std::string remote_path, std::string local_path, CopyCallback callback,
-                    std::pmr::memory_resource* resource)
+  DownloadOperation(dojio::RingEngine& ring, std::shared_ptr<Client> client, TcpStream stream, std::string remote_path,
+                    std::string local_path, CopyCallback callback, std::pmr::memory_resource* resource)
       : client_(std::move(client)), ring_(ring), resource_(resource), stream_(std::move(stream)),
-        remote_path_(std::move(remote_path)), local_path_(std::move(local_path)),
-        callback_(std::move(callback)) {}
+        remote_path_(std::move(remote_path)), local_path_(std::move(local_path)), callback_(std::move(callback)) {}
 
   void start() {
-    stream_.write(to_bytes(fmt::format("GET {}\n", remote_path_), resource_),
-                  [self = shared_from_this()](dojio::RingEngine&,
-                                              Result<dojio::WriteResult<PmrVector<std::byte>>> written) {
-                    if (!written) {
-                      self->fail(written.error());
-                      return;
-                    }
-                    self->read_header();
-                  });
+    tailpeer::detail::log(LogLevel::Debug, "files: client requesting GET \"{}\" -> \"{}\"", remote_path_, local_path_);
+    stream_.write(
+        to_bytes(fmt::format("GET {}\n", remote_path_), resource_),
+        [self = shared_from_this()](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>> written) {
+          if (!written) {
+            self->fail(written.error());
+            return;
+          }
+          self->read_header();
+        });
   }
 
 private:
@@ -525,8 +524,8 @@ private:
 
   void read_header() {
     header_reader_ = std::make_shared<HeaderReader>(
-        stream_, [self = shared_from_this()](dojio::RingEngine& ring,
-                                             Result<std::pair<std::string, std::string>> result) {
+        stream_,
+        [self = shared_from_this()](dojio::RingEngine& ring, Result<std::pair<std::string, std::string>> result) {
           self->header_reader_.reset();
           if (!result) {
             self->fail(result.error());
@@ -549,7 +548,8 @@ private:
             return;
           }
           self->consume(ring, result->second);
-        }, resource_);
+        },
+        resource_);
     header_reader_->start();
   }
 
@@ -628,24 +628,23 @@ private:
 /// Client for `PUT <path>`: streams a local file to the remote server.
 class UploadOperation : public std::enable_shared_from_this<UploadOperation> {
 public:
-  UploadOperation(dojio::RingEngine& ring, std::shared_ptr<Client> client, TcpStream stream,
-                  std::string local_path, std::string remote_path, CopyCallback callback,
-                  std::pmr::memory_resource* resource)
+  UploadOperation(dojio::RingEngine& ring, std::shared_ptr<Client> client, TcpStream stream, std::string local_path,
+                  std::string remote_path, CopyCallback callback, std::pmr::memory_resource* resource)
       : client_(std::move(client)), ring_(ring), resource_(resource), stream_(std::move(stream)),
-        local_path_(std::move(local_path)), remote_path_(std::move(remote_path)),
-        callback_(std::move(callback)) {}
+        local_path_(std::move(local_path)), remote_path_(std::move(remote_path)), callback_(std::move(callback)) {}
 
   void start() {
-    stream_.write(to_bytes(fmt::format("PUT {}\n", remote_path_), resource_),
-                  [self = shared_from_this()](dojio::RingEngine& ring,
-                                              Result<dojio::WriteResult<PmrVector<std::byte>>> written) {
-                    if (!written) {
-                      self->fail(written.error());
-                      return;
-                    }
-                    self->expecting_ready_ = true;
-                    self->read_reply(ring);
-                  });
+    tailpeer::detail::log(LogLevel::Debug, "files: client uploading \"{}\" -> \"{}\"", local_path_, remote_path_);
+    stream_.write(
+        to_bytes(fmt::format("PUT {}\n", remote_path_), resource_),
+        [self = shared_from_this()](dojio::RingEngine& ring, Result<dojio::WriteResult<PmrVector<std::byte>>> written) {
+          if (!written) {
+            self->fail(written.error());
+            return;
+          }
+          self->expecting_ready_ = true;
+          self->read_reply(ring);
+        });
   }
 
 private:
@@ -659,8 +658,8 @@ private:
 
   void read_reply(dojio::RingEngine& ring) {
     header_reader_ = std::make_shared<HeaderReader>(
-        stream_, [self = shared_from_this()](dojio::RingEngine& reply_ring,
-                                             Result<std::pair<std::string, std::string>> result) {
+        stream_,
+        [self = shared_from_this()](dojio::RingEngine& reply_ring, Result<std::pair<std::string, std::string>> result) {
           self->header_reader_.reset();
           if (!result) {
             self->fail(result.error());
@@ -686,7 +685,8 @@ private:
             return;
           }
           self->finish(reply_ring);
-        }, resource_);
+        },
+        resource_);
     header_reader_->start();
     (void)ring;
   }
@@ -808,30 +808,26 @@ void list_files_impl(dojio::RingEngine& ring, LsOptions options, LsCallback call
     return;
   }
   auto client = std::shared_ptr<Client>(std::move(*client_result));
-  client->dial_tcp_port(options.port,
-                        [client, options, callback = std::move(callback), resource](
-                            dojio::RingEngine& r, Result<TcpStream> stream_result) mutable {
-                          if (!stream_result) {
-                            callback(r, tl::unexpected(stream_result.error()));
-                            return;
-                          }
-                          auto operation = std::make_shared<LsOperation>(
-                              r, client, std::move(*stream_result), options.remote_path, std::move(callback),
-                              resource);
-                          operation->start();
-                        });
+  client->dial_tcp_port(options.port, [client, options, callback = std::move(callback),
+                                       resource](dojio::RingEngine& r, Result<TcpStream> stream_result) mutable {
+    if (!stream_result) {
+      callback(r, tl::unexpected(stream_result.error()));
+      return;
+    }
+    auto operation = std::make_shared<LsOperation>(r, client, std::move(*stream_result), options.remote_path,
+                                                   std::move(callback), resource);
+    operation->start();
+  });
 }
 
 void copy_files_impl(dojio::RingEngine& ring, CpOptions options, CopyCallback callback,
                      std::pmr::memory_resource* resource) {
   if (options.sources.size() != 1U) {
-    callback(ring, tl::unexpected(
-                       make_error(ErrorOpcode::InvalidArgument, "copy_files supports exactly one source")));
+    callback(ring, tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "copy_files supports exactly one source")));
     return;
   }
   if (options.recursive) {
-    callback(ring, tl::unexpected(
-                       make_error(ErrorOpcode::InvalidArgument, "recursive copy is not supported yet")));
+    callback(ring, tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "recursive copy is not supported yet")));
     return;
   }
   auto client_result = Client::create(ring, options.client, resource);
@@ -840,25 +836,22 @@ void copy_files_impl(dojio::RingEngine& ring, CpOptions options, CopyCallback ca
     return;
   }
   auto client = std::shared_ptr<Client>(std::move(*client_result));
-  client->dial_tcp_port(options.port,
-                        [client, options, callback = std::move(callback), resource](
-                            dojio::RingEngine& r, Result<TcpStream> stream_result) mutable {
-                          if (!stream_result) {
-                            callback(r, tl::unexpected(stream_result.error()));
-                            return;
-                          }
-                          if (options.direction == CopyDirection::Download) {
-                            auto operation = std::make_shared<DownloadOperation>(
-                                r, client, std::move(*stream_result), options.sources.front(),
-                                options.target, std::move(callback), resource);
-                            operation->start();
-                            return;
-                          }
-                          auto operation = std::make_shared<UploadOperation>(
-                              r, client, std::move(*stream_result), options.sources.front(),
-                              options.target, std::move(callback), resource);
-                          operation->start();
-                        });
+  client->dial_tcp_port(options.port, [client, options, callback = std::move(callback),
+                                       resource](dojio::RingEngine& r, Result<TcpStream> stream_result) mutable {
+    if (!stream_result) {
+      callback(r, tl::unexpected(stream_result.error()));
+      return;
+    }
+    if (options.direction == CopyDirection::Download) {
+      auto operation = std::make_shared<DownloadOperation>(
+          r, client, std::move(*stream_result), options.sources.front(), options.target, std::move(callback), resource);
+      operation->start();
+      return;
+    }
+    auto operation = std::make_shared<UploadOperation>(r, client, std::move(*stream_result), options.sources.front(),
+                                                       options.target, std::move(callback), resource);
+    operation->start();
+  });
 }
 
 Result<void> attach_file_service(dojio::RingEngine& ring, Server& server, FileServiceConfig config,

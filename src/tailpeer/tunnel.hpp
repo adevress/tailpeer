@@ -21,10 +21,60 @@
 #include <tailpeer/key.hpp>
 #include <tailpeer/magicsock.hpp>
 #include <tailpeer/meow.hpp>
+#include <tailpeer/netstack.hpp>
 #include <tailpeer/pmr.hpp>
 #include <tailpeer/stream.hpp>
 
 namespace tailpeer::detail {
+
+/// Largest encrypted tunnel packet sent in one UDP datagram: upstream tailcat's
+/// MaxUDPPayload (tailcat.go), i.e. the tunnel MTU (1280) minus the IPv6 and UDP
+/// headers. Sending more would require IP fragmentation, which firewalls, NATs
+/// and CGNATs commonly drop.
+inline constexpr std::size_t k_max_udp_datagram = k_max_udp_payload;
+/// Wire overhead per encrypted stream packet, counting every field added on the
+/// way to a UDP datagram:
+///   8-byte AEAD counter (in the clear)
+/// + 9-byte tunnel frame header (type, stream id, length)
+/// + 8-byte DataSeq sequence number
+/// + 16-byte AEAD authentication tag
+/// A full-MTU segment must fit `k_max_udp_datagram` exactly; missing any field
+/// here makes the datagram exceed tailcat's 1232-byte MaxUDPPayload, which the
+/// kernel rejects or firewalls drop. The "tunnel frames fit the tunnel MTU" test
+/// locks this in (it caught the missing sequence field).
+inline constexpr std::size_t k_tunnel_frame_overhead = 8U + 9U + 8U + 16U;
+/// Largest application chunk carried by one Data frame.
+inline constexpr std::size_t k_max_tunnel_data = k_max_udp_datagram - k_tunnel_frame_overhead;
+
+// ---------------------------------------------------------------------------
+// Reliable stream transport parameters.
+//
+// Upstream tailcat runs SSH/SFTP over TCP provided by its userspace netstack
+// (tailscale.com/wgengine/netstack: gVisor TCP) on top of WireGuard packets that
+// magicsock carries over direct UDP or DERP. This build has no gVisor: the tunnel
+// stream layer is the netstack equivalent (see netstack.hpp), so it must provide
+// the sequencing, retransmission and flow control that TCP provides upstream.
+// The values below follow the usual TCP starting points (10*MSS initial window,
+// 64 KiB slow-start threshold, 256 KiB window) and upstream's 1280-byte MTU.
+// ---------------------------------------------------------------------------
+/// Maximum stream payload per DataSeq frame (one UDP datagram).
+inline constexpr std::size_t k_stream_mss = k_max_tunnel_data;
+/// Advertised receive window (flow control): bounds in-flight data so the peer
+/// never overruns our UDP socket buffers, as TCP's window does upstream.
+inline constexpr std::size_t k_stream_recv_window = 256U * 1024U;
+/// Producer backpressure: the pending write callback is deferred above the high
+/// water mark and released below the low water mark.
+inline constexpr std::size_t k_stream_send_high_water = 256U * 1024U;
+inline constexpr std::size_t k_stream_send_low_water = 64U * 1024U;
+/// Initial congestion window / slow-start threshold (TCP Reno).
+inline constexpr std::size_t k_stream_initial_cwnd = 10U * k_stream_mss;
+inline constexpr std::size_t k_stream_ssthresh = 64U * 1024U;
+inline constexpr std::size_t k_stream_max_cwnd = 1024U * 1024U;
+/// Retransmission timer: base RTO, exponential backoff ceiling, retry limit
+/// (after which the stream is reset, like a TCP that gave up).
+inline constexpr auto k_stream_initial_rto = std::chrono::milliseconds{200};
+inline constexpr auto k_stream_max_rto = std::chrono::seconds{5};
+inline constexpr std::uint32_t k_stream_max_retransmits = 12;
 
 enum class TunnelFrameType : std::uint8_t {
   OpenTcp = 1,
@@ -36,6 +86,15 @@ enum class TunnelFrameType : std::uint8_t {
   Reset = 7,
   Datagram = 8,
   CloseUdp = 9,
+  /// Sequence-numbered stream data: u64 seq (BE) followed by the bytes.
+  /// Sequences are byte offsets, exactly like TCP, so a stream survives loss,
+  /// reordering and a mid-stream switch between the direct UDP and DERP paths.
+  DataSeq = 10,
+  /// Cumulative ACK for a stream: u64 next expected seq (BE) + u32 receive
+  /// window in bytes (BE).
+  Ack = 11,
+  /// End of stream at u64 final seq (BE); consumes one sequence number.
+  FinSeq = 12,
 };
 
 struct TunnelFrame {
@@ -241,7 +300,10 @@ private:
   friend class TunnelListener;
 
   void send_data(std::uint32_t id, std::span<const std::uint8_t> bytes);
+  void send_data_seq(std::uint32_t id, std::uint64_t seq, std::span<const std::uint8_t> bytes);
+  void send_ack(std::uint32_t id, std::uint64_t next_seq, std::uint32_t window);
   void send_fin(std::uint32_t id);
+  void send_fin_seq(std::uint32_t id, std::uint64_t final_seq);
   void send_reset(std::uint32_t id);
   void send_datagram(std::uint32_t id, std::span<const std::uint8_t> bytes);
   void send_close_udp(std::uint32_t id);
@@ -257,7 +319,12 @@ private:
   bool closed_ = false;
   std::uint32_t next_id_ = 1;
   std::uint64_t send_counter_ = 0;
-  std::uint64_t recv_counter_ = 0;
+  /// Replay window over the AEAD counters carried in the clear in front of each
+  /// encrypted frame (WireGuard transport-header equivalent): the direct UDP
+  /// path may lose or reorder packets, so the receiver must not rely on an
+  /// implicit counter that would desynchronise on the first loss.
+  std::uint64_t recv_highest_counter_ = 0;
+  std::uint64_t recv_counter_bitmap_ = 0;
   PmrMap<std::uint32_t, std::shared_ptr<TunnelStream>> streams_;
   PmrMap<std::uint32_t, std::shared_ptr<TunnelUdpFlow>> flows_;
   PmrMap<std::uint16_t, std::shared_ptr<TunnelListener>> listeners_;
@@ -267,7 +334,7 @@ private:
   UdpForwardHandler on_udp_forward_;
 };
 
-class TunnelStream : public detail::StreamState {
+class TunnelStream : public detail::StreamState, public std::enable_shared_from_this<TunnelStream> {
 public:
   TunnelStream(dojio::RingEngine& ring, std::shared_ptr<TunnelSession> session, std::uint32_t id,
                dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote, NodePublic peer,
@@ -283,13 +350,41 @@ public:
   [[nodiscard]] NodePublic peer_key() const noexcept override { return peer_; }
 
   void on_data(std::span<const std::uint8_t> bytes);
+  void on_data_seq(std::uint64_t seq, std::span<const std::uint8_t> bytes);
+  void on_ack(std::uint64_t next_seq, std::uint32_t window);
   void on_fin();
+  void on_fin_seq(std::uint64_t final_seq);
   void on_reset();
   [[nodiscard]] std::uint32_t id() const noexcept { return id_; }
 
 private:
+  /// One queued outbound segment, retained until it is acknowledged so it can
+  /// be retransmitted.
+  struct SendSegment {
+    SendSegment() = default;
+    SendSegment(std::uint64_t sequence, std::size_t size, std::pmr::memory_resource* resource)
+        : seq(sequence), bytes(size, resource) {}
+
+    std::uint64_t seq = 0;
+    PmrVector<std::uint8_t> bytes;
+    bool in_flight = false;
+    std::uint32_t retransmits = 0;
+    std::chrono::steady_clock::time_point sent_at{};
+  };
+
   void satisfy_read();
   void fail_pending(ErrorOpcode opcode);
+  void enqueue(std::span<const std::uint8_t> bytes);
+  void pump();
+  void send_segment(SendSegment& segment);
+  void transmit_ack();
+  void arm_retransmit_timer();
+  void cancel_retransmit_timer();
+  void on_retransmit_timeout();
+  void flush_pending_write();
+  void deliver_in_order();
+  [[nodiscard]] std::size_t buffered_bytes() const noexcept;
+  [[nodiscard]] std::uint32_t receive_window() const noexcept;
 
   dojio::RingEngine& ring_;
   std::pmr::memory_resource* resource_;
@@ -304,6 +399,37 @@ private:
   bool read_pending_ = false;
   PmrVector<std::byte> pending_buffer_;
   ReadCallback pending_callback_;
+
+  // Sender state.
+  std::uint64_t send_next_seq_ = 0;  ///< next byte offset to assign to new data
+  std::uint64_t send_acked_seq_ = 0; ///< first byte not yet acknowledged
+  std::size_t inflight_bytes_ = 0;
+  std::size_t peer_window_ = k_stream_recv_window;
+  std::size_t cwnd_ = k_stream_initial_cwnd;
+  std::size_t ssthresh_ = k_stream_ssthresh;
+  std::chrono::nanoseconds rto_ = k_stream_initial_rto;
+  PmrDeque<SendSegment> send_segments_;
+  bool fin_queued_ = false;
+  bool fin_in_flight_ = false;
+  std::uint64_t fin_seq_ = 0;
+  std::uint32_t fin_retransmits_ = 0;
+  std::chrono::steady_clock::time_point fin_sent_at_{};
+  dojio::OperationId retransmit_timer_{};
+  std::uint64_t retransmit_generation_ = 0;
+  std::uint32_t duplicate_acks_ = 0;
+  std::uint64_t acks_received_ = 0;
+  std::uint64_t acks_stale_ = 0;
+  std::uint64_t segments_sent_ = 0;
+  bool write_pending_ = false;
+  WriteCallback pending_write_callback_;
+  std::uint64_t pending_write_count_ = 0;
+
+  // Receiver state.
+  std::uint64_t recv_next_seq_ = 0; ///< next in-order byte offset expected
+  PmrMap<std::uint64_t, PmrVector<std::uint8_t>> recv_out_of_order_;
+  std::size_t recv_buffered_ = 0; ///< received but not yet read by the application
+  std::uint32_t recv_since_ack_ = 0;
+  std::optional<std::uint64_t> peer_fin_seq_{};
 };
 
 class TunnelUdpFlow : public detail::UdpFlowState {
@@ -376,7 +502,9 @@ public:
              std::pmr::memory_resource* resource = default_resource());
   ~DerpServer();
 
-  Result<void> start(std::uint16_t port, ConnectionHandler handler, ErrorHandler on_error);
+  /// Binds the relay listener on `bind_address` (host byte order; 0 = all
+  /// interfaces) and starts accepting on the ring.
+  Result<void> start(std::uint32_t bind_address, std::uint16_t port, ConnectionHandler handler, ErrorHandler on_error);
   void close();
   [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
 

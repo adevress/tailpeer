@@ -89,11 +89,15 @@ private:
 
 /// Decodes a "tc..." address and returns its raw wire form as JSON, for the
 /// `tailpeer parse` subcommand.
-[[nodiscard]] Result<std::string> parse_addr_raw_json(
-    std::string_view text, std::pmr::memory_resource* resource = default_resource());
+[[nodiscard]] Result<std::string> parse_addr_raw_json(std::string_view text,
+                                                      std::pmr::memory_resource* resource = default_resource());
 
 /// Deterministic IPv6 ULA address (fd7a:115c:a1e0::/48) from a NodePublic key.
 [[nodiscard]] dojio::Ipv6Endpoint tc_addr_for_key(const NodePublic& key, std::uint16_t port = 0) noexcept;
+
+/// Renders an endpoint as "a.b.c.d:port" or "[x:x:...:x]:port" for logs and
+/// error messages.
+[[nodiscard]] std::string endpoint_to_string(const IpEndpoint& endpoint);
 
 /// Maps an IPv4 endpoint into the 64:ff9b::/96 NAT64 prefix.
 [[nodiscard]] dojio::Ipv6Endpoint nat64_addr(dojio::Ipv4Endpoint endpoint) noexcept;

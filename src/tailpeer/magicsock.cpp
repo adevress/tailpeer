@@ -19,6 +19,7 @@
 #include <tailpeer/stun.hpp>
 
 #include "crypto.hpp"
+#include "log.hpp"
 
 namespace tailpeer {
 namespace {
@@ -33,6 +34,26 @@ std::uint32_t read_be32(std::span<const std::uint8_t> data, std::size_t offset) 
          (static_cast<std::uint32_t>(data[offset + 2U]) << 8U) | static_cast<std::uint32_t>(data[offset + 3U]);
 }
 
+/// True for 0.0.0.0 / [::]: such an address names no destination and must never
+/// be used as a path endpoint.
+bool is_unspecified(const IpEndpoint& endpoint) noexcept {
+  return std::visit(
+      [](const auto& ep) noexcept {
+        using T = std::decay_t<decltype(ep)>;
+        if constexpr (std::is_same_v<T, dojio::Ipv4Endpoint>) {
+          return ep.address == 0U;
+        } else {
+          for (const auto byte : ep.address) {
+            if (byte != 0U) {
+              return false;
+            }
+          }
+          return true;
+        }
+      },
+      endpoint);
+}
+
 bool starts_with_disco_magic(std::span<const std::uint8_t> packet) noexcept {
   return packet.size() >= 6U && std::equal(std::begin(k_disco_magic), std::end(k_disco_magic), packet.begin());
 }
@@ -42,6 +63,18 @@ bool is_stun_binding_response(std::span<const std::uint8_t> packet) noexcept {
          read_be32(packet, 4) == k_stun_magic_cookie;
 }
 
+/// Upstream magicsock sizes its UDP sockets at 7 MiB (tailscale
+/// wgengine/magicsock: socketBufferSize) so that a burst of MTU-sized datagrams
+/// is not dropped by the kernel between two ReceiveFunc calls. Linux doubles the
+/// requested value and clamps it to net.core.{r,w}mem_max; failures only affect
+/// throughput and are ignored, as upstream does.
+void grow_udp_socket_buffers(int fd) noexcept {
+  constexpr int k_socket_buffer_size = 7 << 20;
+  const int size = k_socket_buffer_size;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+  (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+}
+
 DiscoTxId random_tx_id() {
   DiscoTxId tx_id{};
   crypto::random_bytes(tx_id);
@@ -49,6 +82,20 @@ DiscoTxId random_tx_id() {
 }
 
 } // namespace
+
+std::string_view to_string(PeerPathState state) noexcept {
+  switch (state) {
+  case PeerPathState::NoPath:
+    return "NoPath";
+  case PeerPathState::Probing:
+    return "Probing";
+  case PeerPathState::DirectActive:
+    return "DirectActive";
+  case PeerPathState::Degraded:
+    return "Degraded";
+  }
+  return "?";
+}
 
 std::vector<IpEndpoint> stun_servers_from_derp_map(const PmrVector<DerpRegion>& regions) {
   std::vector<IpEndpoint> out;
@@ -135,6 +182,7 @@ void Magicsock::start() {
   auto fd4 = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
                                   dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
   if (fd4) {
+    grow_udp_socket_buffers(fd4->value());
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -154,6 +202,7 @@ void Magicsock::start() {
   auto fd6 = dojio::create_socket(dojio::AddressFamily::Inet6, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
                                   dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
   if (fd6) {
+    grow_udp_socket_buffers(fd6->value());
     sockaddr_in6 addr{};
     addr.sin6_family = AF_INET6;
     addr.sin6_addr = in6addr_any;
@@ -172,6 +221,9 @@ void Magicsock::start() {
 
   recv_buf4_ = PmrVector<std::uint8_t>(static_cast<std::size_t>(k_magicsock_udp_buffer_size), resource_);
   recv_buf6_ = PmrVector<std::uint8_t>(static_cast<std::size_t>(k_magicsock_udp_buffer_size), resource_);
+  detail::log(LogLevel::Debug, "magicsock: UDP sockets bound, local v4 port {}, local v6 port {}",
+              port4_ ? std::to_string(*port4_) : std::string("none"),
+              port6_ ? std::to_string(*port6_) : std::string("none"));
   if (fd4_) {
     recv_loop_v4();
   }
@@ -181,6 +233,9 @@ void Magicsock::start() {
 
   discover_local_endpoints();
   if (!stun_servers_.empty()) {
+    for (const auto& server : stun_servers_) {
+      detail::log(LogLevel::Debug, "magicsock: using STUN server {}", endpoint_to_string(server));
+    }
     stun_round();
   }
 }
@@ -373,8 +428,6 @@ void Magicsock::dispatch_udp(std::span<const std::uint8_t> packet, IpEndpoint so
     handle_stun_packet(packet);
     return;
   }
-  const auto sport = std::holds_alternative<dojio::Ipv4Endpoint>(source) ? std::get<dojio::Ipv4Endpoint>(source).port
-                                                                         : std::get<dojio::Ipv6Endpoint>(source).port;
   handle_data_udp(packet, source);
 }
 
@@ -466,6 +519,8 @@ void Magicsock::handle_disco_message(const NodePublic& peer, std::span<const std
 
 void Magicsock::on_disco_ping(const NodePublic& peer, const DiscoPing& ping, std::optional<IpEndpoint> udp_source) {
   stats_.disco_pings_received += 1U;
+  detail::log(LogLevel::Debug, "magicsock: Disco Ping received from peer {}{}", peer.to_string(),
+              udp_source ? fmt::format(" via {}", endpoint_to_string(*udp_source)) : std::string(" over DERP"));
   auto* state = find_peer(peer);
   if (state == nullptr) {
     return;
@@ -501,6 +556,8 @@ void Magicsock::on_disco_ping(const NodePublic& peer, const DiscoPing& ping, std
 
 void Magicsock::on_disco_pong(const NodePublic& peer, const DiscoPong& pong, std::optional<IpEndpoint> udp_source) {
   stats_.disco_pongs_received += 1U;
+  detail::log(LogLevel::Debug, "magicsock: Disco Pong received from peer {}{}", peer.to_string(),
+              udp_source ? fmt::format(" via {}", endpoint_to_string(*udp_source)) : std::string(" over DERP"));
   auto* state = find_peer(peer);
   if (state == nullptr) {
     return;
@@ -510,10 +567,22 @@ void Magicsock::on_disco_pong(const NodePublic& peer, const DiscoPong& pong, std
     ring_.cancel(probe_it->second.timer);
     outstanding_.erase(probe_it);
     // Promote on the observed source: that is the endpoint the NAT let through.
+    // A Pong relayed over DERP carries no usable source, so never promote to it.
     const IpEndpoint observed = udp_source ? *udp_source : to_ip_endpoint(pong.source);
-    if (can_reach(observed)) {
-      promote(*state, observed);
+    if (!can_reach(observed) || is_unspecified(observed)) {
+      return;
     }
+    if (state->state == PeerPathState::DirectActive && fresh(*state)) {
+      // The direct path is already healthy: a Pong from another probe endpoint
+      // (every candidate of a round answers) must not make the path flap between
+      // equivalent endpoints. Only a Pong on the active endpoint refreshes it;
+      // endpoint roaming is handled by the heartbeat path below.
+      if (state->active && *state->active == observed) {
+        state->last_pong = std::chrono::steady_clock::now();
+      }
+      return;
+    }
+    promote(*state, observed);
     return;
   }
   // A late pong (e.g. heartbeat) still refreshes the active path.
@@ -534,6 +603,8 @@ void Magicsock::on_disco_call_me_maybe(const NodePublic& peer, const DiscoCallMe
   if (state == nullptr) {
     return;
   }
+  detail::log(LogLevel::Debug, "magicsock: CallMeMaybe <- peer {} with {} endpoint(s)", peer.to_string(),
+              message.endpoints.size());
   for (const auto& endpoint : message.endpoints) {
     if (std::find(state->candidates.begin(), state->candidates.end(), endpoint) == state->candidates.end()) {
       state->candidates.push_back(endpoint);
@@ -549,6 +620,8 @@ void Magicsock::send_call_me_maybe(const NodePublic& peer) {
   if (state == nullptr || !derp_send_) {
     return;
   }
+  detail::log(LogLevel::Debug, "magicsock: CallMeMaybe -> peer {} with {} local endpoint(s)", peer.to_string(),
+              endpoints_.size());
   auto buffer = acquire_send_buffer();
   const auto encoded = encode_disco_call_me_maybe_into(buffer, disco_private_, state->disco, endpoints_, resource_);
   if (!encoded) {
@@ -581,6 +654,8 @@ void Magicsock::start_probing(const NodePublic& peer) {
   }
   state->state = PeerPathState::Probing;
   state->probe_rounds_left = options_.probe_rounds;
+  detail::log(LogLevel::Debug, "magicsock: path to peer {} -> Probing ({} candidate endpoint(s), {} rounds)",
+              peer.to_string(), state->candidates.size(), options_.probe_rounds);
   probe_round(peer);
 }
 
@@ -600,8 +675,12 @@ void Magicsock::probe_round(const NodePublic& peer) {
     }
     const IpEndpoint target = to_ip_endpoint(candidate);
     if (!can_reach(target)) {
+      detail::log(LogLevel::Debug, "magicsock: skipping candidate {} (no socket for its family)",
+                  endpoint_to_string(target));
       continue;
     }
+    detail::log(LogLevel::Debug, "magicsock: Disco Ping -> {} (round {}, peer {})", endpoint_to_string(target),
+                state->probe_rounds_left + 1U, peer.to_string());
     send_ping(*state, candidate);
     sent += 1U;
   }
@@ -634,6 +713,12 @@ void Magicsock::send_ping(PeerState& state, dojio::Ipv6Endpoint target) {
 }
 
 void Magicsock::promote(PeerState& state, IpEndpoint observed) {
+  const bool promoted = state.state != PeerPathState::DirectActive;
+  const bool roamed = state.active.has_value() && *state.active != observed;
+  if (promoted || roamed) {
+    detail::log(LogLevel::Debug, "magicsock: {} for peer {}: DirectActive via {}",
+                promoted ? "hole punched" : "direct path roamed", state.node.to_string(), endpoint_to_string(observed));
+  }
   state.state = PeerPathState::DirectActive;
   state.active = observed;
   state.last_pong = std::chrono::steady_clock::now();
@@ -666,11 +751,14 @@ void Magicsock::heartbeat_tick(const NodePublic& peer) {
     // Silence beyond the heartbeat timeout: demote; DERP takes the traffic.
     state->state = PeerPathState::Degraded;
     state->demoted_at = std::chrono::steady_clock::now();
+    detail::log(LogLevel::Warn, "magicsock: direct path to peer {} went silent, falling back to DERP",
+                peer.to_string());
   } else if (state->state == PeerPathState::Degraded &&
              std::chrono::steady_clock::now() - state->demoted_at > options_.heartbeat_timeout) {
     // Still no pong: drop the path entirely and punch again.
     state->state = PeerPathState::NoPath;
     state->active.reset();
+    detail::log(LogLevel::Warn, "magicsock: direct path to peer {} lost, punching again", peer.to_string());
     start_probing(peer);
     return;
   }
@@ -710,7 +798,12 @@ void Magicsock::send_udp(PmrVector<std::uint8_t> packet, IpEndpoint target) {
                    if (!self->closed_) {
                      self->release_send_buffer(std::move(result->buffer));
                    }
-                 } else {
+                   return;
+                 }
+                 self->stats_.udp_send_errors += 1U;
+                 if (self->stats_.udp_send_errors == 1U) {
+                   detail::log(LogLevel::Warn, "magicsock: direct UDP send failed: {}",
+                               dojio::detail::describe(result.error()));
                  }
                });
 }
@@ -723,6 +816,10 @@ void Magicsock::send_packet(const NodePublic& peer, PmrVector<std::uint8_t> payl
   if (state != nullptr && state->state == PeerPathState::DirectActive && fresh(*state) && state->active) {
     // Primary path: direct UDP hole-punched endpoint.
     stats_.direct_sends += 1U;
+    if (stats_.direct_sends == 1U) {
+      detail::log(LogLevel::Info, "magicsock: tunnel data now flowing over the direct UDP path to {}",
+                  endpoint_to_string(*state->active));
+    }
     send_udp(std::move(payload), *state->active);
     return;
   }
@@ -731,6 +828,10 @@ void Magicsock::send_packet(const NodePublic& peer, PmrVector<std::uint8_t> payl
     return;
   }
   stats_.derp_fallback_sends += 1U;
+  if (stats_.derp_fallback_sends == 1U) {
+    detail::log(LogLevel::Debug, "magicsock: no direct path yet to peer {}, tunnel data goes over the DERP relay",
+                peer.to_string());
+  }
   if (derp_send_) {
     derp_send_(peer, std::move(payload));
   }
@@ -794,6 +895,7 @@ void Magicsock::add_endpoint(dojio::Ipv6Endpoint endpoint) {
     return;
   }
   endpoints_.push_back(endpoint);
+  detail::log(LogLevel::Debug, "magicsock: candidate local endpoint {}", endpoint_to_string(to_ip_endpoint(endpoint)));
 }
 
 void Magicsock::notify_endpoints_changed() {
@@ -809,6 +911,7 @@ void Magicsock::stun_round() {
     return;
   }
   for (const auto& server : stun_servers_) {
+    detail::log(LogLevel::Debug, "magicsock: STUN binding request -> {}", endpoint_to_string(server));
     const auto request = make_stun_binding_request();
     // The encoded request moves straight into the send operation; its buffer is
     // recycled into the free list when the send completes.
@@ -844,8 +947,10 @@ void Magicsock::handle_stun_packet(std::span<const std::uint8_t> packet) {
   }
   stats_.stun_responses += 1U;
   if (mapped->is_ipv6) {
+    detail::log(LogLevel::Debug, "magicsock: STUN mapped endpoint {}", endpoint_to_string(mapped->ipv6));
     add_endpoint(mapped->ipv6);
   } else {
+    detail::log(LogLevel::Debug, "magicsock: STUN mapped endpoint {}", endpoint_to_string(mapped->ipv4));
     add_endpoint(to_v6(mapped->ipv4));
   }
   notify_endpoints_changed();

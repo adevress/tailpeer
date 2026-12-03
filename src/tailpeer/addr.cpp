@@ -14,8 +14,7 @@ namespace tailpeer {
 namespace {
 
 constexpr std::uint8_t k_ula_prefix[6] = {0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0};
-constexpr std::uint8_t k_nat64_prefix[12] = {0x00, 0x64, 0xff, 0x9b, 0x00, 0x00, 0x00,
-                                             0x00, 0x00, 0x00, 0x00, 0x00};
+constexpr std::uint8_t k_nat64_prefix[12] = {0x00, 0x64, 0xff, 0x9b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 
 std::string json_escape(std::string_view value) {
   std::string out;
@@ -560,6 +559,27 @@ dojio::Ipv6Endpoint tc_addr_for_key(const NodePublic& key, std::uint16_t port) n
   std::copy(raw.begin(), raw.begin() + 10, endpoint.address.begin() + 6);
   endpoint.port = port;
   return endpoint;
+}
+
+std::string endpoint_to_string(const IpEndpoint& endpoint) {
+  return std::visit(
+      [](const auto& ep) -> std::string {
+        using T = std::decay_t<decltype(ep)>;
+        if constexpr (std::is_same_v<T, dojio::Ipv4Endpoint>) {
+          return fmt::format("{}.{}.{}.{}:{}", (ep.address >> 24U) & 0xFFU, (ep.address >> 16U) & 0xFFU,
+                             (ep.address >> 8U) & 0xFFU, ep.address & 0xFFU, ep.port);
+        } else {
+          std::string groups;
+          for (std::size_t i = 0; i < ep.address.size(); i += 2U) {
+            if (i != 0U) {
+              groups += ':';
+            }
+            groups += fmt::format("{:02x}{:02x}", ep.address[i], ep.address[i + 1U]);
+          }
+          return fmt::format("[{}]:{}", groups, ep.port);
+        }
+      },
+      endpoint);
 }
 
 dojio::Ipv6Endpoint nat64_addr(dojio::Ipv4Endpoint endpoint) noexcept {

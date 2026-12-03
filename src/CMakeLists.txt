@@ -78,6 +78,7 @@ set(TAILPEER_SOURCES
   tailpeer/crypto.cpp
   tailpeer/derp_frame.cpp
   tailpeer/derp_map.cpp
+  tailpeer/diagnostics.cpp
   tailpeer/disco.cpp
   tailpeer/error.cpp
   tailpeer/filter.cpp
@@ -102,6 +103,7 @@ set(TAILPEER_HEADERS
   tailpeer/blake2s.hpp
   tailpeer/cbor_codec.hpp
   tailpeer/crypto.hpp
+  tailpeer/log.hpp
 )
 
 tailpeer_add_library(tailpeer
@@ -129,6 +131,7 @@ if(TAILPEER_BUILD_TESTS)
       tests/test_tunnel.cpp
       tests/test_service_files.cpp
       tests/test_magicsock.cpp
+      tests/test_hole_punching.cpp
     LIBS tailpeer fmt::fmt
   )
 endif()
