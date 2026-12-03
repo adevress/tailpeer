@@ -10,7 +10,9 @@
 #   nix-build ./package.nix -A tests        # build & run the ctest suite (e2e)
 #   nix-build ./package.nix -A format       # formatted copy of the sources
 #   nix-build ./package.nix -A formatCheck  # fail if sources need formatting
-#   nix-build ./package.nix -A default
+#
+# There is intentionally no `default` attribute in any recipe: tailpeer is
+# only built when it is named explicitly (e.g. `-A tailpeer`).
 #
 # `nixpkgs` is an explicit argument so callers can override the package set.
 # ---------------------------------------------------------------------------
@@ -256,7 +258,6 @@ let
   };
 in
 {
-  default = tailpeer;
   inherit tailpeer format formatCheck tests;
   e2e = tests;
 }

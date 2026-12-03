@@ -3,9 +3,10 @@
 #   nix-build ./default.nix
 #
 # builds libtailpeer (static library, headers, pkg-config metadata) and the
-# `tailpeer` CLI.  The special targets live in package.nix and are reached with
-# an explicit attribute path, e.g.:
+# `tailpeer` CLI.  This file names the `tailpeer` attribute explicitly; the
+# other targets live in package.nix and are reached the same way, e.g.:
 #
+#   nix-build ./package.nix -A tailpeer
 #   nix-build ./package.nix -A tests
 #   nix-build ./package.nix -A format
 #   nix-build ./package.nix -A formatCheck
@@ -25,4 +26,4 @@
     src
     extraCmakeFlags
     ;
-}).default
+}).tailpeer

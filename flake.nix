@@ -18,13 +18,15 @@
       packagesFor = system: import ./package.nix { inherit nixpkgs system; };
     in
     {
+      # NOTE: there is deliberately no `default` package.  `nix build .`
+      # must not build anything; the build is only triggered when `tailpeer`
+      # (or another target) is named explicitly, e.g. `nix build .#tailpeer`.
       packages = forAllSystems (
         system:
         let
           p = packagesFor system;
         in
         {
-          default = p.default;
           inherit (p) tailpeer format formatCheck tests e2e;
         }
       );
