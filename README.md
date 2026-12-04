@@ -6,8 +6,8 @@ tunnel on top of [dojio](https://github.com/radiostreams/dojio) (`io_uring`).
 Like tailcat, tailpeer allows to setup a direct connection between two hosts (even if these hosts are behind firewall)
 
 - Tailpeer does that by miming the (amazing!) protocol of tailscale and miming the tailcat architecture
-- Tailpeer will prefer to uses UDP hole bunching by default and DERP as a last resort
-- Tailpeer uses the same public DERP server than Tailcat but allow to setup your own if you need to
+- Tailpeer prefers UDP hole punching and uses DERP only as the bootstrap/control channel and last-resort relay
+- Tailpeer uses the *same public DERP map as Tailcat* (`https://tailcat.dev/derpmap.json`): it extracts the relay and STUN endpoints from that map, and both peers connect outbound to the selected relay. No local DERP server is started. A self-hosted map/relay can be selected with `--derp-map` or an explicit region.
 
 
 Operations supported
@@ -35,6 +35,12 @@ This software uses the free and public infrastructure provided by Tailscale.
 - Please act consienciously, do not overload nor spam Tailscale infrastructure
 - Keep this software only for a fair usage and for a usage in accordance with the law
 - Please take a Tailscale subscription if you can (e.g VPN) as a give back. They do provide awesone products !).
+
+Concretely, the client keeps its footprint low: the DERP/STUN map is cached for
+an hour (revalidated with `If-None-Match`), STUN probing backs off exponentially
+(up to 16x) while the network blocks UDP, relay traffic is capped at 4 MiB in
+flight, and a relay that stops answering the 30 s Ping/Pong watchdog is dropped
+instead of being polled forever.
 
 
 ## Layout

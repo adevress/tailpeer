@@ -87,9 +87,8 @@ Result<void> attach_file_service(dojio::RingEngine& ring, Server& server, FileSe
                                  std::pmr::memory_resource* resource = default_resource());
 
 template <typename OnListening, typename Callback>
-void serve_files(dojio::RingEngine& ring, ServerOptions server_opts, FileServiceConfig config,
-                 OnListening on_listening, Callback callback,
-                 std::pmr::memory_resource* resource = default_resource()) {
+void serve_files(dojio::RingEngine& ring, ServerOptions server_opts, FileServiceConfig config, OnListening on_listening,
+                 Callback callback, std::pmr::memory_resource* resource = default_resource()) {
   detail::serve_files_impl(ring, std::move(server_opts), std::move(config),
                            std::function<void(dojio::RingEngine&, Result<Addr>)>(std::move(on_listening)),
                            std::function<void(dojio::RingEngine&, Result<void>)>(std::move(callback)), resource);
@@ -98,9 +97,9 @@ void serve_files(dojio::RingEngine& ring, ServerOptions server_opts, FileService
 template <typename Callback>
 void list_files(dojio::RingEngine& ring, LsOptions options, Callback callback,
                 std::pmr::memory_resource* resource = default_resource()) {
-  detail::list_files_impl(ring, std::move(options),
-                          std::function<void(dojio::RingEngine&, Result<PmrVector<RemoteFileEntry>>)>(std::move(callback)),
-                          resource);
+  detail::list_files_impl(
+      ring, std::move(options),
+      std::function<void(dojio::RingEngine&, Result<PmrVector<RemoteFileEntry>>)>(std::move(callback)), resource);
 }
 
 template <typename Callback>

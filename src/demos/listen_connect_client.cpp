@@ -59,50 +59,46 @@ int main(int argc, char** argv) {
 
   // ---- connect side -----------------------------------------------
   // `client` must outlive the dial: capture it in the completion handler.
-  client->dial_tcp_port(
-      port, [client, message, port](dojio::RingEngine& ring, Result<TcpStream> stream_result) {
-        if (!stream_result) {
-          fail(ring, stream_result.error());
-          return;
-        }
-        auto stream = std::make_shared<TcpStream>(std::move(*stream_result));
-        fmt::print(stderr, "connected to tailnet port {}\n", port);
+  client->dial_tcp_port(port, [client, message, port](dojio::RingEngine& ring, Result<TcpStream> stream_result) {
+    if (!stream_result) {
+      fail(ring, stream_result.error());
+      return;
+    }
+    auto stream = std::make_shared<TcpStream>(std::move(*stream_result));
+    fmt::print(stderr, "connected to tailnet port {}\n", port);
 
-        auto bytes = std::vector<std::byte>(message.size());
-        std::memcpy(bytes.data(), message.data(), message.size());
+    auto bytes = std::vector<std::byte>(message.size());
+    std::memcpy(bytes.data(), message.data(), message.size());
 
-        stream->write(
-            std::move(bytes),
-            [stream](dojio::RingEngine& r2, Result<dojio::WriteResult<std::vector<std::byte>>> write_result) {
-              if (!write_result) {
-                fail(r2, write_result.error());
-                return;
-              }
-              // Half-close: the server sees EOF once it has drained our bytes.
-              stream->close_write([stream](dojio::RingEngine&, Result<void>) {
-                auto buffer = std::vector<std::byte>(16 * 1024);
-                stream->read(
-                    std::move(buffer),
-                    [stream](dojio::RingEngine& r4,
-                             Result<dojio::ReadResult<std::vector<std::byte>>> read_result) {
-                      if (!read_result) {
-                        fail(r4, read_result.error());
-                        return;
-                      }
-                      auto data = std::move(read_result->buffer);
-                      data.resize(static_cast<std::size_t>(read_result->size));
-                      std::string text;
-                      text.reserve(data.size());
-                      for (const auto byte : data) {
-                        text.push_back(static_cast<char>(byte));
-                      }
-                      fmt::print("echoed back: {}\n", text);
-                      stream->close();
-                      r4.request_stop();
-                    });
-              });
-            });
+    stream->write(std::move(bytes), [stream](dojio::RingEngine& r2,
+                                             Result<dojio::WriteResult<std::vector<std::byte>>> write_result) {
+      if (!write_result) {
+        fail(r2, write_result.error());
+        return;
+      }
+      // Half-close: the server sees EOF once it has drained our bytes.
+      stream->close_write([stream](dojio::RingEngine&, Result<void>) {
+        auto buffer = std::vector<std::byte>(16 * 1024);
+        stream->read(std::move(buffer),
+                     [stream](dojio::RingEngine& r4, Result<dojio::ReadResult<std::vector<std::byte>>> read_result) {
+                       if (!read_result) {
+                         fail(r4, read_result.error());
+                         return;
+                       }
+                       auto data = std::move(read_result->buffer);
+                       data.resize(static_cast<std::size_t>(read_result->size));
+                       std::string text;
+                       text.reserve(data.size());
+                       for (const auto byte : data) {
+                         text.push_back(static_cast<char>(byte));
+                       }
+                       fmt::print("echoed back: {}\n", text);
+                       stream->close();
+                       r4.request_stop();
+                     });
       });
+    });
+  });
 
   // Guard against a wedged network so the example always exits.
   engine->submit(dojio::Timer{std::chrono::seconds(15)},

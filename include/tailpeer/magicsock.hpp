@@ -223,6 +223,7 @@ private:
   // Endpoint gathering and STUN.
   void discover_local_endpoints();
   void add_endpoint(dojio::Ipv6Endpoint endpoint);
+  void add_reflexive_endpoint(dojio::Ipv6Endpoint endpoint);
   void notify_endpoints_changed();
   void stun_round();
 
@@ -262,14 +263,14 @@ private:
   dojio::OperationId stun_timer_{};
   dojio::OperationId recv_op4_{};
   dojio::OperationId recv_op6_{};
+  bool reflexive_known_ = false;
+  /// Consecutive STUN rounds with zero responses (UDP blocked) and the response
+  /// count of the current round, used for exponential back-off.
+  std::uint32_t stun_failure_streak_ = 0;
+  std::uint32_t stun_round_responses_ = 0;
   bool started_ = false;
   bool closed_ = false;
 };
-
-/// Derives the STUN server list from DERP regions: every non-STUN-only node with
-/// stun_port != -1 (0 means the default 3478), using its IPv4 field or an IP-literal
-/// host name. Loopback addresses are skipped (no STUN is needed or possible there).
-[[nodiscard]] std::vector<IpEndpoint> stun_servers_from_derp_map(const PmrVector<DerpRegion>& regions);
 
 /// True when the IPv6 endpoint is an IPv4-mapped address (::ffff:a.b.c.d).
 [[nodiscard]] bool is_v4_mapped(dojio::Ipv6Endpoint endpoint) noexcept;

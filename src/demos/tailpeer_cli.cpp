@@ -1,3 +1,4 @@
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -31,8 +32,8 @@ void print_usage() {
              "  tailpeer parse <tc-address>\n"
              "  tailpeer tool ping <tc-address> [--debug-path]\n"
              "  tailpeer tool stun <port>\n"
-             "  tailpeer serve <port> [--stun-port <port>] [--stun-server <host:port>]...\n"
-             "  tailpeer serve files [<directory>] [--derp-port <port>] [--stun-port <port>] [--no-stun]\n"
+             "  tailpeer serve [--region <id>] [--derp-map <url>] [--derp-map-url <url>]\n"
+             "  tailpeer serve files [<directory>] [--region <id>] [--derp-map <url>]\n"
              "  tailpeer ls [-l] <tc-address>[:path]\n"
              "  tailpeer cp [-r] [-p] [-P <port>] <source> <target>\n"
              "  tailpeer pipe send <tc-address> [port]\n"
@@ -43,11 +44,11 @@ void print_usage() {
              "advertisement, UDP hole punching (STUN/Disco Ping-Pong), path promotion and\n"
              "the file-service queries. Diagnostics go to stderr.\n"
              "\n"
-             "serve and serve files publish the DERP relay address in the tailcat address: the\n"
-             "first globally routable IPv4 of this host, falling back to a private one, and\n"
-             "bind all interfaces, so peers reach the relay at that address. Set\n"
-             "TAILPEER_ADVERTISE_HOST=<host> to publish another address instead (topologies\n"
-             "where the auto-detected one is not reachable by peers, e.g. port forwarding).\n"
+             "serve and serve files use the same public DERP map as tailcat\n"
+             "(https://tailcat.dev/derpmap.json): the server picks a relay region (lowest\n"
+             "STUN latency by default), embeds that region in the tailcat address and\n"
+             "connects outbound to the relay. Pick a specific region with --region <id>;\n"
+             "--derp-map <url> uses another JSON DERP map.\n"
              "\n"
              "--debug-path (or TAILPEER_DEBUG_PATH=1) is an internal debug flag: after the\n"
              "operation it waits for the UDP hole punch and prints a machine-readable line\n"
@@ -94,19 +95,6 @@ void install_diagnostics(bool verbose) {
   });
 }
 
-std::uint16_t parse_port(const char* text, const char* what) {
-  try {
-    const auto value = std::stoul(text);
-    if (value > 65535U) {
-      throw std::out_of_range("port");
-    }
-    return static_cast<std::uint16_t>(value);
-  } catch (const std::exception&) {
-    fmt::print(stderr, "invalid {}: {}\n", what, text);
-    std::exit(1);
-  }
-}
-
 std::string_view first_positional(int argc, char** argv, int from = 2) {
   for (int i = from; i < argc; i += 1) {
     if (argv[i][0] != '-') {
@@ -114,15 +102,6 @@ std::string_view first_positional(int argc, char** argv, int from = 2) {
     }
   }
   return {};
-}
-
-/// Host published in the tailcat address for the DERP relay, from
-/// TAILPEER_ADVERTISE_HOST. Empty leaves the choice to the server's
-/// auto-detection; the override exists for topologies (NAT, port forwarding)
-/// where the auto-detected address is not the one peers can use.
-std::string advertised_host_override() {
-  const char* env = std::getenv("TAILPEER_ADVERTISE_HOST");
-  return env != nullptr ? std::string(env) : std::string{};
 }
 
 /// True when --debug-path is present on the command line or TAILPEER_DEBUG_PATH is set.
@@ -309,34 +288,32 @@ int main(int argc, char** argv) {
   }
 
   if (command == "serve") {
-    if (argc < 3) {
-      print_usage();
-      return 1;
-    }
-    if (std::string_view(argv[2]) == "files") {
-      std::string directory = ".";
-      ServerOptions options;
-      options.advertise_host = advertised_host_override();
-      // Hole punching needs a reachable DERP relay (control channel) and a STUN
-      // responder so NAT'd peers learn their externally mapped endpoint, so both
-      // are enabled by default here.
-      options.enable_stun = true;
-      for (int index = 3; index < argc; index += 1) {
-        const std::string_view flag = argv[index];
-        if (flag == "--derp-port" && index + 1 < argc) {
-          options.derp_port = parse_port(argv[++index], "DERP port");
-        } else if (flag == "--stun-port" && index + 1 < argc) {
-          options.stun_port = parse_port(argv[++index], "STUN port");
-        } else if (flag == "--no-stun") {
-          options.enable_stun = false;
-        } else if (flag.starts_with("-")) {
-          fmt::print(stderr, "unknown serve files option: {}\n", flag);
-          print_usage();
+    const bool files_mode = argc >= 3 && std::string_view(argv[2]) == "files";
+    ServerOptions options;
+    std::string directory = ".";
+    for (int index = files_mode ? 3 : 2; index < argc; index += 1) {
+      const std::string_view flag = argv[index];
+      if (flag == "--region" && index + 1 < argc) {
+        const std::string_view value = argv[++index];
+        std::int64_t region_id = 0;
+        const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), region_id);
+        if (ec != std::errc{} || ptr != value.data() + value.size()) {
+          fmt::print(stderr, "invalid --region value: {}\n", value);
           return 1;
-        } else {
-          directory = argv[index];
         }
+        options.region_id = region_id;
+      } else if ((flag == "--derp-map" || flag == "--derp-map-url") && index + 1 < argc) {
+        options.derp_map_url = argv[++index];
+      } else if (files_mode && !flag.starts_with("-")) {
+        directory = argv[index];
+      } else {
+        fmt::print(stderr, "unknown serve{} option: {}\n", files_mode ? " files" : "", flag);
+        print_usage();
+        return 1;
       }
+    }
+
+    if (files_mode) {
       // The CLI always serves read-only; a trailing :ro/:rw/:wo/:wo+ suffix is
       // accepted for compatibility but ignored.
       const auto colon = directory.rfind(':');
@@ -372,23 +349,6 @@ int main(int argc, char** argv) {
       return 0;
     }
 
-    // Any other `serve` argument is the DERP port for the demo TCP echo server.
-    ServerOptions options;
-    options.advertise_host = advertised_host_override();
-    options.enable_stun = true;
-    options.derp_port = parse_port(argv[2], "DERP port");
-    for (int i = 3; i < argc; i += 1) {
-      const std::string_view flag = argv[i];
-      if (flag == "--stun-port" && i + 1 < argc) {
-        options.stun_port = parse_port(argv[++i], "STUN port");
-      } else if (flag == "--stun-server" && i + 1 < argc) {
-        options.stun_servers.emplace_back(argv[++i]);
-      } else {
-        fmt::print(stderr, "unknown serve option: {}\n", flag);
-        print_usage();
-        return 1;
-      }
-    }
     auto server_result = Server::create(*engine, options);
     if (!server_result) {
       fmt::print(stderr, "{}\n", server_result.error().message);
@@ -417,9 +377,11 @@ int main(int argc, char** argv) {
       });
     });
     server->start([](dojio::RingEngine&, Result<Addr> addr) {
-      if (addr) {
-        fmt::print(stderr, "server address: {}\n", addr->str());
+      if (!addr) {
+        fmt::print(stderr, "{}\n", addr.error().message);
+        return;
       }
+      fmt::print(stderr, "server address: {}\n", addr->str());
     });
     engine->process(dojio::RingEngine::ProcessMode::Forever);
     server->close();
@@ -594,10 +556,6 @@ int main(int argc, char** argv) {
 
   if (command == "recv") {
     services::RecvOptions options;
-    options.server.enable_stun = true;
-    if (argc >= 3) {
-      options.server.derp_port = parse_port(argv[2], "DERP port");
-    }
     bool done = false;
     services::recv_stream(
         *engine, options,

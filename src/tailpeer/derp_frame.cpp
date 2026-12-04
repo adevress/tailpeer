@@ -8,6 +8,11 @@
 namespace tailpeer {
 namespace {
 
+// Consumed prefix size after which the parser compacts its buffer in place.
+// Streaming reads that leave a partial frame behind would otherwise grow the
+// buffer monotonically.
+constexpr std::size_t k_compact_threshold = 64U * 1024U;
+
 void put_u32(PmrVector<std::uint8_t>& out, std::uint32_t value) {
   out.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xFFU));
   out.push_back(static_cast<std::uint8_t>((value >> 16U) & 0xFFU));
@@ -16,10 +21,8 @@ void put_u32(PmrVector<std::uint8_t>& out, std::uint32_t value) {
 }
 
 std::uint32_t read_u32(std::span<const std::uint8_t> data, std::size_t offset) {
-  return (static_cast<std::uint32_t>(data[offset]) << 24U) |
-         (static_cast<std::uint32_t>(data[offset + 1U]) << 16U) |
-         (static_cast<std::uint32_t>(data[offset + 2U]) << 8U) |
-         static_cast<std::uint32_t>(data[offset + 3U]);
+  return (static_cast<std::uint32_t>(data[offset]) << 24U) | (static_cast<std::uint32_t>(data[offset + 1U]) << 16U) |
+         (static_cast<std::uint32_t>(data[offset + 2U]) << 8U) | static_cast<std::uint32_t>(data[offset + 3U]);
 }
 
 } // namespace
@@ -37,8 +40,9 @@ PmrVector<std::uint8_t> encode_derp_frame(DerpFrameType type, std::span<const st
 Result<PmrVector<DerpFrame>> DerpFrameParser::feed(std::span<const std::uint8_t> bytes,
                                                    std::pmr::memory_resource* resource) {
   if (!bytes.empty()) {
-    // Grow once for the incoming bytes instead of letting insert() reallocate.
-    buffer_.reserve(buffer_.size() + bytes.size());
+    // Let insert() grow the buffer geometrically: reserving exactly
+    // size()+bytes.size() on every chunk made accumulation quadratic when a
+    // large frame arrived in many small reads.
     buffer_.insert(buffer_.end(), bytes.begin(), bytes.end());
   }
   // First pass: count the complete frames so the result vector is allocated
@@ -75,12 +79,17 @@ Result<PmrVector<DerpFrame>> DerpFrameParser::feed(std::span<const std::uint8_t>
     frames.push_back(std::move(frame));
     offset += 5U + length;
   }
-  // Drop the consumed prefix without a memmove: keep it in the buffer and
-  // remember where the remainder starts, compacting only when fully drained.
+  // Drop the consumed prefix without a memmove on every feed: keep the buffer
+  // and remember where the remainder starts, compacting once the consumed
+  // prefix is large enough that the linear memmove is amortised.
   if (offset == buffer_.size()) {
     buffer_.clear();
     offset_ = 0;
   } else {
+    if (offset >= k_compact_threshold && offset >= buffer_.size() / 2U) {
+      buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(offset));
+      offset = 0;
+    }
     offset_ = offset;
   }
   return frames;
@@ -127,8 +136,7 @@ Result<PmrVector<std::uint8_t>> encode_derp_client_info(const NodePrivate& clien
   return payload;
 }
 
-Result<DerpClientInfo> decode_derp_client_info(const NodePrivate& server_private,
-                                               std::span<const std::uint8_t> payload,
+Result<DerpClientInfo> decode_derp_client_info(const NodePrivate& server_private, std::span<const std::uint8_t> payload,
                                                std::pmr::memory_resource* resource) {
   if (payload.size() < 32U + 24U + 16U) {
     return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "client info too short"));
@@ -139,8 +147,8 @@ Result<DerpClientInfo> decode_derp_client_info(const NodePrivate& server_private
   info.client = NodePublic{client_bytes};
   std::copy(payload.begin() + 32, payload.begin() + 56, info.nonce.begin());
   info.box.assign(payload.begin() + 56, payload.end());
-  const auto plaintext = crypto::crypto_box_decrypt(info.box, info.nonce, info.client.raw(), server_private.raw(),
-                                                    resource);
+  const auto plaintext =
+      crypto::crypto_box_decrypt(info.box, info.nonce, info.client.raw(), server_private.raw(), resource);
   if (!plaintext) {
     return tl::unexpected(plaintext.error());
   }
@@ -172,8 +180,8 @@ Result<DerpServerInfo> decode_derp_server_info(const NodePrivate& client_private
   DerpServerInfo info(resource);
   std::copy(payload.begin(), payload.begin() + 24, info.nonce.begin());
   info.box.assign(payload.begin() + 24, payload.end());
-  const auto plaintext = crypto::crypto_box_decrypt(info.box, info.nonce, server_public.raw(), client_private.raw(),
-                                                    resource);
+  const auto plaintext =
+      crypto::crypto_box_decrypt(info.box, info.nonce, server_public.raw(), client_private.raw(), resource);
   if (!plaintext) {
     return tl::unexpected(plaintext.error());
   }
@@ -198,8 +206,7 @@ Result<std::pair<NodePublic, PmrVector<std::uint8_t>>> decode_derp_packet(std::s
   }
   KeyBytes raw{};
   std::copy(payload.begin(), payload.begin() + 32, raw.begin());
-  return std::make_pair(NodePublic{raw},
-                        PmrVector<std::uint8_t>(payload.begin() + 32, payload.end(), resource));
+  return std::make_pair(NodePublic{raw}, PmrVector<std::uint8_t>(payload.begin() + 32, payload.end(), resource));
 }
 
 PmrVector<std::uint8_t> encode_derp_ping(std::span<const std::uint8_t, 8> data, std::pmr::memory_resource* resource) {

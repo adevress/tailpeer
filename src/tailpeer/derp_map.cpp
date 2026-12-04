@@ -1,6 +1,7 @@
 #include <tailpeer/derp_map.hpp>
 
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <variant>
 
@@ -19,6 +20,7 @@ struct JsonValue {
   [[nodiscard]] bool is_string() const { return std::holds_alternative<std::string>(value); }
   [[nodiscard]] bool is_number() const { return std::holds_alternative<double>(value); }
   [[nodiscard]] bool is_bool() const { return std::holds_alternative<bool>(value); }
+  [[nodiscard]] bool is_null() const { return std::holds_alternative<std::nullptr_t>(value); }
 
   [[nodiscard]] const JsonObject& object() const { return std::get<JsonObject>(value); }
   [[nodiscard]] const JsonArray& array() const { return std::get<JsonArray>(value); }
@@ -54,9 +56,7 @@ public:
   }
 
 private:
-  TailpeerError fail(std::string_view message) {
-    return make_error(ErrorOpcode::DerpMapFetch, std::string(message));
-  }
+  TailpeerError fail(std::string_view message) { return make_error(ErrorOpcode::DerpMapFetch, std::string(message)); }
 
   void skip_ws() {
     while (pos_ < text_.size() && std::isspace(static_cast<unsigned char>(text_[pos_])) != 0) {
@@ -316,8 +316,16 @@ private:
       return tl::unexpected(fail("invalid JSON number"));
     }
     const std::string text(text_.substr(start, pos_ - start));
+    // Never throw on untrusted input: the DERP map is fetched over the network.
+    double value = 0.0;
+    const char* first = text.data();
+    const char* last = first + text.size();
+    const auto [end, error] = std::from_chars(first, last, value, std::chars_format::general);
+    if (error != std::errc{} || end != last) {
+      return tl::unexpected(fail("invalid JSON number"));
+    }
     JsonValue v;
-    v.value = std::stod(text);
+    v.value = value;
     return v;
   }
 
@@ -385,8 +393,7 @@ Result<DerpNode> parse_node(const JsonValue& value) {
   return node;
 }
 
-Result<DerpRegion> parse_region(const JsonValue& value, std::int64_t fallback_id,
-                                std::pmr::memory_resource* resource) {
+Result<DerpRegion> parse_region(const JsonValue& value, std::int64_t fallback_id, std::pmr::memory_resource* resource) {
   if (!value.is_object()) {
     return tl::unexpected(make_error(ErrorOpcode::DerpMapFetch, "DERP region is not an object"));
   }
@@ -406,6 +413,9 @@ Result<DerpRegion> parse_region(const JsonValue& value, std::int64_t fallback_id
       return tl::unexpected(make_error(ErrorOpcode::DerpMapFetch, "DERP Nodes is not an array"));
     }
     for (const auto& node_value : nodes->array()) {
+      if (node_value.is_null()) {
+        continue; // untrusted maps may carry JSON nulls; tailcat drops them
+      }
       auto node = parse_node(node_value);
       if (!node) {
         return tl::unexpected(node.error());
@@ -447,6 +457,9 @@ Result<DerpMap> parse_derp_map_json(std::string_view json, std::pmr::memory_reso
       } catch (...) {
         id = 0;
       }
+      if (value.is_null()) {
+        continue;
+      }
       auto region = parse_region(value, id, resource);
       if (!region) {
         return tl::unexpected(region.error());
@@ -455,6 +468,9 @@ Result<DerpMap> parse_derp_map_json(std::string_view json, std::pmr::memory_reso
     }
   } else if (regions->is_array()) {
     for (const auto& value : regions->array()) {
+      if (value.is_null()) {
+        continue;
+      }
       auto region = parse_region(value, 0, resource);
       if (!region) {
         return tl::unexpected(region.error());

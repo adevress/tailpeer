@@ -78,14 +78,18 @@ set(TAILPEER_SOURCES
   tailpeer/crypto.cpp
   tailpeer/derp_frame.cpp
   tailpeer/derp_map.cpp
+  tailpeer/derp_fetch.cpp
   tailpeer/diagnostics.cpp
   tailpeer/disco.cpp
   tailpeer/error.cpp
   tailpeer/filter.cpp
+  tailpeer/host_resolve.cpp
   tailpeer/key.cpp
   tailpeer/key_set.cpp
   tailpeer/magicsock.cpp
   tailpeer/meow.cpp
+  tailpeer/region_select.cpp
+  tailpeer/relay.cpp
   tailpeer/stun.cpp
   tailpeer/tunnel.cpp
   tailpeer/stream.cpp
@@ -109,6 +113,7 @@ set(TAILPEER_HEADERS
 tailpeer_add_library(tailpeer
   SOURCES ${TAILPEER_SOURCES}
   HEADERS ${TAILPEER_HEADERS}
+  PRIVATE_LIBS kiwaii
 )
 
 target_include_directories(tailpeer PRIVATE
@@ -132,7 +137,8 @@ if(TAILPEER_BUILD_TESTS)
       tests/test_service_files.cpp
       tests/test_magicsock.cpp
       tests/test_hole_punching.cpp
-    LIBS tailpeer fmt::fmt
+      tests/test_derp_fetch.cpp
+    LIBS tailpeer fmt::fmt kiwaii
   )
 endif()
 
@@ -152,19 +158,19 @@ endif()
 if(TAILPEER_BUILD_DEMOS)
   tailpeer_add_demo(demo_loopback_derp_tunnel
     SOURCES demos/demo_loopback_derp_tunnel.cpp
-    LIBS tailpeer fmt::fmt
+    LIBS tailpeer fmt::fmt kiwaii
   )
   tailpeer_add_demo(tailpeer_cli
     SOURCES demos/tailpeer_cli.cpp
-    LIBS tailpeer fmt::fmt
+    LIBS tailpeer fmt::fmt kiwaii
   )
   tailpeer_add_demo(listen_connect_server
     SOURCES demos/listen_connect_server.cpp
-    LIBS tailpeer fmt::fmt
+    LIBS tailpeer fmt::fmt kiwaii
   )
   tailpeer_add_demo(listen_connect_client
     SOURCES demos/listen_connect_client.cpp
-    LIBS tailpeer fmt::fmt
+    LIBS tailpeer fmt::fmt kiwaii
   )
   set_target_properties(tailpeer_cli PROPERTIES OUTPUT_NAME tailpeer)
 endif()

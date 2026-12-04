@@ -222,9 +222,7 @@ Result<bool> Reader::is_null() {
   return *value == 0xF6U;
 }
 
-bool Reader::next_is_null() const noexcept {
-  return pos_ < data_.size() && data_[pos_] == 0xF6U;
-}
+bool Reader::next_is_null() const noexcept { return pos_ < data_.size() && data_[pos_] == 0xF6U; }
 
 Result<void> Reader::skip() {
   const auto value = peek();

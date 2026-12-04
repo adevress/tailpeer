@@ -24,6 +24,9 @@
   # the in-tree `base/dojio` checkout, then to the upstream revision pinned
   # below.
   dojioSrc ? null,
+  # Optional override for the kiwaii checkout (path or derivation).  Defaults to
+  # a sibling `kiwaii` checkout, then to the pinned upstream revision below.
+  kiwaiiSrc ? null,
   # Source tree to build; defaults to the directory containing this file.
   src ? ./.,
   # Escape hatch, e.g. [ "-DTAILPEER_SANITIZER_ADDRESS=ON" ].
@@ -77,6 +80,23 @@ let
         hash = "sha256-7sI+8//frJrIkwMTuiYSJJN7vHK7YgoWdWX5Q/nAkDM=";
       };
 
+  # kiwaii is the asynchronous HTTP/DNS library used for the DERP map fetch and
+  # DERP-over-HTTP upgrade.  A sibling checkout is preferred (offline builds);
+  # the fallback is pinned so a plain `nix-build` still works from a clean tree.
+  inTreeKiwaii = ./kiwaii;
+  kiwaii =
+    if kiwaiiSrc != null then
+      kiwaiiSrc
+    else if builtins.pathExists (inTreeKiwaii + "/CMakeLists.txt") then
+      inTreeKiwaii
+    else
+      pkgs.fetchFromGitHub {
+        owner = "adevress";
+        repo = "kiwaii";
+        rev = "f7fb3f9aa36a648bb3d40506ff6c2230db19a3d2";
+        hash = "sha256-nE/6H6AUr7WvvTPTbWNZqe+lRVWoYVzk81OKdXI9Guw=";
+      };
+
   bool = b: if b then "ON" else "OFF";
 
   # The external/CMakeLists.txt of both projects use FetchContent.  Point every
@@ -99,6 +119,7 @@ let
       # otherwise GCC 15 leaves the LTO archive symbols unresolved.
       "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON"
       "-DTAILPEER_DOJIO_SOURCE_DIR=${dojio}"
+      "-DTAILPEER_KIWAII_SOURCE_DIR=${kiwaii}"
       "-DFETCHCONTENT_SOURCE_DIR_DOCTEST=${pkgs.doctest.src}"
       "-DFETCHCONTENT_SOURCE_DIR_NANOBENCH=${pkgs.nanobench.src}"
       "-DFETCHCONTENT_SOURCE_DIR_TL_EXPECTED=${pkgs.tl-expected.src}"
@@ -118,6 +139,7 @@ let
   buildInputs = with pkgs; [
     libsodium
     openssl
+    zlib
   ];
 
   meta = {

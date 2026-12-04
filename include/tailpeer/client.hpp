@@ -10,6 +10,7 @@
 
 #include <dojio/ring_engine.hpp>
 #include <tailpeer/addr.hpp>
+#include <tailpeer/derp_map.hpp>
 #include <tailpeer/error.hpp>
 #include <tailpeer/magicsock.hpp>
 #include <tailpeer/pmr.hpp>
@@ -20,7 +21,12 @@ namespace tailpeer {
 struct ClientOptions {
   Addr server;
   NodePrivate key{};
+  /// JSON DERP map URL used when the address carries only a RegionID. Empty
+  /// uses tailcat's public map.
   std::string derp_map_url{};
+  /// Pre-fetched DERP map, used instead of fetching when the address carries
+  /// only a RegionID (tests / applications that already hold a map).
+  std::optional<DerpMap> derp_map{};
   /// Test hook: never relay tunnel data via DERP; the direct UDP path (hole
   /// punching) is the only data path. Control traffic still uses DERP.
   bool disable_derp_fallback = false;
@@ -81,6 +87,12 @@ public:
 
   [[nodiscard]] NodePublic public_key() const noexcept;
   [[nodiscard]] dojio::RingEngine& ring() const noexcept;
+  /// True once the Meow handshake with the server completed and tunnel sessions
+  /// can be opened. It briefly goes false when the relay reports the server peer
+  /// gone; the data-plane session is then kept only when the direct UDP path is
+  /// active (only the Meow control handshake is re-run), and recreated with a
+  /// fresh session epoch on the relay path.
+  [[nodiscard]] bool ready() const noexcept;
   /// Path state of the server's direct UDP path (hole punching status).
   [[nodiscard]] PeerPathState server_path_state() const;
   /// The direct UDP endpoint of the server when the path is DirectActive.

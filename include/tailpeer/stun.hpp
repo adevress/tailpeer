@@ -47,7 +47,7 @@ struct StunMappedAddress {
 
 /// Builds a STUN Binding Response for `request` carrying XOR-MAPPED-ADDRESS =
 /// `mapped` (the observed source address of the request). Used by the built-in
-/// STUN responder (ServerOptions::stun_port / `tailpeer tool stun`).
+/// STUN responder (`tailpeer tool stun` and explicit local test fixtures).
 [[nodiscard]] PmrVector<std::uint8_t>
 encode_stun_binding_response(std::span<const std::uint8_t> request, const dojio::IpEndpoint& mapped,
                              std::pmr::memory_resource* resource = default_resource());

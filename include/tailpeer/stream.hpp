@@ -72,17 +72,15 @@ public:
   explicit TcpStream(std::shared_ptr<detail::StreamState> state) : state_(std::move(state)) {}
 
   template <dojio::BufferLike Buffer, typename Callback>
-  dojio::OperationId read(Buffer buffer, Callback callback,
-                          std::pmr::memory_resource* resource = default_resource()) {
+  dojio::OperationId read(Buffer buffer, Callback callback, std::pmr::memory_resource* resource = default_resource()) {
     if (!state_) {
       return dojio::k_invalid_operation_id;
     }
     const std::size_t capacity = buffer.size();
     auto initial = PmrVector<std::byte>(capacity, resource);
     return state_->read_bytes(
-        std::move(initial),
-        [buffer = std::move(buffer), callback = std::move(callback), capacity](
-            dojio::RingEngine& ring, Result<PmrVector<std::byte>> result) mutable {
+        std::move(initial), [buffer = std::move(buffer), callback = std::move(callback),
+                             capacity](dojio::RingEngine& ring, Result<PmrVector<std::byte>> result) mutable {
           if (!result) {
             callback(ring, tl::unexpected(result.error()));
             return;
@@ -97,8 +95,7 @@ public:
   }
 
   template <dojio::BufferLike Buffer, typename Callback>
-  dojio::OperationId write(Buffer buffer, Callback callback,
-                           std::pmr::memory_resource* resource = default_resource()) {
+  dojio::OperationId write(Buffer buffer, Callback callback, std::pmr::memory_resource* resource = default_resource()) {
     if (!state_) {
       return dojio::k_invalid_operation_id;
     }
@@ -107,16 +104,14 @@ public:
     if (count > 0) {
       std::copy(buffer.data(), buffer.data() + static_cast<std::ptrdiff_t>(count), bytes.begin());
     }
-    return state_->write_bytes(
-        std::move(bytes),
-        [buffer = std::move(buffer), callback = std::move(callback), count](
-            dojio::RingEngine& ring, Result<std::uint64_t> result) mutable {
-          if (!result) {
-            callback(ring, tl::unexpected(result.error()));
-            return;
-          }
-          callback(ring, dojio::WriteResult<Buffer>{std::move(buffer), *result});
-        });
+    return state_->write_bytes(std::move(bytes), [buffer = std::move(buffer), callback = std::move(callback), count](
+                                                     dojio::RingEngine& ring, Result<std::uint64_t> result) mutable {
+      if (!result) {
+        callback(ring, tl::unexpected(result.error()));
+        return;
+      }
+      callback(ring, dojio::WriteResult<Buffer>{std::move(buffer), *result});
+    });
   }
 
   template <typename Callback> void close_write(Callback callback) {
@@ -152,9 +147,8 @@ public:
     const std::size_t capacity = buffer.size();
     auto initial = PmrVector<std::byte>(capacity, resource);
     return state_->recv_datagram(
-        std::move(initial),
-        [buffer = std::move(buffer), callback = std::move(callback), capacity](
-            dojio::RingEngine& ring, Result<PmrVector<std::byte>> result) mutable {
+        std::move(initial), [buffer = std::move(buffer), callback = std::move(callback),
+                             capacity](dojio::RingEngine& ring, Result<PmrVector<std::byte>> result) mutable {
           if (!result) {
             callback(ring, tl::unexpected(result.error()));
             return;
@@ -179,16 +173,14 @@ public:
     if (count > 0) {
       std::copy(buffer.data(), buffer.data() + static_cast<std::ptrdiff_t>(count), bytes.begin());
     }
-    return state_->send_datagram(
-        std::move(bytes),
-        [buffer = std::move(buffer), callback = std::move(callback), count](
-            dojio::RingEngine& ring, Result<std::uint64_t> result) mutable {
-          if (!result) {
-            callback(ring, tl::unexpected(result.error()));
-            return;
-          }
-          callback(ring, dojio::WriteResult<Buffer>{std::move(buffer), *result});
-        });
+    return state_->send_datagram(std::move(bytes), [buffer = std::move(buffer), callback = std::move(callback), count](
+                                                       dojio::RingEngine& ring, Result<std::uint64_t> result) mutable {
+      if (!result) {
+        callback(ring, tl::unexpected(result.error()));
+        return;
+      }
+      callback(ring, dojio::WriteResult<Buffer>{std::move(buffer), *result});
+    });
   }
 
   void close();
@@ -212,28 +204,30 @@ public:
     if (!state_) {
       return dojio::k_invalid_operation_id;
     }
-    return state_->accept_tcp([callback = std::move(callback)](
-                                  dojio::RingEngine& ring, Result<std::shared_ptr<detail::StreamState>> result) mutable {
-      if (!result) {
-        callback(ring, tl::unexpected(result.error()));
-        return;
-      }
-      callback(ring, TcpStream(std::move(*result)));
-    });
+    return state_->accept_tcp(
+        [callback = std::move(callback)](dojio::RingEngine& ring,
+                                         Result<std::shared_ptr<detail::StreamState>> result) mutable {
+          if (!result) {
+            callback(ring, tl::unexpected(result.error()));
+            return;
+          }
+          callback(ring, TcpStream(std::move(*result)));
+        });
   }
 
   template <typename Callback> dojio::OperationId accept_udp(Callback callback) {
     if (!state_) {
       return dojio::k_invalid_operation_id;
     }
-    return state_->accept_udp([callback = std::move(callback)](
-                                  dojio::RingEngine& ring, Result<std::shared_ptr<detail::UdpFlowState>> result) mutable {
-      if (!result) {
-        callback(ring, tl::unexpected(result.error()));
-        return;
-      }
-      callback(ring, UdpFlow(std::move(*result)));
-    });
+    return state_->accept_udp(
+        [callback = std::move(callback)](dojio::RingEngine& ring,
+                                         Result<std::shared_ptr<detail::UdpFlowState>> result) mutable {
+          if (!result) {
+            callback(ring, tl::unexpected(result.error()));
+            return;
+          }
+          callback(ring, UdpFlow(std::move(*result)));
+        });
   }
 
   [[nodiscard]] std::uint16_t port() const noexcept;
@@ -275,8 +269,8 @@ void proxy_tcp_to_fd(dojio::RingEngine& ring, TcpStream tunnel_stream, dojio::Fi
   *read_loop = [state, read_loop, finish, resource]() {
     auto buffer = PmrVector<std::byte>(16 * 1024, resource);
     state->stream.read(
-        std::move(buffer), [state, read_loop, finish](dojio::RingEngine& r,
-                                                      Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
+        std::move(buffer),
+        [state, read_loop, finish](dojio::RingEngine& r, Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
           if (!result || result->size == 0) {
             state->read_done = true;
             finish();
@@ -301,30 +295,30 @@ void proxy_tcp_to_fd(dojio::RingEngine& ring, TcpStream tunnel_stream, dojio::Fi
   auto write_loop = std::make_shared<std::function<void()>>();
   *write_loop = [state, write_loop, finish, resource]() {
     auto buffer = PmrVector<std::byte>(16 * 1024, resource);
-    state->ring->submit(dojio::read(state->fd, std::move(buffer)),
-                        [state, write_loop, finish](dojio::RingEngine& r,
-                                                    dojio::Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
-                          if (!result || result->size == 0) {
-                            state->stream.close_write([state, finish](dojio::RingEngine&, Result<void>) {
-                              state->write_done = true;
-                              finish();
-                            });
-                            return;
-                          }
-                          auto data = std::move(result->buffer);
-                          data.resize(static_cast<std::size_t>(result->size));
-                          state->stream.write(
-                              std::move(data), [state, write_loop, finish](
-                                                   dojio::RingEngine&,
-                                                   Result<dojio::WriteResult<PmrVector<std::byte>>> wr) {
-                                if (!wr) {
-                                  state->write_done = true;
-                                  finish();
-                                  return;
-                                }
-                                (*write_loop)();
-                              });
-                        });
+    state->ring->submit(
+        dojio::read(state->fd, std::move(buffer)),
+        [state, write_loop, finish](dojio::RingEngine& r,
+                                    dojio::Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
+          if (!result || result->size == 0) {
+            state->stream.close_write([state, finish](dojio::RingEngine&, Result<void>) {
+              state->write_done = true;
+              finish();
+            });
+            return;
+          }
+          auto data = std::move(result->buffer);
+          data.resize(static_cast<std::size_t>(result->size));
+          state->stream.write(
+              std::move(data),
+              [state, write_loop, finish](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>> wr) {
+                if (!wr) {
+                  state->write_done = true;
+                  finish();
+                  return;
+                }
+                (*write_loop)();
+              });
+        });
   };
   (*write_loop)();
 }

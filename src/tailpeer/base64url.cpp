@@ -40,8 +40,8 @@ std::string encode(std::span<const std::uint8_t> data) {
     out.push_back(k_alphabet[(value >> 18U) & 0x3FU]);
     out.push_back(k_alphabet[(value >> 12U) & 0x3FU]);
   } else if (remaining == 2U) {
-    const std::uint32_t value = (static_cast<std::uint32_t>(data[i]) << 16U) |
-                                (static_cast<std::uint32_t>(data[i + 1U]) << 8U);
+    const std::uint32_t value =
+        (static_cast<std::uint32_t>(data[i]) << 16U) | (static_cast<std::uint32_t>(data[i + 1U]) << 8U);
     out.push_back(k_alphabet[(value >> 18U) & 0x3FU]);
     out.push_back(k_alphabet[(value >> 12U) & 0x3FU]);
     out.push_back(k_alphabet[(value >> 6U) & 0x3FU]);

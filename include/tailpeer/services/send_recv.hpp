@@ -61,10 +61,9 @@ void send_stream(dojio::RingEngine& ring, SendOptions options, Callback callback
 template <typename OnListening, typename Callback>
 void recv_stream(dojio::RingEngine& ring, RecvOptions options, OnListening on_listening, Callback callback,
                  std::pmr::memory_resource* resource = default_resource()) {
-  detail::recv_stream_impl(ring, std::move(options),
-                           std::function<void(dojio::RingEngine&, Result<Addr>)>(std::move(on_listening)),
-                           std::function<void(dojio::RingEngine&, Result<TransferStats>)>(std::move(callback)),
-                           resource);
+  detail::recv_stream_impl(
+      ring, std::move(options), std::function<void(dojio::RingEngine&, Result<Addr>)>(std::move(on_listening)),
+      std::function<void(dojio::RingEngine&, Result<TransferStats>)>(std::move(callback)), resource);
 }
 
 } // namespace tailpeer::services

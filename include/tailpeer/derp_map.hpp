@@ -30,8 +30,8 @@ struct DerpMap {
 };
 
 /// Parses the JSON DERP map format used by tailscale/tailcfg.
-[[nodiscard]] Result<DerpMap> parse_derp_map_json(
-    std::string_view json, std::pmr::memory_resource* resource = default_resource());
+[[nodiscard]] Result<DerpMap> parse_derp_map_json(std::string_view json,
+                                                  std::pmr::memory_resource* resource = default_resource());
 
 /// In-memory ETag cache with the 1-hour max age from the Go implementation.
 class DerpMapCache {

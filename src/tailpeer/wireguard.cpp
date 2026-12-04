@@ -32,8 +32,7 @@ void put_u64_le(PmrVector<std::uint8_t>& out, std::uint64_t value) {
 }
 
 std::uint32_t read_u32_le(std::span<const std::uint8_t> data, std::size_t offset) {
-  return static_cast<std::uint32_t>(data[offset]) |
-         (static_cast<std::uint32_t>(data[offset + 1U]) << 8U) |
+  return static_cast<std::uint32_t>(data[offset]) | (static_cast<std::uint32_t>(data[offset + 1U]) << 8U) |
          (static_cast<std::uint32_t>(data[offset + 2U]) << 16U) |
          (static_cast<std::uint32_t>(data[offset + 3U]) << 24U);
 }
@@ -61,7 +60,7 @@ Hash hash_concat(std::span<const std::uint8_t> first, std::span<const std::uint8
 }
 
 std::pair<ChainKey, SymmetricKey> kdf2(ChainKey chain_key, std::span<const std::uint8_t> input,
-                                        std::pmr::memory_resource* resource = default_resource()) {
+                                       std::pmr::memory_resource* resource = default_resource()) {
   const auto out = crypto::hkdf_blake2s(chain_key, input, 64, resource);
   ChainKey next{};
   SymmetricKey key{};
@@ -107,8 +106,8 @@ std::array<std::uint8_t, 16> mac1_for(const NodePublic& peer_static, std::span<c
 std::array<std::uint8_t, 12> make_timestamp() {
   const auto now = std::chrono::system_clock::now().time_since_epoch();
   const auto seconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(now).count());
-  const auto nanos = static_cast<std::uint32_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() % 1000000000LL);
+  const auto nanos =
+      static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() % 1000000000LL);
   const std::uint64_t tai = seconds + 4611686018427387914ULL;
   std::array<std::uint8_t, 12> timestamp{};
   for (std::uint32_t i = 0; i < 8U; i += 1U) {
@@ -145,9 +144,9 @@ Result<WireGuardHandshake> WireGuardHandshake::create_initiator(const NodePrivat
   handshake.local_index_ = local_index;
   handshake.chain_key_ = hash_bytes(std::span<const std::uint8_t>(
       reinterpret_cast<const std::uint8_t*>(k_construction.data()), k_construction.size()));
-  handshake.hash_ = hash_concat(handshake.chain_key_, std::span<const std::uint8_t>(
-                                                          reinterpret_cast<const std::uint8_t*>(k_identifier.data()),
-                                                          k_identifier.size()));
+  handshake.hash_ = hash_concat(
+      handshake.chain_key_,
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(k_identifier.data()), k_identifier.size()));
   return handshake;
 }
 
@@ -165,9 +164,9 @@ Result<WireGuardHandshake> WireGuardHandshake::create_responder(const NodePrivat
   handshake.local_index_ = local_index;
   handshake.chain_key_ = hash_bytes(std::span<const std::uint8_t>(
       reinterpret_cast<const std::uint8_t*>(k_construction.data()), k_construction.size()));
-  handshake.hash_ = hash_concat(handshake.chain_key_, std::span<const std::uint8_t>(
-                                                          reinterpret_cast<const std::uint8_t*>(k_identifier.data()),
-                                                          k_identifier.size()));
+  handshake.hash_ = hash_concat(
+      handshake.chain_key_,
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(k_identifier.data()), k_identifier.size()));
   return handshake;
 }
 
@@ -268,7 +267,8 @@ Result<void> WireGuardHandshake::consume_initiation(std::span<const std::uint8_t
   if (!timestamp) {
     return tl::unexpected(wg_error("failed to decrypt timestamp"));
   }
-  if (std::lexicographical_compare(timestamp->begin(), timestamp->end(), last_timestamp_.begin(), last_timestamp_.end())) {
+  if (std::lexicographical_compare(timestamp->begin(), timestamp->end(), last_timestamp_.begin(),
+                                   last_timestamp_.end())) {
     return tl::unexpected(wg_error("replayed handshake timestamp"));
   }
   std::copy(timestamp->begin(), timestamp->end(), last_timestamp_.begin());
@@ -389,8 +389,8 @@ Result<WireGuardTransportKeys> WireGuardHandshake::transport_keys() const {
   return keys;
 }
 
-Result<PmrVector<std::uint8_t>> wireguard_encrypt(const WgKey& key, std::uint32_t receiver_index,
-                                                  std::uint64_t counter, std::span<const std::uint8_t> plaintext,
+Result<PmrVector<std::uint8_t>> wireguard_encrypt(const WgKey& key, std::uint32_t receiver_index, std::uint64_t counter,
+                                                  std::span<const std::uint8_t> plaintext,
                                                   std::pmr::memory_resource* resource) {
   PmrVector<std::uint8_t> packet(resource);
   packet.reserve(k_wg_transport_header_size + plaintext.size() + k_wg_tag_size);

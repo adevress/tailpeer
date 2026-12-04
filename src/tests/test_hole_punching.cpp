@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <memory_resource>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -24,36 +26,14 @@
 #include <tailpeer/server.hpp>
 #include <tailpeer/stun.hpp>
 
+#include "test_relay_fixture.hpp"
+
+#include "../tailpeer/host_resolve.hpp"
 #include "../tailpeer/log.hpp"
 
 using namespace tailpeer;
 
 namespace {
-
-/// First non-loopback IPv4 address of this host, or an empty string when the
-/// host only has loopback (some sandboxes).
-std::string non_loopback_ipv4() {
-  ifaddrs* interfaces = nullptr;
-  if (::getifaddrs(&interfaces) != 0) {
-    return {};
-  }
-  std::string choice;
-  for (ifaddrs* it = interfaces; it != nullptr; it = it->ifa_next) {
-    if (it->ifa_addr == nullptr || it->ifa_addr->sa_family != AF_INET) {
-      continue;
-    }
-    const auto* address = reinterpret_cast<const sockaddr_in*>(it->ifa_addr);
-    const std::uint32_t host = ntohl(address->sin_addr.s_addr);
-    if (host == 0U || (host >> 24U) == 127U) {
-      continue;
-    }
-    choice =
-        fmt::format("{}.{}.{}.{}", (host >> 24U) & 0xFFU, (host >> 16U) & 0xFFU, (host >> 8U) & 0xFFU, host & 0xFFU);
-    break;
-  }
-  ::freeifaddrs(interfaces);
-  return choice;
-}
 
 /// Runs the ring until `predicate()` is true, a timeout fires, or `timeout`
 /// elapses. The timeout timer keeps `process(WaitOnce)` from blocking forever
@@ -113,71 +93,57 @@ public:
 
 } // namespace
 
-TEST_CASE("server advertises a reachable DERP relay by default") {
+TEST_CASE("explicit DERP region is embedded in the tailcat address") {
   auto engine_result = dojio::RingEngine::create();
   REQUIRE(engine_result.has_value());
   auto engine = std::move(*engine_result);
 
-  // Defaults: advertise_host and derp_bind_host empty (auto).
+  auto relay = test_support::TestRelay::create(*engine, true);
+  REQUIRE(relay != nullptr);
+
   ServerOptions options;
-  options.derp_port = 0;
+  options.region = relay->region();
   auto server = Server::create(*engine, options);
   REQUIRE(server.has_value());
 
-  const auto parsed = parse_server_address((*server)->tailcat_addr());
-  CHECK_FALSE(parsed.host_name.empty());
-  CHECK(parsed.derp_port > 0);
+  bool done = false;
+  Result<Addr> addr = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
+  (*server)->start([&done, &addr](dojio::RingEngine&, Result<Addr> result) {
+    done = true;
+    addr = std::move(result);
+  });
+  REQUIRE(wait_for(*engine, [&done] { return done; }, std::chrono::seconds{10}));
+  REQUIRE(addr.has_value());
 
-  if (non_loopback_ipv4().empty()) {
-    MESSAGE("host has no non-loopback IPv4: auto-detection falls back to loopback");
-  } else {
-    // Regression: `serve files` used to advertise 127.0.0.1, so every remote
-    // client connected to its own loopback and got ECONNREFUSED.
-    CHECK(parsed.host_name != "127.0.0.1");
-    CHECK(parsed.host_name.rfind("127.", 0) != 0);
-  }
+  const auto parsed = parse_server_address(*addr);
+  CHECK(parsed.host_name == "127.0.0.1");
+  CHECK(parsed.derp_port == static_cast<std::int32_t>(relay->derp_port()));
+  CHECK(parsed.stun_port == static_cast<std::int32_t>(relay->stun_port()));
+  CHECK((*server)->tailcat_addr() == *addr);
   (*server)->close();
 }
 
-TEST_CASE("advertised DERP relay is reachable on its advertised address") {
-  const auto host = non_loopback_ipv4();
-  if (host.empty()) {
-    MESSAGE("skipping: host has no non-loopback IPv4");
-    return;
-  }
+TEST_CASE("client bootstraps and pings through the advertised DERP relay") {
   auto engine_result = dojio::RingEngine::create();
   REQUIRE(engine_result.has_value());
   auto engine = std::move(*engine_result);
 
+  auto relay = test_support::TestRelay::create(*engine);
+  REQUIRE(relay != nullptr);
+
   ServerOptions options;
-  options.advertise_host = host;
-  options.derp_port = 0;
+  options.region = relay->region();
   auto server = Server::create(*engine, options);
   REQUIRE(server.has_value());
+  std::string address_text;
+  (*server)->start([&address_text](dojio::RingEngine&, Result<Addr> addr) {
+    if (addr) {
+      address_text = addr->str();
+    }
+  });
+  REQUIRE(wait_for(*engine, [&address_text] { return !address_text.empty(); }, std::chrono::seconds{10}));
 
-  const auto addr = (*server)->tailcat_addr();
-  const auto parsed = parse_server_address(addr);
-  REQUIRE(parsed.host_name == host);
-  REQUIRE(parsed.derp_port > 0);
-
-  // The relay must be bound on the advertised interface, not just loopback.
-  // With the old INADDR_LOOPBACK bind this connect failed with ECONNREFUSED.
-  const auto endpoint = dojio::Ipv4Endpoint::parse(host, static_cast<std::uint16_t>(parsed.derp_port));
-  REQUIRE(endpoint.has_value());
-  const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  REQUIRE(fd >= 0);
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(endpoint->address);
-  address.sin_port = htons(endpoint->port);
-  const int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address));
-  const int saved_errno = errno;
-  ::close(fd);
-  CHECK_MESSAGE(rc == 0, "connect to the advertised relay failed: ", std::strerror(saved_errno));
-
-  // And the full tunnel bootstrap (the `serve files` + `ls` scenario) works
-  // through that advertised address.
-  auto client_result = Client::create(*engine, ClientOptions{.server = addr});
+  auto client_result = Client::create(*engine, ClientOptions{.server = Addr{address_text}});
   REQUIRE(client_result.has_value());
   auto client = std::shared_ptr<Client>(std::move(*client_result));
   bool done = false;
@@ -197,136 +163,133 @@ TEST_CASE("advertised DERP relay is reachable on its advertised address") {
   (*server)->close();
 }
 
-TEST_CASE("server advertises a working STUN responder when enabled") {
+TEST_CASE("unknown explicit DERP region is rejected") {
   auto engine_result = dojio::RingEngine::create();
   REQUIRE(engine_result.has_value());
   auto engine = std::move(*engine_result);
 
+  DerpMap map;
+  DerpRegion region;
+  region.region_id = 1;
+  region.region_code = "one";
+  DerpNode node;
+  node.region_id = 1;
+  node.host_name = "127.0.0.1";
+  node.derp_port = 443;
+  node.insecure_for_tests = true;
+  region.nodes.push_back(node);
+  map.regions.emplace(1, region);
+
   ServerOptions options;
-  options.advertise_host = "127.0.0.1";
-  options.enable_stun = true;
-  options.derp_port = 0;
+  options.derp_map = map;
+  options.region_id = 99;
   auto server = Server::create(*engine, options);
   REQUIRE(server.has_value());
-
-  const auto parsed = parse_server_address((*server)->tailcat_addr());
-  // Regression: serve files advertised STUNPort 0, so NAT'd peers never learned
-  // their reflexive endpoint.
-  REQUIRE(parsed.stun_port > 0);
-
-  const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  REQUIRE(fd >= 0);
-  sockaddr_in local{};
-  local.sin_family = AF_INET;
-  local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  local.sin_port = 0;
-  REQUIRE(::bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0);
-  socklen_t length = sizeof(local);
-  REQUIRE(::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &length) == 0);
-  const auto source_port = ntohs(local.sin_port);
-
-  const auto request = make_stun_binding_request();
-  const auto packet = encode_stun_binding_request(request, "tailpeer-test");
-  sockaddr_in responder{};
-  responder.sin_family = AF_INET;
-  responder.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  responder.sin_port = htons(static_cast<std::uint16_t>(parsed.stun_port));
-  REQUIRE(::sendto(fd, packet.data(), packet.size(), 0, reinterpret_cast<sockaddr*>(&responder), sizeof(responder)) ==
-          static_cast<ssize_t>(packet.size()));
-
-  std::vector<std::uint8_t> response(2048);
-  ssize_t received = -1;
-  const bool answered = wait_for(
-      *engine,
-      [&received, &response, fd]() {
-        received = ::recv(fd, response.data(), response.size(), MSG_DONTWAIT);
-        return received > 0;
-      },
-      std::chrono::seconds{5});
-  if (!answered) {
-    MESSAGE("stun port=", parsed.stun_port, " received=", received, " errno=", errno);
-  }
-  REQUIRE(answered);
-  ::close(fd);
-
-  const auto mapped = parse_stun_binding_response(
-      std::span<const std::uint8_t>(response.data(), static_cast<std::size_t>(received)), request.tx_id);
-  REQUIRE(mapped.has_value());
-  CHECK_FALSE(mapped->is_ipv6);
-  // The responder reports the observed source: our loopback socket.
-  CHECK(mapped->ipv4.address == 0x7F000001U);
-  CHECK(mapped->ipv4.port == source_port);
-
-  (*server)->close();
-}
-
-TEST_CASE("server does not advertise STUN when it is disabled") {
-  auto engine_result = dojio::RingEngine::create();
-  REQUIRE(engine_result.has_value());
-  auto engine = std::move(*engine_result);
-
-  ServerOptions options;
-  options.advertise_host = "127.0.0.1";
-  options.enable_stun = false;
-  options.stun_port = 0;
-  auto server = Server::create(*engine, options);
-  REQUIRE(server.has_value());
-  CHECK(parse_server_address((*server)->tailcat_addr()).stun_port == 0);
-  (*server)->close();
-}
-
-TEST_CASE("invalid DERP bind host is rejected") {
-  auto engine_result = dojio::RingEngine::create();
-  REQUIRE(engine_result.has_value());
-  auto engine = std::move(*engine_result);
-
-  ServerOptions options;
-  options.derp_bind_host = "not-an-ip";
-  auto server = Server::create(*engine, options);
-  REQUIRE_FALSE(server.has_value());
-  CHECK(server.error().opcode == ErrorOpcode::InvalidAddress);
-  CHECK(server.error().message.find("not-an-ip") != std::string::npos);
-}
-
-TEST_CASE("connection failure explains a loopback DERP relay") {
-  auto engine_result = dojio::RingEngine::create();
-  REQUIRE(engine_result.has_value());
-  auto engine = std::move(*engine_result);
-
-  std::string address_text;
-  {
-    ServerOptions options;
-    options.advertise_host = "127.0.0.1";
-    options.derp_port = 0;
-    auto server = Server::create(*engine, options);
-    REQUIRE(server.has_value());
-    address_text = (*server)->tailcat_addr().str();
-    (*server)->close(); // frees the port: connecting now yields ECONNREFUSED
-  }
-  REQUIRE(!address_text.empty());
-
-  auto client_result = Client::create(*engine, ClientOptions{.server = Addr{address_text}});
-  REQUIRE(client_result.has_value());
-  auto client = std::shared_ptr<Client>(std::move(*client_result));
 
   bool done = false;
-  std::string message;
-  client->ping([&done, &message](dojio::RingEngine&, Result<PingResult> result) {
+  Result<Addr> addr = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
+  (*server)->start([&done, &addr](dojio::RingEngine&, Result<Addr> result) {
     done = true;
-    message = result ? std::string("<unexpected success>") : result.error().message;
+    addr = std::move(result);
   });
-  REQUIRE(wait_for(*engine, [&done] { return done; }, std::chrono::seconds{10}));
-  MESSAGE(message);
+  REQUIRE(wait_for(*engine, [&done] { return done; }, std::chrono::seconds{5}));
+  REQUIRE_FALSE(addr.has_value());
+  CHECK(addr.error().opcode == ErrorOpcode::InvalidAddress);
+  CHECK(addr.error().message.find("99") != std::string::npos);
+  (*server)->close();
+}
 
-  // Regression: the error used to be the bare "Connection refused". It must now
-  // name the relay, the errno, explain the loopback cause and how to fix it.
-  CHECK(message.find("DERP relay") != std::string::npos);
-  CHECK(message.find("127.0.0.1:") != std::string::npos);
-  CHECK(message.find("errno 111") != std::string::npos);
-  CHECK(message.find("loopback") != std::string::npos);
-  CHECK(message.find("advertise_host") != std::string::npos);
+TEST_CASE("STUN servers are derived from the embedded DERP region") {
+  auto engine_result = dojio::RingEngine::create();
+  REQUIRE(engine_result.has_value());
+  auto engine = std::move(*engine_result);
 
-  client->close();
+  DerpRegion region;
+  region.region_id = 301;
+  DerpNode node;
+  node.host_name = "tc301a.ipn.dev";
+  node.ipv4 = "199.38.181.166";
+  node.stun_port = 3478;
+  node.derp_port = 0; // default 443 at connect time
+  region.nodes.push_back(node);
+
+  node = DerpNode{};
+  node.name = "stun-only";
+  node.ipv4 = "199.38.181.167";
+  node.stun_port = 0; // default 3478
+  node.stun_only = true;
+  region.nodes.push_back(node);
+
+  node = DerpNode{};
+  node.name = "stun-disabled";
+  node.ipv4 = "199.38.181.168";
+  node.stun_port = -1;
+  region.nodes.push_back(node);
+
+  node = DerpNode{};
+  node.name = "dns-name";
+  node.host_name = "localhost";
+  node.stun_port = 3478;
+  region.nodes.push_back(node);
+
+  bool done = false;
+  std::vector<IpEndpoint> servers;
+  detail::resolve_stun_servers(
+      *engine, region,
+      [&done, &servers](std::vector<IpEndpoint> resolved) {
+        done = true;
+        servers = std::move(resolved);
+      },
+      default_resource());
+  REQUIRE(wait_for(*engine, [&done] { return done; }, std::chrono::seconds{5}));
+
+  // STUN-only nodes are included, stun_port == -1 is skipped, an empty
+  // stun_port means 3478, and DNS host names are resolved.
+  REQUIRE(servers.size() == 3U);
+  const auto* first = std::get_if<dojio::Ipv4Endpoint>(&servers[0]);
+  const auto* second = std::get_if<dojio::Ipv4Endpoint>(&servers[1]);
+  const auto* third = std::get_if<dojio::Ipv4Endpoint>(&servers[2]);
+  REQUIRE(first != nullptr);
+  REQUIRE(second != nullptr);
+  REQUIRE(third != nullptr);
+  const auto expected_first = dojio::Ipv4Endpoint::parse("199.38.181.166", 3478);
+  const auto expected_second = dojio::Ipv4Endpoint::parse("199.38.181.167", 3478);
+  REQUIRE(expected_first.has_value());
+  REQUIRE(expected_second.has_value());
+  CHECK(first->address == expected_first->address);
+  CHECK(first->port == 3478U);
+  CHECK(second->address == expected_second->address);
+  CHECK(second->port == 3478U);
+  CHECK(third->address == dojio::Ipv4Endpoint::loopback(3478).address);
+  CHECK(third->port == 3478U);
+}
+
+TEST_CASE("public tailcat DERP map JSON parses into regions and default ports") {
+  constexpr std::string_view json =
+      R"({"Regions":{"301":{"RegionID":301,"RegionCode":"nyc","RegionName":"New York City","Nodes":[{"Name":"301a","RegionID":301,"HostName":"tc301a.ipn.dev","IPv4":"199.38.181.166","IPv6":"2607:f740:f::26b","CanPort80":true}]}}})";
+  auto map = parse_derp_map_json(json);
+  REQUIRE(map.has_value());
+  REQUIRE(map->regions.size() == 1U);
+  const auto* region = map->region(301);
+  REQUIRE(region != nullptr);
+  REQUIRE(region->nodes.size() == 1U);
+  CHECK(region->nodes.front().ipv4 == "199.38.181.166");
+  CHECK(region->nodes.front().derp_port == 0); // 443 is the transport default
+  CHECK(region->nodes.front().stun_port == 0); // 3478 is the transport default
+}
+
+TEST_CASE("a malformed DERP map number is rejected without throwing") {
+  // Regression: the map is fetched over the network and parsed on the ring
+  // thread, so a bad number must return an error, never escape as an exception
+  // (the old code called std::stod).
+  constexpr std::string_view overflow =
+      R"({"Regions":{"301":{"RegionID":301,"Nodes":[{"Name":"301a","RegionID":301,"HostName":"h","DERPPort":1e99999}]}}})";
+  const auto too_big = parse_derp_map_json(overflow);
+  CHECK_FALSE(too_big.has_value());
+
+  constexpr std::string_view incomplete = R"({"Regions":{"301":{"RegionID":-}}})";
+  const auto minus = parse_derp_map_json(incomplete);
+  CHECK_FALSE(minus.has_value());
 }
 
 TEST_CASE("diagnostics honour the configured level") {

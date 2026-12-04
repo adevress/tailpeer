@@ -55,8 +55,8 @@ Digest32 x25519_shared(std::span<const std::uint8_t> private_key, std::span<cons
 Digest32 hmac_sha256(std::span<const std::uint8_t> key, std::span<const std::uint8_t> data) {
   Digest32 out{};
   unsigned int length = 0;
-  const unsigned char* result = HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()), data.data(),
-                                     data.size(), out.data(), &length);
+  const unsigned char* result =
+      HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()), data.data(), data.size(), out.data(), &length);
   if (result == nullptr || length != out.size()) {
     out.fill(0);
   }
@@ -73,9 +73,8 @@ Digest32 hmac_blake2s(std::span<const std::uint8_t> key, std::span<const std::ui
   return Digest32{digest};
 }
 
-PmrVector<std::uint8_t> hkdf_blake2s(std::span<const std::uint8_t> chain_key,
-                                    std::span<const std::uint8_t> input, std::size_t output_size,
-                                    std::pmr::memory_resource* resource) {
+PmrVector<std::uint8_t> hkdf_blake2s(std::span<const std::uint8_t> chain_key, std::span<const std::uint8_t> input,
+                                     std::size_t output_size, std::pmr::memory_resource* resource) {
   const Digest32 prk = hmac_blake2s(chain_key, input);
   PmrVector<std::uint8_t> out(resource);
   out.reserve(output_size);
@@ -98,16 +97,15 @@ PmrVector<std::uint8_t> hkdf_blake2s(std::span<const std::uint8_t> chain_key,
   return out;
 }
 
-PmrVector<std::uint8_t> chacha20poly1305_encrypt(std::span<const std::uint8_t> key,
-                                                 std::span<const std::uint8_t> nonce,
+PmrVector<std::uint8_t> chacha20poly1305_encrypt(std::span<const std::uint8_t> key, std::span<const std::uint8_t> nonce,
                                                  std::span<const std::uint8_t> plaintext,
                                                  std::span<const std::uint8_t> aad,
                                                  std::pmr::memory_resource* resource) {
   ensure_sodium();
   PmrVector<std::uint8_t> out(plaintext.size() + crypto_aead_chacha20poly1305_ietf_ABYTES, resource);
   unsigned long long out_len = 0;
-  crypto_aead_chacha20poly1305_ietf_encrypt(out.data(), &out_len, plaintext.data(), plaintext.size(),
-                                            aad.data(), aad.size(), nullptr, nonce.data(), key.data());
+  crypto_aead_chacha20poly1305_ietf_encrypt(out.data(), &out_len, plaintext.data(), plaintext.size(), aad.data(),
+                                            aad.size(), nullptr, nonce.data(), key.data());
   out.resize(static_cast<std::size_t>(out_len));
   return out;
 }
@@ -123,9 +121,9 @@ Result<PmrVector<std::uint8_t>> chacha20poly1305_decrypt(std::span<const std::ui
   }
   PmrVector<std::uint8_t> out(ciphertext.size() - crypto_aead_chacha20poly1305_ietf_ABYTES, resource);
   unsigned long long out_len = 0;
-  const int rc = crypto_aead_chacha20poly1305_ietf_decrypt(out.data(), &out_len, nullptr, ciphertext.data(),
-                                                           ciphertext.size(), aad.data(), aad.size(),
-                                                           nonce.data(), key.data());
+  const int rc =
+      crypto_aead_chacha20poly1305_ietf_decrypt(out.data(), &out_len, nullptr, ciphertext.data(), ciphertext.size(),
+                                                aad.data(), aad.size(), nonce.data(), key.data());
   if (rc != 0) {
     return crypto_failure("chacha20poly1305 authentication failed");
   }
@@ -133,8 +131,7 @@ Result<PmrVector<std::uint8_t>> chacha20poly1305_decrypt(std::span<const std::ui
   return out;
 }
 
-PmrVector<std::uint8_t> crypto_box_encrypt(std::span<const std::uint8_t> plaintext,
-                                           std::span<const std::uint8_t> nonce,
+PmrVector<std::uint8_t> crypto_box_encrypt(std::span<const std::uint8_t> plaintext, std::span<const std::uint8_t> nonce,
                                            std::span<const std::uint8_t> recipient_public,
                                            std::span<const std::uint8_t> sender_private,
                                            std::pmr::memory_resource* resource) {

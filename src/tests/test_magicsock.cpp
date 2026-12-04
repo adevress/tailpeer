@@ -24,6 +24,8 @@
 #include <tailpeer/server.hpp>
 #include <tailpeer/stun.hpp>
 
+#include "test_relay_fixture.hpp"
+
 using namespace tailpeer;
 
 namespace {
@@ -467,9 +469,10 @@ void run_punch_then_tcp_echo(bool disable_derp_fallback) {
   auto run = std::make_shared<EchoRun>();
   run->run.ring = engine.get();
 
+  auto relay = test_support::TestRelay::create(*engine);
+  REQUIRE(relay != nullptr);
   ServerOptions server_options;
-  server_options.advertise_host = "127.0.0.1";
-  server_options.derp_port = 0;
+  server_options.region = relay->region();
   server_options.disable_derp_fallback = disable_derp_fallback;
   auto server_result = Server::create(*engine, server_options);
   REQUIRE(server_result.has_value());
@@ -516,7 +519,9 @@ void run_punch_then_tcp_echo(bool disable_derp_fallback) {
         run->run,
         [run, client_key, server_key] {
           return run->client->server_path_state() == PeerPathState::DirectActive &&
-                 run->server->peer_path_state(client_key) == PeerPathState::DirectActive;
+                 run->server->peer_path_state(client_key) == PeerPathState::DirectActive &&
+                 run->client->magicsock_stats().call_me_maybe_received >= 1U &&
+                 run->server->magicsock_stats().call_me_maybe_received >= 1U;
         },
         [run, client_key] {
           run->punched = true;
@@ -574,6 +579,7 @@ void run_punch_then_tcp_echo(bool disable_derp_fallback) {
                             CHECK(cs.derp_fallback_sends == fallback_before_client);
                             CHECK(ss.derp_fallback_sends == fallback_before_server);
                             CHECK(ss.data_packets_received >= 1U);
+                            CHECK(ss.direct_sends >= 1U);
                             run->run.finish(r3);
                           });
             });
@@ -594,6 +600,7 @@ void run_punch_then_tcp_echo(bool disable_derp_fallback) {
     CHECK(run->client->magicsock_stats().derp_fallback_dropped == 0U);
     CHECK(run->client->magicsock_stats().direct_sends >= 1U);
     CHECK(run->server->magicsock_stats().derp_fallback_sends == 0U);
+    CHECK(run->server->magicsock_stats().direct_sends >= 1U);
   }
   run->client->close();
   run->server->close();
@@ -606,3 +613,301 @@ TEST_CASE("e2e: hole punching upgrades the TCP overlay to direct UDP (DERP fallb
 }
 
 TEST_CASE("e2e: hole punching carries the TCP overlay without any DERP fallback") { run_punch_then_tcp_echo(true); }
+
+namespace {
+
+/// Runs `next` on the ring after `delay` (unless the run already finished).
+void after_delay(Run& run, std::chrono::nanoseconds delay, std::function<void()> next) {
+  if (run.done) {
+    return;
+  }
+  run.ring->submit(dojio::Timer{delay},
+                   [&run, next = std::move(next)](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) mutable {
+                     if (!run.done) {
+                       next();
+                     }
+                   });
+}
+
+/// A Ping from a peer whose own probe window already expired must still punch
+/// back: the exhausted round returns the path to NoPath (instead of stalling in
+/// Probing), and the observed UDP source is pinged immediately.
+TEST_CASE("a late direct Ping rescues a punch after the probe window expired") {
+  auto engine_result = dojio::RingEngine::create();
+  REQUIRE(engine_result.has_value());
+  auto engine = std::move(*engine_result);
+  Run run;
+  run.ring = engine.get();
+
+  const auto key_a = NodePrivate::generate();
+  const auto key_b = NodePrivate::generate();
+  const NodePublic pub_a = key_a.public_key();
+  const NodePublic pub_b = key_b.public_key();
+
+  MagicsockOptions a_options = test_options();
+  a_options.probe_rounds = 1; // one round, then the window is gone
+
+  auto ms_a = Magicsock::create(*engine, key_a, a_options);
+  auto ms_b = Magicsock::create(*engine, key_b, test_options());
+  REQUIRE(ms_a);
+  REQUIRE(ms_b);
+
+  ms_a->add_peer(pub_b, key_b.disco_public_key());
+  ms_b->add_peer(pub_a, key_a.disco_public_key());
+  ms_a->start();
+  ms_b->start();
+
+  // A's CallMeMaybe is held back, so A learns B's real endpoints only when B's
+  // direct Ping arrives later (the staggered-punch case).
+  std::vector<PmrVector<std::uint8_t>> held_to_b;
+  ms_a->set_derp_send_handler(
+      [&held_to_b](NodePublic, PmrVector<std::uint8_t> payload) { held_to_b.push_back(std::move(payload)); });
+  ms_b->set_derp_send_handler([ms_a, pub_b](NodePublic, PmrVector<std::uint8_t> payload) {
+    ms_a->handle_derp_packet(pub_b, std::move(payload));
+  });
+
+  ms_a->send_call_me_maybe(pub_b);
+  // A peer advertises an endpoint nothing is listening on: A probes, gets no
+  // Pong, and with probe_rounds == 1 must return to NoPath.
+  std::vector<dojio::Ipv6Endpoint> dead{to_v6(IpEndpoint{dojio::Ipv4Endpoint::loopback(9)})};
+  PmrVector<std::uint8_t> fake(default_resource());
+  auto encoded = encode_disco_call_me_maybe_into(fake, ms_b->disco_private(), ms_a->disco_public(), dead);
+  REQUIRE(encoded.has_value());
+  ms_a->handle_derp_packet(pub_b, std::move(fake));
+  CHECK(ms_a->peer_state(pub_b) == PeerPathState::NoPath);
+  CHECK(ms_a->stats().disco_pings_sent >= 1U);
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  wait_until(
+      run, [&] { return ms_a->peer_state(pub_b) == PeerPathState::NoPath; },
+      [&] {
+        // B finally learns A's endpoints and probes them. A was idle in NoPath
+        // and must answer with a Ping on the observed source (not just a Pong).
+        CHECK(!held_to_b.empty());
+        ms_b->handle_derp_packet(pub_a, std::move(held_to_b.front()));
+        const auto punch_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        wait_until(
+            run,
+            [&] {
+              return ms_a->peer_state(pub_b) == PeerPathState::DirectActive &&
+                     ms_b->peer_state(pub_a) == PeerPathState::DirectActive;
+            },
+            [&] {
+              const auto direct_before = ms_a->stats().direct_sends;
+              const auto fallback_before = ms_a->stats().derp_fallback_sends;
+              PmrVector<std::uint8_t> payload = {std::uint8_t{'o'}, std::uint8_t{'k'}};
+              ms_a->send_packet(pub_b, std::move(payload));
+              CHECK(ms_a->stats().direct_sends == direct_before + 1U);
+              CHECK(ms_a->stats().derp_fallback_sends == fallback_before);
+              run.finish(*run.ring);
+            },
+            punch_deadline);
+      },
+      deadline);
+
+  run_engine(*engine, run);
+  REQUIRE(run.done);
+  CHECK(!run.failed);
+  ms_a->close();
+  ms_b->close();
+  drain_engine(*engine);
+}
+
+/// After a peer disappears the path demotes through Degraded to NoPath, A
+/// re-advertises (CallMeMaybe) and re-punches. The heartbeat timer armed by the
+/// second promote() must keep the path fresh, otherwise data silently falls
+/// back to DERP one heartbeat timeout later.
+TEST_CASE("heartbeat keeps a re-punched direct path alive") {
+  auto engine_result = dojio::RingEngine::create();
+  REQUIRE(engine_result.has_value());
+  auto engine = std::move(*engine_result);
+  Run run;
+  run.ring = engine.get();
+
+  const auto key_a = NodePrivate::generate();
+  const auto key_b = NodePrivate::generate();
+  const NodePublic pub_a = key_a.public_key();
+  const NodePublic pub_b = key_b.public_key();
+  const auto options = test_options();
+
+  auto ms_a = Magicsock::create(*engine, key_a, options);
+  auto ms_b = std::make_shared<MagicsockPtr>(Magicsock::create(*engine, key_b, options));
+  REQUIRE(ms_a);
+  REQUIRE(*ms_b);
+
+  ms_a->set_derp_send_handler([ms_b, pub_a](NodePublic, PmrVector<std::uint8_t> payload) {
+    if (*ms_b) {
+      (*ms_b)->handle_derp_packet(pub_a, std::move(payload));
+    }
+  });
+  (*ms_b)->set_derp_send_handler([ms_a, pub_b](NodePublic, PmrVector<std::uint8_t> payload) {
+    ms_a->handle_derp_packet(pub_b, std::move(payload));
+  });
+
+  ms_a->add_peer(pub_b, key_b.disco_public_key());
+  (*ms_b)->add_peer(pub_a, key_a.disco_public_key());
+  ms_a->start();
+  (*ms_b)->start();
+  ms_a->send_call_me_maybe(pub_b);
+  (*ms_b)->send_call_me_maybe(pub_a);
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  wait_until(
+      run, [&] { return ms_a->peer_state(pub_b) == PeerPathState::DirectActive; },
+      [&] {
+        // B goes away: silence must demote A, then re-punch.
+        (*ms_b)->close();
+        *ms_b = nullptr;
+        const auto re_punch_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        wait_until(
+            run,
+            [&] { return ms_a->peer_state(pub_b) == PeerPathState::NoPath && ms_a->stats().call_me_maybe_sent >= 2U; },
+            [&] {
+              // B comes back on a fresh UDP port under the same node key.
+              auto revived = Magicsock::create(*engine, key_b, options);
+              if (!revived) {
+                run.fail(*run.ring, "cannot create revived magicsock");
+                return;
+              }
+              revived->set_derp_send_handler([ms_a, pub_b](NodePublic, PmrVector<std::uint8_t> payload) {
+                ms_a->handle_derp_packet(pub_b, std::move(payload));
+              });
+              *ms_b = revived;
+              revived->add_peer(pub_a, key_a.disco_public_key());
+              revived->start();
+              revived->send_call_me_maybe(pub_a);
+              const auto second_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+              wait_until(
+                  run,
+                  [ms_b, &ms_a, pub_a, pub_b] {
+                    return ms_a->peer_state(pub_b) == PeerPathState::DirectActive &&
+                           (*ms_b)->peer_state(pub_a) == PeerPathState::DirectActive;
+                  },
+                  [ms_b, &ms_a, &run, &options, pub_b] {
+                    // Several heartbeat intervals of silence: only a re-armed
+                    // heartbeat timer refreshes last_pong.
+                    after_delay(run, options.heartbeat_timeout * 3, [ms_b, &ms_a, &run, pub_b] {
+                      const auto direct_before = ms_a->stats().direct_sends;
+                      const auto fallback_before = ms_a->stats().derp_fallback_sends;
+                      PmrVector<std::uint8_t> payload = {std::uint8_t{'k'}, std::uint8_t{'e'}, std::uint8_t{'e'},
+                                                         std::uint8_t{'p'}};
+                      ms_a->send_packet(pub_b, std::move(payload));
+                      CHECK(ms_a->peer_state(pub_b) == PeerPathState::DirectActive);
+                      CHECK(ms_a->stats().direct_sends == direct_before + 1U);
+                      CHECK(ms_a->stats().derp_fallback_sends == fallback_before);
+                      run.finish(*run.ring);
+                    });
+                  },
+                  second_deadline);
+            },
+            re_punch_deadline);
+      },
+      deadline);
+
+  run_engine(*engine, run);
+  REQUIRE(run.done);
+  CHECK(!run.failed);
+  ms_a->close();
+  if (*ms_b) {
+    (*ms_b)->close();
+  }
+  drain_engine(*engine);
+}
+
+/// A CallMeMaybe with many endpoints must not let a hostile/stale advertisement
+/// blow the per-round probe budget (reflexive endpoints sit at the front).
+TEST_CASE("probing caps the endpoints pinged per round") {
+  auto engine_result = dojio::RingEngine::create();
+  REQUIRE(engine_result.has_value());
+  auto engine = std::move(*engine_result);
+
+  const auto key_a = NodePrivate::generate();
+  const auto key_b = NodePrivate::generate();
+  const NodePublic pub_b = key_b.public_key();
+
+  MagicsockOptions a_options = test_options();
+  a_options.probe_rounds = 1;
+  auto ms_a = Magicsock::create(*engine, key_a, a_options);
+  REQUIRE(ms_a);
+  auto peer = Magicsock::create(*engine, key_b, test_options());
+  REQUIRE(peer);
+  ms_a->add_peer(pub_b, peer->disco_public());
+  ms_a->start();
+
+  std::vector<dojio::Ipv6Endpoint> advertised;
+  advertised.reserve(40U);
+  for (std::uint16_t port = 0; port < 40U; port += 1U) {
+    advertised.push_back(to_v6(IpEndpoint{dojio::Ipv4Endpoint::loopback(static_cast<std::uint16_t>(20000U + port))}));
+  }
+  PmrVector<std::uint8_t> message(default_resource());
+  auto encoded = encode_disco_call_me_maybe_into(message, peer->disco_private(), ms_a->disco_public(), advertised);
+  REQUIRE(encoded.has_value());
+  ms_a->handle_derp_packet(pub_b, std::move(message));
+
+  CHECK(ms_a->peer_state(pub_b) == PeerPathState::NoPath);
+  CHECK(ms_a->stats().disco_pings_sent == k_max_probe_candidates);
+  CHECK(ms_a->stats().disco_pongs_sent == 0U);
+
+  ms_a->close();
+  peer->close();
+  drain_engine(*engine);
+}
+
+TEST_CASE("a Degraded direct path keeps sending heartbeats") {
+  // Regression: once a path demotes to Degraded it must keep probing, otherwise
+  // a transient blip cannot recover until the full heartbeat timeout elapses
+  // and the path drops to NoPath 75s later.
+  auto engine_result = dojio::RingEngine::create();
+  REQUIRE(engine_result.has_value());
+  auto engine = std::move(*engine_result);
+  Run run;
+  run.ring = engine.get();
+  const auto options = test_options();
+
+  const auto key_a = NodePrivate::generate();
+  const auto key_b = NodePrivate::generate();
+  const NodePublic pub_a = key_a.public_key();
+  const NodePublic pub_b = key_b.public_key();
+
+  auto ms_a = Magicsock::create(*engine, key_a, options);
+  auto ms_b = Magicsock::create(*engine, key_b, options);
+  REQUIRE(ms_a);
+  REQUIRE(ms_b);
+  cross_wire(ms_a, pub_a, ms_b, pub_b);
+  ms_a->add_peer(pub_b, key_b.disco_public_key());
+  ms_b->add_peer(pub_a, key_a.disco_public_key());
+  ms_a->start();
+  ms_b->start();
+  ms_a->send_call_me_maybe(pub_b);
+  ms_b->send_call_me_maybe(pub_a);
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  wait_until(
+      run, [&] { return ms_a->peer_state(pub_b) == PeerPathState::DirectActive; },
+      [&] {
+        // B goes silent: A must demote to Degraded but keep pinging.
+        ms_b->close();
+        const auto degraded_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        wait_until(
+            run, [&] { return ms_a->peer_state(pub_b) == PeerPathState::Degraded; },
+            [&] {
+              const auto pings_before = ms_a->stats().disco_pings_sent;
+              after_delay(run, options.heartbeat_interval, [&ms_a, &run, &options, pub_b, pings_before] {
+                CHECK(ms_a->peer_state(pub_b) == PeerPathState::Degraded);
+                CHECK(ms_a->stats().disco_pings_sent > pings_before);
+                run.finish(*run.ring);
+                (void)options;
+              });
+            },
+            degraded_deadline);
+      },
+      deadline);
+
+  run_engine(*engine, run);
+  REQUIRE(run.done);
+  CHECK(!run.failed);
+  ms_a->close();
+  drain_engine(*engine);
+}
+
+} // namespace

@@ -138,7 +138,16 @@ void encode_region(cbor::Writer& writer, const DerpRegion& region) {
       if (node.stun_only) {
         continue;
       }
-      encode_node(writer, node);
+      // Match tailcat's ConnInfo.Addr(): node RegionID is always elided (it is
+      // restored from the enclosing region on decode) and the node Name is
+      // elided whenever HostName is present. Both transforms are reversed in
+      // parse_addr().
+      DerpNode wire = node;
+      wire.region_id = 0;
+      if (!wire.host_name.empty()) {
+        wire.name.clear();
+      }
+      encode_node(writer, wire);
     }
   }
 }

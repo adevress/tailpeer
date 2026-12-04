@@ -15,6 +15,8 @@
 #include <tailpeer/server.hpp>
 #include <tailpeer/services/files.hpp>
 
+#include "test_relay_fixture.hpp"
+
 using namespace tailpeer;
 
 namespace {
@@ -99,8 +101,10 @@ TEST_CASE("file service lists and downloads files over the tunnel") {
   write_file(root / "hello.txt", "hello tailpeer");
   write_file(root / "big.bin", big_contents);
 
+  auto relay = test_support::TestRelay::create(*engine);
+  REQUIRE(relay != nullptr);
   ServerOptions server_options;
-  server_options.advertise_host = "127.0.0.1";
+  server_options.region = relay->region();
   auto server_result = Server::create(*engine, server_options);
   REQUIRE(server_result.has_value());
   auto server = std::move(*server_result);
@@ -135,12 +139,11 @@ TEST_CASE("file service lists and downloads files over the tunnel") {
                            copy_options.direction = services::CopyDirection::Download;
                            copy_options.sources.push_back("big.bin");
                            copy_options.target = download_path.string();
-                           services::copy_files(
-                               list_ring, copy_options,
-                               [run](dojio::RingEngine& copy_ring, Result<services::CopyStats> stats) {
-                                 run->download = stats;
-                                 run->finish(copy_ring);
-                               });
+                           services::copy_files(list_ring, copy_options,
+                                                [run](dojio::RingEngine& copy_ring, Result<services::CopyStats> stats) {
+                                                  run->download = stats;
+                                                  run->finish(copy_ring);
+                                                });
                          });
   });
 
@@ -172,8 +175,10 @@ TEST_CASE("file service is read-only by default and rejects uploads") {
   write_file(root / "existing.txt", "existing");
   const auto source_dir = make_temp_dir("write_rejected_src");
 
+  auto relay = test_support::TestRelay::create(*engine);
+  REQUIRE(relay != nullptr);
   ServerOptions server_options;
-  server_options.advertise_host = "127.0.0.1";
+  server_options.region = relay->region();
   auto server_result = Server::create(*engine, server_options);
   REQUIRE(server_result.has_value());
   auto server = std::move(*server_result);
@@ -198,11 +203,10 @@ TEST_CASE("file service is read-only by default and rejects uploads") {
     copy_options.direction = services::CopyDirection::Upload;
     copy_options.sources.push_back(source_path.string());
     copy_options.target = "uploaded_by_ro.bin";
-    services::copy_files(ring, copy_options,
-                         [run](dojio::RingEngine& copy_ring, Result<services::CopyStats> stats) {
-                           run->upload = stats;
-                           run->finish(copy_ring);
-                         });
+    services::copy_files(ring, copy_options, [run](dojio::RingEngine& copy_ring, Result<services::CopyStats> stats) {
+      run->upload = stats;
+      run->finish(copy_ring);
+    });
   });
 
   run_engine(*engine, run);
@@ -223,8 +227,10 @@ TEST_CASE("file service uploads files when served read-write") {
   const auto source_path = root / "source.bin";
   write_file(source_path, contents);
 
+  auto relay = test_support::TestRelay::create(*engine);
+  REQUIRE(relay != nullptr);
   ServerOptions server_options;
-  server_options.advertise_host = "127.0.0.1";
+  server_options.region = relay->region();
   auto server_result = Server::create(*engine, server_options);
   REQUIRE(server_result.has_value());
   auto server = std::move(*server_result);
@@ -246,11 +252,10 @@ TEST_CASE("file service uploads files when served read-write") {
     copy_options.direction = services::CopyDirection::Upload;
     copy_options.sources.push_back(source_path.string());
     copy_options.target = "uploaded.bin";
-    services::copy_files(ring, copy_options,
-                         [run](dojio::RingEngine& copy_ring, Result<services::CopyStats> stats) {
-                           run->upload = stats;
-                           run->finish(copy_ring);
-                         });
+    services::copy_files(ring, copy_options, [run](dojio::RingEngine& copy_ring, Result<services::CopyStats> stats) {
+      run->upload = stats;
+      run->finish(copy_ring);
+    });
   });
 
   run_engine(*engine, run);

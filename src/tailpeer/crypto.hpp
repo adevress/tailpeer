@@ -26,12 +26,10 @@ Digest32 blake2s(std::span<const std::uint8_t> data);
 Digest32 hmac_blake2s(std::span<const std::uint8_t> key, std::span<const std::uint8_t> data);
 
 /// HKDF-expand with BLAKE2s-HMAC, producing out.size() bytes.
-PmrVector<std::uint8_t> hkdf_blake2s(std::span<const std::uint8_t> chain_key,
-                                    std::span<const std::uint8_t> input, std::size_t output_size,
-                                    std::pmr::memory_resource* resource = default_resource());
+PmrVector<std::uint8_t> hkdf_blake2s(std::span<const std::uint8_t> chain_key, std::span<const std::uint8_t> input,
+                                     std::size_t output_size, std::pmr::memory_resource* resource = default_resource());
 
-PmrVector<std::uint8_t> chacha20poly1305_encrypt(std::span<const std::uint8_t> key,
-                                                 std::span<const std::uint8_t> nonce,
+PmrVector<std::uint8_t> chacha20poly1305_encrypt(std::span<const std::uint8_t> key, std::span<const std::uint8_t> nonce,
                                                  std::span<const std::uint8_t> plaintext,
                                                  std::span<const std::uint8_t> aad,
                                                  std::pmr::memory_resource* resource = default_resource());
@@ -42,8 +40,7 @@ Result<PmrVector<std::uint8_t>> chacha20poly1305_decrypt(std::span<const std::ui
                                                          std::span<const std::uint8_t> aad,
                                                          std::pmr::memory_resource* resource = default_resource());
 
-PmrVector<std::uint8_t> crypto_box_encrypt(std::span<const std::uint8_t> plaintext,
-                                           std::span<const std::uint8_t> nonce,
+PmrVector<std::uint8_t> crypto_box_encrypt(std::span<const std::uint8_t> plaintext, std::span<const std::uint8_t> nonce,
                                            std::span<const std::uint8_t> recipient_public,
                                            std::span<const std::uint8_t> sender_private,
                                            std::pmr::memory_resource* resource = default_resource());

@@ -12,8 +12,8 @@
 //
 //   ./listen_connect_client <server-address> [port] [message]
 //
-// Both processes must be able to reach the DERP relay the server advertises
-// (by default 127.0.0.1, so run them on the same host).
+// Both processes must be able to reach the public DERP relay selected from
+// the DERP map (https://tailcat.dev/derpmap.json by default).
 
 #include <cstddef>
 #include <cstdint>
@@ -37,8 +37,7 @@ using namespace tailpeer;
 void echo(const std::shared_ptr<TcpStream>& stream) {
   auto buffer = std::vector<std::byte>(16 * 1024);
   stream->read(
-      std::move(buffer),
-      [stream](dojio::RingEngine&, Result<dojio::ReadResult<std::vector<std::byte>>> result) {
+      std::move(buffer), [stream](dojio::RingEngine&, Result<dojio::ReadResult<std::vector<std::byte>>> result) {
         if (!result || result->size == 0) {
           // Read error or clean EOF (peer called close_write): drop the stream.
           stream->close();
@@ -46,15 +45,14 @@ void echo(const std::shared_ptr<TcpStream>& stream) {
         }
         auto data = std::move(result->buffer);
         data.resize(static_cast<std::size_t>(result->size));
-        stream->write(
-            std::move(data),
-            [stream](dojio::RingEngine&, Result<dojio::WriteResult<std::vector<std::byte>>> write_result) {
-              if (!write_result) {
-                stream->close();
-                return;
-              }
-              echo(stream); // arm the next read
-            });
+        stream->write(std::move(data),
+                      [stream](dojio::RingEngine&, Result<dojio::WriteResult<std::vector<std::byte>>> write_result) {
+                        if (!write_result) {
+                          stream->close();
+                          return;
+                        }
+                        echo(stream); // arm the next read
+                      });
       });
 }
 
@@ -72,7 +70,6 @@ int main(int argc, char** argv) {
   auto engine = std::move(*engine_result);
 
   ServerOptions options;
-  options.advertise_host = "127.0.0.1"; // DERP rendezvous host; local example.
   auto server_result = Server::create(*engine, options);
   if (!server_result) {
     fmt::print(stderr, "failed to create server: {}\n", server_result.error().message);

@@ -9,7 +9,8 @@ Result<KeySet> KeySet::parse(std::string_view text) {
   std::size_t start = 0;
   while (start <= text.size()) {
     const std::size_t comma = text.find(',', start);
-    const std::string_view piece = text.substr(start, comma == std::string_view::npos ? std::string_view::npos : comma - start);
+    const std::string_view piece =
+        text.substr(start, comma == std::string_view::npos ? std::string_view::npos : comma - start);
     if (!piece.empty()) {
       const auto key = NodePublic::parse(piece);
       if (!key) {

@@ -11,6 +11,7 @@
 
 #include <dojio/ring_engine.hpp>
 #include <tailpeer/addr.hpp>
+#include <tailpeer/derp_map.hpp>
 #include <tailpeer/error.hpp>
 #include <tailpeer/filter.hpp>
 #include <tailpeer/magicsock.hpp>
@@ -25,30 +26,19 @@ struct ServerOptions {
   PresharedKey preshared_key{};
   bool disable_preshared_key = false;
   bool hybrid = false;
+  /// Explicit DERP region to advertise and use. When set, no DERP map fetch is
+  /// performed (tests and custom relay deployments).
   std::optional<DerpRegion> region{};
-  std::int64_t region_id = 0;
+  /// A pre-fetched DERP map to select the region from, skipping the HTTP fetch.
+  /// Useful for tests and for applications that already hold a map.
+  std::optional<DerpMap> derp_map{};
+  /// Region to use from the DERP map. -1 (the default) performs tailcat's
+  /// netcheck: STUN-probe every region and pick the lowest-latency one.
+  /// A positive value pins that region.
+  std::int64_t region_id = -1;
+  /// JSON DERP map URL. Empty uses tailcat's public map
+  /// (https://tailcat.dev/derpmap.json).
   std::string derp_map_url{};
-  /// Host advertised in the tailcat address for the DERP relay (and STUN).
-  /// Empty (default) auto-detects a non-loopback IPv4 address of this host so
-  /// that remote peers can bootstrap the tunnel; "127.0.0.1" keeps the server
-  /// local-only (tests, loopback demos).
-  std::string advertise_host{};
-  /// Local address the DERP relay TCP listener binds to. Empty (default) binds
-  /// all interfaces (0.0.0.0) so that remote peers can reach the relay;
-  /// "127.0.0.1" restricts it to this host.
-  std::string derp_bind_host{};
-  std::uint16_t derp_port = 0; ///< 0 = choose an ephemeral port
-  /// When non-zero, also serve STUN (RFC 5389 binding) on this UDP port and
-  /// advertise it in the tailcat address, so NAT'd clients can discover their
-  /// reflexive endpoint (like tailcat's derper). 0 = disabled.
-  std::uint16_t stun_port = 0;
-  /// When true, serve STUN on an ephemeral UDP port (unless stun_port is set)
-  /// and advertise that port in the tailcat address. Needed for hole punching
-  /// through NAT: peers learn their externally mapped endpoint from it.
-  bool enable_stun = false;
-  /// Extra STUN servers ("host:port") this server's own magicsock should query
-  /// to learn its reflexive address (e.g. an outside STUN responder).
-  std::vector<std::string> stun_servers{};
   std::chrono::nanoseconds udp_idle_timeout = k_default_udp_idle_timeout;
   PmrVector<PortRange> served_tcp_ports{};
   PmrVector<PortRange> served_udp_ports{};
@@ -63,8 +53,9 @@ class StunResponder;
 } // namespace detail
 
 /// Handle to a standalone RFC 5389 STUN responder bound on 0.0.0.0:port,
-/// running on the ring (used by `tailpeer tool stun` and by Server when
-/// ServerOptions::stun_port is set).
+/// running on the ring. It is a diagnostic / local-test helper
+/// (`tailpeer tool stun`); tunnel servers use the STUN endpoints of the DERP
+/// map region they advertise, not a locally hosted responder.
 class StunServer {
 public:
   static Result<std::unique_ptr<StunServer>> create(dojio::RingEngine& ring, std::uint16_t port,

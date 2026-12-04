@@ -66,10 +66,10 @@ private:
 [[nodiscard]] Result<NodePublic> parse_derp_server_key(std::span<const std::uint8_t> payload);
 
 /// FrameClientInfo payload: 32B client node key + 24B nonce + NaCl box.
-[[nodiscard]] Result<PmrVector<std::uint8_t>> encode_derp_client_info(
-    const NodePrivate& client_private, const NodePublic& server_public,
-    std::string_view json = R"({"version":2,"canAckPings":true})",
-    std::pmr::memory_resource* resource = default_resource());
+[[nodiscard]] Result<PmrVector<std::uint8_t>>
+encode_derp_client_info(const NodePrivate& client_private, const NodePublic& server_public,
+                        std::string_view json = R"({"version":2,"canAckPings":true})",
+                        std::pmr::memory_resource* resource = default_resource());
 
 struct DerpClientInfo {
   DerpClientInfo() = default;
@@ -86,10 +86,10 @@ struct DerpClientInfo {
                                                              std::pmr::memory_resource* resource = default_resource());
 
 /// FrameServerInfo payload: 24B nonce + NaCl box.
-[[nodiscard]] Result<PmrVector<std::uint8_t>> encode_derp_server_info(
-    const NodePrivate& server_private, const NodePublic& client_public,
-    std::string_view json = R"({"version":2,"canAckPings":true})",
-    std::pmr::memory_resource* resource = default_resource());
+[[nodiscard]] Result<PmrVector<std::uint8_t>>
+encode_derp_server_info(const NodePrivate& server_private, const NodePublic& client_public,
+                        std::string_view json = R"({"version":2,"canAckPings":true})",
+                        std::pmr::memory_resource* resource = default_resource());
 
 struct DerpServerInfo {
   DerpServerInfo() = default;
@@ -108,8 +108,8 @@ struct DerpServerInfo {
 /// FrameSendPacket / FrameRecvPacket payload helpers.
 [[nodiscard]] PmrVector<std::uint8_t> encode_derp_packet(const NodePublic& key, std::span<const std::uint8_t> packet,
                                                          std::pmr::memory_resource* resource = default_resource());
-[[nodiscard]] Result<std::pair<NodePublic, PmrVector<std::uint8_t>>> decode_derp_packet(
-    std::span<const std::uint8_t> payload, std::pmr::memory_resource* resource = default_resource());
+[[nodiscard]] Result<std::pair<NodePublic, PmrVector<std::uint8_t>>>
+decode_derp_packet(std::span<const std::uint8_t> payload, std::pmr::memory_resource* resource = default_resource());
 
 /// FramePing / FramePong payload helpers (8 opaque bytes).
 [[nodiscard]] PmrVector<std::uint8_t> encode_derp_ping(std::span<const std::uint8_t, 8> data,

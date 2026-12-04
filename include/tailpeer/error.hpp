@@ -40,8 +40,7 @@ struct TailpeerError {
 template <typename T> using Result = tl::expected<T, TailpeerError>;
 
 /// Builds a TailpeerError without repeating the struct name at every call site.
-[[nodiscard]] TailpeerError make_error(ErrorOpcode opcode, std::string message,
-                                       std::int32_t sys_errno = 0);
+[[nodiscard]] TailpeerError make_error(ErrorOpcode opcode, std::string message, std::int32_t sys_errno = 0);
 
 /// Convenience helper for demos and CLI (mirrors dojio::result_or_fail).
 template <typename T> T result_or_fail(Result<T> result, std::string_view context) {

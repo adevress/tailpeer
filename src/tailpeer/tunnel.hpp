@@ -34,7 +34,8 @@ namespace tailpeer::detail {
 inline constexpr std::size_t k_max_udp_datagram = k_max_udp_payload;
 /// Wire overhead per encrypted stream packet, counting every field added on the
 /// way to a UDP datagram:
-///   8-byte AEAD counter (in the clear)
+///   8-byte session epoch (in the clear)
+/// + 8-byte AEAD counter (in the clear)
 /// + 9-byte tunnel frame header (type, stream id, length)
 /// + 8-byte DataSeq sequence number
 /// + 16-byte AEAD authentication tag
@@ -42,9 +43,15 @@ inline constexpr std::size_t k_max_udp_datagram = k_max_udp_payload;
 /// here makes the datagram exceed tailcat's 1232-byte MaxUDPPayload, which the
 /// kernel rejects or firewalls drop. The "tunnel frames fit the tunnel MTU" test
 /// locks this in (it caught the missing sequence field).
-inline constexpr std::size_t k_tunnel_frame_overhead = 8U + 9U + 8U + 16U;
+inline constexpr std::size_t k_tunnel_frame_overhead = 16U + 9U + 8U + 16U;
 /// Largest application chunk carried by one Data frame.
 inline constexpr std::size_t k_max_tunnel_data = k_max_udp_datagram - k_tunnel_frame_overhead;
+
+/// Largest UDP-flow datagram payload that fits one tunnel datagram: a Datagram
+/// frame carries no DataSeq field, so only the 16-byte AEAD header, the 9-byte
+/// frame header and the 16-byte AEAD tag are added. Anything larger would be
+/// fragmented or dropped on the direct path.
+inline constexpr std::size_t k_max_tunnel_datagram = k_max_udp_datagram - (16U + 9U + 16U);
 
 // ---------------------------------------------------------------------------
 // Reliable stream transport parameters.
@@ -164,6 +171,10 @@ public:
   using MeowedHandler = std::function<void(std::shared_ptr<DerpConnection>)>;
   using MeowHandler = std::function<void(std::shared_ptr<DerpConnection>, MeowPing)>;
   using CloseHandler = std::function<void(std::shared_ptr<DerpConnection>)>;
+  /// Relay routing: (source key, destination key, packet). Set on the relay
+  /// side of a DerpServer so that packets are forwarded between client
+  /// connections instead of being delivered to one endpoint.
+  using RelayHandler = std::function<void(NodePublic source, NodePublic dest, PmrVector<std::uint8_t> packet)>;
 
   DerpConnection(dojio::RingEngine& ring, std::shared_ptr<AsyncConnection> connection, bool is_server,
                  NodePrivate local_key, NodePublic expected_remote, PresharedKey psk,
@@ -172,16 +183,26 @@ public:
 
   void start();
   void send_packet(PmrVector<std::uint8_t> payload);
+  /// Relay side only: sends a RecvPacket whose source key is `source`.
+  void send_packet_from(const NodePublic& source, PmrVector<std::uint8_t> payload);
+  /// Relay side only: notifies this peer that `peer` disconnected.
+  /// Relay-side: tell this client that `peer` left the relay. `reason` is the
+  /// DERP PeerGone reason byte (0 Disconnected, 1 NotHere).
+  void send_peer_gone(const NodePublic& peer, std::uint8_t reason = 0U);
   void send_ping(std::array<std::uint8_t, 8> payload);
   void close();
 
   void set_ready_handler(ReadyHandler handler) { on_ready_ = std::move(handler); }
+  void set_relay_handler(RelayHandler handler) { on_relay_ = std::move(handler); }
   void set_packet_handler(PacketHandler handler) { on_packet_ = std::move(handler); }
   void set_meowed_handler(MeowedHandler handler) { on_meowed_ = std::move(handler); }
   void set_meow_handler(MeowHandler handler) { on_meow_ = std::move(handler); }
   void set_close_handler(CloseHandler handler) { on_close_ = std::move(handler); }
 
   [[nodiscard]] bool ready() const noexcept { return ready_; }
+  /// True when the peer announced itself as this relay's home connection
+  /// (FrameNotePreferred 0x07). Used by tests to pin the wire behaviour.
+  [[nodiscard]] bool note_preferred_received() const noexcept { return note_preferred_received_; }
   [[nodiscard]] NodePublic remote_key() const noexcept { return remote_key_; }
   [[nodiscard]] NodePublic local_key() const noexcept { return local_key_.public_key(); }
   [[nodiscard]] bool is_server() const noexcept { return is_server_; }
@@ -199,10 +220,12 @@ private:
   PresharedKey psk_;
   NodePublic remote_key_;
   bool ready_ = false;
+  bool note_preferred_received_ = false;
   ReadyHandler on_ready_;
   PacketHandler on_packet_;
   MeowedHandler on_meowed_;
   MeowHandler on_meow_;
+  RelayHandler on_relay_;
   CloseHandler on_close_;
 };
 
@@ -293,6 +316,10 @@ public:
   [[nodiscard]] std::size_t active_streams() const noexcept { return streams_.size(); }
   [[nodiscard]] std::size_t active_flows() const noexcept { return flows_.size(); }
   [[nodiscard]] std::shared_ptr<PacketTransport> transport() const noexcept { return transport_; }
+  /// Random per-instance session epoch. It is mixed into the AEAD nonce (so a
+  /// recreated session never reuses a nonce under the same static PSK) and lets
+  /// the peer detect a recreated session and reset its replay window.
+  [[nodiscard]] std::uint64_t send_epoch() const noexcept { return send_epoch_; }
 
 private:
   friend class TunnelStream;
@@ -319,12 +346,18 @@ private:
   bool closed_ = false;
   std::uint32_t next_id_ = 1;
   std::uint64_t send_counter_ = 0;
+  std::uint64_t send_epoch_ = 1;
   /// Replay window over the AEAD counters carried in the clear in front of each
   /// encrypted frame (WireGuard transport-header equivalent): the direct UDP
   /// path may lose or reorder packets, so the receiver must not rely on an
   /// implicit counter that would desynchronise on the first loss.
   std::uint64_t recv_highest_counter_ = 0;
   std::uint64_t recv_counter_bitmap_ = 0;
+  /// Epoch of the session whose frames the replay window tracks. A frame with a
+  /// different epoch means the peer recreated its session (e.g. after a DERP
+  /// flap), so the window is reset instead of silently dropping every frame.
+  std::uint64_t recv_epoch_ = 0;
+  bool recv_epoch_valid_ = false;
   PmrMap<std::uint32_t, std::shared_ptr<TunnelStream>> streams_;
   PmrMap<std::uint32_t, std::shared_ptr<TunnelUdpFlow>> flows_;
   PmrMap<std::uint16_t, std::shared_ptr<TunnelListener>> listeners_;
@@ -503,13 +536,17 @@ public:
   ~DerpServer();
 
   /// Binds the relay listener on `bind_address` (host byte order; 0 = all
-  /// interfaces) and starts accepting on the ring.
+  /// interfaces) and starts accepting on the ring. The local relay forwards
+  /// SendPacket frames between connected clients by destination node key, so
+  /// it behaves like a real DERP relay for loopback tests.
   Result<void> start(std::uint32_t bind_address, std::uint16_t port, ConnectionHandler handler, ErrorHandler on_error);
   void close();
   [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
 
 private:
   void accept_loop();
+  void route(NodePublic source, NodePublic dest, PmrVector<std::uint8_t> packet);
+  void remove(NodePublic client);
 
   dojio::RingEngine& ring_;
   std::pmr::memory_resource* resource_;
@@ -520,6 +557,7 @@ private:
   bool closed_ = false;
   ConnectionHandler handler_;
   ErrorHandler on_error_;
+  PmrMap<NodePublic, std::shared_ptr<DerpConnection>> clients_;
 };
 
 /// A client-side direct DERP connection.

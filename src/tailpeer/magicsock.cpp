@@ -24,6 +24,42 @@
 namespace tailpeer {
 namespace {
 
+bool same_ipv6_endpoint(const dojio::Ipv6Endpoint& a, const dojio::Ipv6Endpoint& b) noexcept {
+  return a.address == b.address && a.port == b.port;
+}
+
+/// Bound on the per-peer candidate endpoint list kept from CallMeMaybe.
+constexpr std::size_t k_max_candidates = 32;
+
+template <typename Container> bool contains_endpoint(const Container& container, const dojio::Ipv6Endpoint& endpoint) {
+  return std::any_of(container.begin(), container.end(), [&endpoint](const dojio::Ipv6Endpoint& candidate) {
+    return same_ipv6_endpoint(candidate, endpoint);
+  });
+}
+
+bool is_ipv4_mapped(const dojio::Ipv6Endpoint& endpoint) noexcept {
+  for (std::size_t i = 0; i < 10U; i += 1U) {
+    if (endpoint.address[i] != 0U) {
+      return false;
+    }
+  }
+  return endpoint.address[10] == 0xFFU && endpoint.address[11] == 0xFFU;
+}
+
+/// Loopback endpoints must stay usable (loopback tests) but never take the
+/// limited probe-candidate slots from real routable addresses.
+bool is_loopback_endpoint(const dojio::Ipv6Endpoint& endpoint) noexcept {
+  if (is_ipv4_mapped(endpoint)) {
+    return endpoint.address[12] == 127U;
+  }
+  for (std::size_t i = 0; i < 15U; i += 1U) {
+    if (endpoint.address[i] != 0U) {
+      return false;
+    }
+  }
+  return endpoint.address[15] == 1U;
+}
+
 std::uint16_t read_be16(std::span<const std::uint8_t> data, std::size_t offset) {
   return static_cast<std::uint16_t>((static_cast<std::uint16_t>(data[offset]) << 8U) |
                                     static_cast<std::uint16_t>(data[offset + 1U]));
@@ -95,29 +131,6 @@ std::string_view to_string(PeerPathState state) noexcept {
     return "Degraded";
   }
   return "?";
-}
-
-std::vector<IpEndpoint> stun_servers_from_derp_map(const PmrVector<DerpRegion>& regions) {
-  std::vector<IpEndpoint> out;
-  for (const auto& region : regions) {
-    for (const auto& node : region.nodes) {
-      if (node.stun_only || node.stun_port == -1) {
-        continue;
-      }
-      const auto port = static_cast<std::uint16_t>(node.stun_port == 0 ? 3478 : node.stun_port);
-      const std::string host = !node.ipv4.empty() ? node.ipv4 : node.host_name;
-      const auto v4 = dojio::Ipv4Endpoint::parse(host, port);
-      if (v4 && (v4->address >> 24U) != 127U) {
-        out.push_back(*v4);
-        continue;
-      }
-      const auto v6 = dojio::Ipv6Endpoint::parse(host, port);
-      if (v6) {
-        out.push_back(*v6);
-      }
-    }
-  }
-  return out;
 }
 
 bool is_v4_mapped(dojio::Ipv6Endpoint endpoint) noexcept {
@@ -319,6 +332,21 @@ void Magicsock::remove_peer(const NodePublic& node) {
     ring_.cancel(it->second.heartbeat_timer);
   }
   disco_index_.erase(it->second.disco.bytes());
+  for (auto ep = endpoint_index_.begin(); ep != endpoint_index_.end();) {
+    if (ep->second == node) {
+      ep = endpoint_index_.erase(ep);
+    } else {
+      ++ep;
+    }
+  }
+  for (auto probe = outstanding_.begin(); probe != outstanding_.end();) {
+    if (probe->second.peer == node) {
+      ring_.cancel(probe->second.timer);
+      probe = outstanding_.erase(probe);
+    } else {
+      ++probe;
+    }
+  }
   peers_.erase(it);
 }
 
@@ -530,11 +558,26 @@ void Magicsock::on_disco_ping(const NodePublic& peer, const DiscoPing& ping, std
   if (udp_source) {
     const dojio::Ipv6Endpoint source6 = to_v6(*udp_source);
     endpoint_index_[source6] = peer;
-    if (std::find(state->candidates.begin(), state->candidates.end(), source6) == state->candidates.end()) {
-      state->candidates.push_back(source6);
+    // The observed source is a proven-live mapping: keep it at the front so the
+    // next probe round reaches it, and bound the candidate list (an unauthenticated
+    // peer could otherwise make it grow without limit).
+    const auto existing = std::find(state->candidates.begin(), state->candidates.end(), source6);
+    if (existing != state->candidates.end()) {
+      state->candidates.erase(existing);
     }
-    if (state->state == PeerPathState::NoPath) {
-      start_probing(peer);
+    state->candidates.insert(state->candidates.begin(), source6);
+    if (state->candidates.size() > k_max_candidates) {
+      state->candidates.pop_back();
+    }
+    if (state->state != PeerPathState::DirectActive) {
+      // A peer's Ping proves its source reaches us. Punch back immediately on
+      // that observed endpoint instead of waiting for the next probe round:
+      // this is what rescues a staggered punch when our own probe window has
+      // already ended.
+      send_ping(*state, source6);
+      if (state->state == PeerPathState::NoPath) {
+        start_probing(peer);
+      }
     }
   }
   auto buffer = acquire_send_buffer();
@@ -585,10 +628,11 @@ void Magicsock::on_disco_pong(const NodePublic& peer, const DiscoPong& pong, std
     promote(*state, observed);
     return;
   }
-  // A late pong (e.g. heartbeat) still refreshes the active path.
-  if (state->state == PeerPathState::DirectActive) {
+  // A late pong (e.g. heartbeat) still refreshes the active path, but a Pong
+  // relayed over DERP carries no usable source and must not refresh it.
+  if (state->state == PeerPathState::DirectActive && udp_source) {
     state->last_pong = std::chrono::steady_clock::now();
-    if (udp_source && can_reach(*udp_source)) {
+    if (can_reach(*udp_source)) {
       endpoint_index_[to_v6(*udp_source)] = peer;
       if (state->active != *udp_source) {
         state->active = *udp_source; // NAT rebinding / endpoint roaming
@@ -605,12 +649,33 @@ void Magicsock::on_disco_call_me_maybe(const NodePublic& peer, const DiscoCallMe
   }
   detail::log(LogLevel::Debug, "magicsock: CallMeMaybe <- peer {} with {} endpoint(s)", peer.to_string(),
               message.endpoints.size());
-  for (const auto& endpoint : message.endpoints) {
-    if (std::find(state->candidates.begin(), state->candidates.end(), endpoint) == state->candidates.end()) {
-      state->candidates.push_back(endpoint);
+  if (state->state == PeerPathState::DirectActive && fresh(*state)) {
+    // Keep the established path; just learn any new endpoints without letting
+    // the candidate list grow without bound.
+    for (const auto& endpoint : message.endpoints) {
+      if (state->candidates.size() >= k_max_candidates) {
+        break;
+      }
+      if (!contains_endpoint(state->candidates, endpoint)) {
+        state->candidates.push_back(endpoint);
+      }
     }
-  }
-  if (!(state->state == PeerPathState::DirectActive && fresh(*state))) {
+  } else {
+    // The peer re-advertised its endpoints: refresh the candidate list instead
+    // of appending to a stale one (NAT mappings and interfaces change).
+    PmrVector<dojio::Ipv6Endpoint> next(resource_);
+    if (state->active) {
+      next.push_back(to_v6(*state->active));
+    }
+    for (const auto& endpoint : message.endpoints) {
+      if (next.size() >= k_max_candidates) {
+        break;
+      }
+      if (!contains_endpoint(next, endpoint)) {
+        next.push_back(endpoint);
+      }
+    }
+    state->candidates = std::move(next);
     start_probing(peer);
   }
 }
@@ -686,9 +751,20 @@ void Magicsock::probe_round(const NodePublic& peer) {
   }
   if (state->probe_rounds_left > 0U) {
     auto self = shared_from_this();
-    state->probe_timer = ring_.submit(
-        dojio::Timer{options_.probe_interval},
-        [self, peer](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { self->probe_round(peer); });
+    state->probe_timer = ring_.submit(dojio::Timer{options_.probe_interval},
+                                      [self, peer](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+                                        if (!result) {
+                                          return; // cancelled: a new probe round was started
+                                        }
+                                        self->probe_round(peer);
+                                      });
+    return;
+  }
+  // Probe window exhausted without a Pong: leave Probing so a late Disco Ping
+  // from the peer can start a fresh round (and so we never claim a path we do
+  // not have).
+  if (state->state == PeerPathState::Probing) {
+    state->state = PeerPathState::NoPath;
   }
 }
 
@@ -733,7 +809,10 @@ void Magicsock::promote(PeerState& state, IpEndpoint observed) {
     auto self = shared_from_this();
     state.heartbeat_timer =
         ring_.submit(dojio::Timer{options_.heartbeat_interval},
-                     [self, peer = state.node](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
+                     [self, peer = state.node](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+                       if (!result) {
+                         return; // cancelled: the path was promoted or torn down
+                       }
                        self->heartbeat_tick(peer);
                      });
   }
@@ -747,6 +826,8 @@ void Magicsock::heartbeat_tick(const NodePublic& peer) {
   if (state == nullptr) {
     return;
   }
+  // This timer has fired; a later promote() must be able to arm a new one.
+  state->heartbeat_timer = dojio::k_invalid_operation_id;
   if (state->state == PeerPathState::DirectActive && !fresh(*state)) {
     // Silence beyond the heartbeat timeout: demote; DERP takes the traffic.
     state->state = PeerPathState::Degraded;
@@ -759,17 +840,25 @@ void Magicsock::heartbeat_tick(const NodePublic& peer) {
     state->state = PeerPathState::NoPath;
     state->active.reset();
     detail::log(LogLevel::Warn, "magicsock: direct path to peer {} lost, punching again", peer.to_string());
+    // Re-advertise endpoints so the peer punches back onto the new mapping.
+    send_call_me_maybe(peer);
     start_probing(peer);
     return;
   }
-  if (state->state == PeerPathState::DirectActive && state->active) {
+  if ((state->state == PeerPathState::DirectActive || state->state == PeerPathState::Degraded) && state->active) {
     // Heartbeat: a Disco Ping on the direct path; the Pong refreshes last_pong.
+    // Degraded peers keep pinging too, so a transient blip recovers immediately
+    // instead of waiting for the full heartbeat timeout to reach NoPath.
     send_ping(*state, to_v6(*state->active));
   }
   auto self = shared_from_this();
-  state->heartbeat_timer = ring_.submit(
-      dojio::Timer{options_.heartbeat_interval},
-      [self, peer](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { self->heartbeat_tick(peer); });
+  state->heartbeat_timer = ring_.submit(dojio::Timer{options_.heartbeat_interval},
+                                        [self, peer](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+                                          if (!result) {
+                                            return; // cancelled
+                                          }
+                                          self->heartbeat_tick(peer);
+                                        });
 }
 
 // ---------------------------------------------------------------------------
@@ -891,25 +980,63 @@ void Magicsock::discover_local_endpoints() {
 }
 
 void Magicsock::add_endpoint(dojio::Ipv6Endpoint endpoint) {
-  if (std::find(endpoints_.begin(), endpoints_.end(), endpoint) != endpoints_.end()) {
+  if (contains_endpoint(endpoints_, endpoint)) {
     return;
   }
-  endpoints_.push_back(endpoint);
+  if (is_loopback_endpoint(endpoint)) {
+    endpoints_.push_back(endpoint);
+  } else {
+    // Keep routable interface addresses ahead of loopback so a machine with
+    // many virtual interfaces still advertises the useful ones first.
+    const auto pos = std::find_if(endpoints_.begin(), endpoints_.end(),
+                                  [](const dojio::Ipv6Endpoint& existing) { return is_loopback_endpoint(existing); });
+    endpoints_.insert(pos, endpoint);
+  }
   detail::log(LogLevel::Debug, "magicsock: candidate local endpoint {}", endpoint_to_string(to_ip_endpoint(endpoint)));
 }
 
+void Magicsock::add_reflexive_endpoint(dojio::Ipv6Endpoint endpoint) {
+  // A STUN-mapped endpoint is the one a NAT will actually let through: put it
+  // at the front so it is always inside the probe-candidate budget.
+  const auto it = std::find_if(endpoints_.begin(), endpoints_.end(), [&endpoint](const dojio::Ipv6Endpoint& existing) {
+    return same_ipv6_endpoint(existing, endpoint);
+  });
+  if (it != endpoints_.end()) {
+    endpoints_.erase(it);
+  }
+  endpoints_.insert(endpoints_.begin(), endpoint);
+  detail::log(LogLevel::Debug, "magicsock: reflexive endpoint {}", endpoint_to_string(to_ip_endpoint(endpoint)));
+}
+
 void Magicsock::notify_endpoints_changed() {
-  if (endpoints_ == advertised_) {
+  bool same = endpoints_.size() == advertised_.size();
+  for (std::size_t i = 0; same && i < endpoints_.size(); i += 1U) {
+    same = endpoints_[i].address == advertised_[i].address && endpoints_[i].port == advertised_[i].port;
+  }
+  if (same) {
     return;
   }
   advertised_ = endpoints_;
   advertise_endpoints();
+  // A mapping that changed after our probe window closed (e.g. a delayed STUN
+  // answer, or a new interface) must restart probing: the peer may be pinging an
+  // address our NAT no longer maps, and without punching back the path would
+  // stay on DERP forever.
+  for (auto& entry : peers_) {
+    if (entry.second.state == PeerPathState::NoPath) {
+      start_probing(entry.first);
+    }
+  }
 }
 
 void Magicsock::stun_round() {
   if (closed_) {
     return;
   }
+  // Responses to the previous round arrive asynchronously (on the ring) while
+  // this one runs, so judge the back-off on the count observed since then.
+  const std::uint32_t responses_last_round = stun_round_responses_;
+  stun_round_responses_ = 0;
   for (const auto& server : stun_servers_) {
     detail::log(LogLevel::Debug, "magicsock: STUN binding request -> {}", endpoint_to_string(server));
     const auto request = make_stun_binding_request();
@@ -928,8 +1055,30 @@ void Magicsock::stun_round() {
     send_udp(std::move(buffer), server);
   }
   auto self = shared_from_this();
-  stun_timer_ = ring_.submit(dojio::Timer{options_.stun_interval},
-                             [self](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { self->stun_round(); });
+  // Good behavior: do not hammer Tailscale's public STUN servers. Probe fast
+  // only until a reflexive mapping is known, then refresh slowly (and much
+  // more slowly while idle with no peers).
+  std::chrono::nanoseconds stun_delay = options_.stun_interval;
+  if (reflexive_known_) {
+    stun_delay = peers_.empty() ? std::chrono::nanoseconds{std::chrono::minutes{5}}
+                                : std::chrono::nanoseconds{std::chrono::seconds{60}};
+    stun_failure_streak_ = 0;
+  } else if (responses_last_round == 0U) {
+    // No answer at all: UDP/STUN is blocked or the servers are unreachable.
+    // Back off exponentially (1x, 2x, 4x ... 16x) instead of probing a public
+    // STUN server every 5s forever.
+    stun_failure_streak_ = std::min(stun_failure_streak_ + 1U, 5U);
+    stun_delay = options_.stun_interval * (std::uint32_t{1} << (stun_failure_streak_ - 1U));
+  } else {
+    stun_failure_streak_ = 0;
+  }
+  stun_timer_ =
+      ring_.submit(dojio::Timer{stun_delay}, [self](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+        if (!result) {
+          return; // cancelled
+        }
+        self->stun_round();
+      });
 }
 
 void Magicsock::handle_stun_packet(std::span<const std::uint8_t> packet) {
@@ -946,12 +1095,14 @@ void Magicsock::handle_stun_packet(std::span<const std::uint8_t> packet) {
     return;
   }
   stats_.stun_responses += 1U;
+  stun_round_responses_ += 1U;
+  reflexive_known_ = true;
   if (mapped->is_ipv6) {
     detail::log(LogLevel::Debug, "magicsock: STUN mapped endpoint {}", endpoint_to_string(mapped->ipv6));
-    add_endpoint(mapped->ipv6);
+    add_reflexive_endpoint(mapped->ipv6);
   } else {
     detail::log(LogLevel::Debug, "magicsock: STUN mapped endpoint {}", endpoint_to_string(mapped->ipv4));
-    add_endpoint(to_v6(mapped->ipv4));
+    add_reflexive_endpoint(to_v6(mapped->ipv4));
   }
   notify_endpoints_changed();
 }

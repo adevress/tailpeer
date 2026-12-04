@@ -62,8 +62,8 @@ bool PacketFilter::admits(std::span<const std::uint8_t> packet) const {
   if (!port) {
     return false;
   }
-  const bool to_server = std::equal(parsed->destination.address.begin(), parsed->destination.address.end(),
-                                    server_ula_.address.begin());
+  const bool to_server =
+      std::equal(parsed->destination.address.begin(), parsed->destination.address.end(), server_ula_.address.begin());
   if (to_server) {
     if (port_in_ranges(*port, served_tcp_ranges) || port_in_ranges(*port, served_udp_ranges)) {
       return true;

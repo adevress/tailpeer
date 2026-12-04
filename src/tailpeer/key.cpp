@@ -43,7 +43,8 @@ Result<KeyBytes> parse_hex_key(std::string_view text, std::string_view prefix, s
     const int hi = digit(high);
     const int lo = digit(low);
     if (hi < 0 || lo < 0) {
-      return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, std::string(what) + " contains non-hex characters"));
+      return tl::unexpected(
+          make_error(ErrorOpcode::InvalidArgument, std::string(what) + " contains non-hex characters"));
     }
     raw[i] = static_cast<std::uint8_t>((hi << 4) | lo);
   }
@@ -86,9 +87,7 @@ Result<NodePublic> NodePublic::parse(std::string_view text) {
   return NodePublic{*raw};
 }
 
-std::string NodePublic::to_string() const {
-  return std::string(k_node_public_prefix) + to_hex(raw_);
-}
+std::string NodePublic::to_string() const { return std::string(k_node_public_prefix) + to_hex(raw_); }
 
 bool NodePublic::is_zero() const noexcept { return is_zero_bytes(raw_); }
 
@@ -100,9 +99,7 @@ Result<DiscoPublic> DiscoPublic::parse(std::string_view text) {
   return DiscoPublic{*raw};
 }
 
-std::string DiscoPublic::to_string() const {
-  return std::string(k_disco_public_prefix) + to_hex(raw_);
-}
+std::string DiscoPublic::to_string() const { return std::string(k_disco_public_prefix) + to_hex(raw_); }
 
 bool DiscoPublic::is_zero() const noexcept { return is_zero_bytes(raw_); }
 
@@ -123,9 +120,7 @@ Result<NodePrivate> NodePrivate::parse(std::string_view text) {
   return NodePrivate{*raw};
 }
 
-std::string NodePrivate::to_string() const {
-  return std::string(k_node_private_prefix) + to_hex(raw_);
-}
+std::string NodePrivate::to_string() const { return std::string(k_node_private_prefix) + to_hex(raw_); }
 
 bool NodePrivate::is_zero() const noexcept { return is_zero_bytes(raw_); }
 
@@ -140,9 +135,9 @@ DiscoPublic NodePrivate::disco_public_key() const noexcept {
 }
 
 DiscoPrivate disco_private_for_node(const NodePrivate& node) noexcept {
-  const auto digest = crypto::hmac_sha256(node.raw(), std::span<const std::uint8_t>(
-                                                       reinterpret_cast<const std::uint8_t*>(k_disco_label.data()),
-                                                       k_disco_label.size()));
+  const auto digest = crypto::hmac_sha256(
+      node.raw(),
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(k_disco_label.data()), k_disco_label.size()));
   return DiscoPrivate{KeyBytes{digest}};
 }
 
@@ -163,15 +158,11 @@ Result<DiscoPrivate> DiscoPrivate::parse(std::string_view text) {
   return DiscoPrivate{*raw};
 }
 
-std::string DiscoPrivate::to_string() const {
-  return std::string(k_disco_private_prefix) + to_hex(raw_);
-}
+std::string DiscoPrivate::to_string() const { return std::string(k_disco_private_prefix) + to_hex(raw_); }
 
 bool DiscoPrivate::is_zero() const noexcept { return is_zero_bytes(raw_); }
 
-DiscoPublic DiscoPrivate::public_key() const noexcept {
-  return DiscoPublic{KeyBytes{crypto::x25519_public(raw_)}};
-}
+DiscoPublic DiscoPrivate::public_key() const noexcept { return DiscoPublic{KeyBytes{crypto::x25519_public(raw_)}}; }
 
 PresharedKey PresharedKey::generate() {
   crypto::ensure_initialized();
@@ -191,9 +182,7 @@ Result<PresharedKey> PresharedKey::parse(std::string_view text) {
   return PresharedKey{*raw};
 }
 
-std::string PresharedKey::to_string() const {
-  return std::string(k_psk_prefix) + to_hex(raw_);
-}
+std::string PresharedKey::to_string() const { return std::string(k_psk_prefix) + to_hex(raw_); }
 
 bool PresharedKey::is_zero() const noexcept { return is_zero_bytes(raw_); }
 

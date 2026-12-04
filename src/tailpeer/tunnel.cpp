@@ -91,12 +91,31 @@ void put_u64(PmrVector<std::uint8_t>& out, std::uint64_t value) {
   }
 }
 
-std::array<std::uint8_t, 12> make_nonce(std::uint64_t counter) {
+std::array<std::uint8_t, 12> make_nonce(std::uint64_t epoch, std::uint64_t counter) {
   std::array<std::uint8_t, 12> nonce{};
+  // Low 32 bits of the per-session epoch, then the 64-bit packet counter. The
+  // pair is unique per (session, packet): a recreated session restarts the
+  // counter at 0, so without the epoch the same AEAD nonce would be reused
+  // under the same static PSK.
+  nonce[0] = static_cast<std::uint8_t>((epoch >> 24U) & 0xFFU);
+  nonce[1] = static_cast<std::uint8_t>((epoch >> 16U) & 0xFFU);
+  nonce[2] = static_cast<std::uint8_t>((epoch >> 8U) & 0xFFU);
+  nonce[3] = static_cast<std::uint8_t>(epoch & 0xFFU);
   for (std::size_t i = 0; i < 8U; i += 1U) {
     nonce[11U - i] = static_cast<std::uint8_t>((counter >> (8U * i)) & 0xFFU);
   }
   return nonce;
+}
+
+/// A fresh, non-zero per-session epoch.
+std::uint64_t random_epoch() {
+  std::array<std::uint8_t, 8> bytes{};
+  crypto::random_bytes(bytes);
+  std::uint64_t value = 0;
+  for (const auto byte : bytes) {
+    value = (value << 8U) | static_cast<std::uint64_t>(byte);
+  }
+  return value == 0U ? 1U : value;
 }
 
 } // namespace
@@ -294,6 +313,11 @@ void DerpConnection::handle_frame(DerpFrame frame) {
   if (frame.type == DerpFrameType::Pong) {
     return;
   }
+  if (frame.type == DerpFrameType::NotePreferred) {
+    // Relay-side only: home-relay announcement from the connecting peer.
+    note_preferred_received_ = true;
+    return;
+  }
   if (frame.type == DerpFrameType::ServerKey) {
     if (is_server_) {
       return;
@@ -367,6 +391,12 @@ void DerpConnection::handle_frame(DerpFrame frame) {
       close();
       return;
     }
+    if (on_relay_) {
+      // Real relay behaviour: forward the packet to its destination key, with
+      // this connection's authenticated client as the source.
+      on_relay_(remote_key_, packet->first, std::move(packet->second));
+      return;
+    }
     if (is_meow_packet(packet->second)) {
       const auto meow = parse_meow_ping(packet->second);
       log(LogLevel::Debug, "derp: MeowPing received from client {}",
@@ -379,7 +409,6 @@ void DerpConnection::handle_frame(DerpFrame frame) {
     }
     if (on_packet_) {
       on_packet_(shared_from_this(), packet->second);
-    } else {
     }
     return;
   }
@@ -414,10 +443,28 @@ void DerpConnection::send_meowed() {
 
 void DerpConnection::send_packet(PmrVector<std::uint8_t> payload) {
   if (is_server_) {
-    connection_->send_frame(DerpFrameType::RecvPacket, encode_derp_packet(local_key_.public_key(), payload, resource_));
+    send_packet_from(local_key_.public_key(), std::move(payload));
   } else {
     connection_->send_frame(DerpFrameType::SendPacket, encode_derp_packet(expected_remote_, payload, resource_));
   }
+}
+
+void DerpConnection::send_packet_from(const NodePublic& source, PmrVector<std::uint8_t> payload) {
+  if (!is_server_) {
+    return;
+  }
+  connection_->send_frame(DerpFrameType::RecvPacket, encode_derp_packet(source, payload, resource_));
+}
+
+void DerpConnection::send_peer_gone(const NodePublic& peer, std::uint8_t reason) {
+  if (!is_server_) {
+    return;
+  }
+  PmrVector<std::uint8_t> payload(resource_);
+  const auto raw = peer.raw();
+  payload.insert(payload.end(), raw.begin(), raw.end());
+  payload.push_back(reason);
+  connection_->send_frame(DerpFrameType::PeerGone, std::move(payload));
 }
 
 void DerpConnection::send_ping(std::array<std::uint8_t, 8> payload) {
@@ -442,7 +489,8 @@ TunnelSession::TunnelSession(dojio::RingEngine& ring, std::shared_ptr<DerpConnec
 TunnelSession::TunnelSession(dojio::RingEngine& ring, std::shared_ptr<PacketTransport> transport, NodePublic local_key,
                              NodePublic remote_key, PresharedKey psk, std::pmr::memory_resource* resource)
     : ring_(ring), resource_(resource), transport_(std::move(transport)), local_key_(local_key),
-      remote_key_(remote_key), psk_(psk), streams_(resource), flows_(resource), listeners_(resource) {}
+      remote_key_(remote_key), psk_(psk), send_epoch_(random_epoch()), streams_(resource), flows_(resource),
+      listeners_(resource) {}
 
 TunnelSession::~TunnelSession() = default;
 
@@ -562,28 +610,47 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
   }
   PmrVector<std::uint8_t> plaintext = std::move(payload);
   if (!psk_.is_zero()) {
-    // Wire format: u64 counter in the clear, then the AEAD ciphertext, exactly
-    // like WireGuard's transport header counter. The nonce is derived from the
-    // transmitted counter, so a lost or reordered datagram cannot desynchronise
-    // the two ends (an implicit counter would).
-    if (plaintext.size() < 8U + k_aead_tag_size) {
+    // Wire format: u64 session epoch, u64 counter in the clear, then the AEAD
+    // ciphertext. The nonce is derived from (epoch, counter), so a recreated
+    // session cannot reuse a nonce, while a lost or reordered datagram cannot
+    // desynchronise the two ends (an implicit counter would).
+    if (plaintext.size() < 16U + k_aead_tag_size) {
       return;
     }
-    const std::uint64_t counter = read_u64(plaintext, 0);
-    if (counter <= recv_highest_counter_ && recv_highest_counter_ - counter >= 64U) {
-      return; // older than the replay window
-    }
-    if (counter <= recv_highest_counter_ && ((recv_counter_bitmap_ >> (recv_highest_counter_ - counter)) & 1U) != 0U) {
-      return; // duplicate
+    const std::uint64_t epoch = read_u64(plaintext, 0);
+    const std::uint64_t counter = read_u64(plaintext, 8);
+    const bool same_epoch = recv_epoch_valid_ && epoch == recv_epoch_;
+    // Replay protection only applies within the current epoch. A forged header
+    // must not be able to reset the window: nothing is mutated before the AEAD
+    // tag over the clear header verifies below.
+    if (same_epoch) {
+      if (counter <= recv_highest_counter_ && recv_highest_counter_ - counter >= 64U) {
+        return; // older than the replay window
+      }
+      if (counter <= recv_highest_counter_ &&
+          ((recv_counter_bitmap_ >> (recv_highest_counter_ - counter)) & 1U) != 0U) {
+        return; // duplicate
+      }
     }
     const auto key = psk_.raw();
-    const auto nonce = make_nonce(counter);
-    auto decrypted = crypto::chacha20poly1305_decrypt(key, nonce, std::span<const std::uint8_t>(plaintext).subspan(8),
-                                                      {}, resource_);
+    const auto nonce = make_nonce(epoch, counter);
+    const auto header = std::span<const std::uint8_t>(plaintext).subspan(0, 16);
+    // The 16-byte epoch||counter header is bound as associated data: flipping
+    // any of its bits (including the epoch high bits, which are not part of the
+    // nonce) makes the tag verification fail.
+    auto decrypted = crypto::chacha20poly1305_decrypt(key, nonce, std::span<const std::uint8_t>(plaintext).subspan(16),
+                                                      header, resource_);
     if (!decrypted) {
       return;
     }
-    if (counter > recv_highest_counter_) {
+    if (!same_epoch) {
+      // Authenticated new session epoch: the peer recreated its session and its
+      // counter space restarted, so the old replay window is replaced.
+      recv_epoch_ = epoch;
+      recv_epoch_valid_ = true;
+      recv_highest_counter_ = counter;
+      recv_counter_bitmap_ = 1U;
+    } else if (counter > recv_highest_counter_) {
       const auto shift = counter - recv_highest_counter_;
       recv_counter_bitmap_ = shift >= 64U ? 0U : (recv_counter_bitmap_ << shift);
       recv_counter_bitmap_ |= 1U;
@@ -755,14 +822,22 @@ void TunnelSession::send_wire(PmrVector<std::uint8_t> bytes) {
   }
   if (!psk_.is_zero()) {
     const auto key = psk_.raw();
+    const std::uint64_t epoch = send_epoch_;
     const std::uint64_t counter = send_counter_;
     send_counter_ += 1U;
-    const auto nonce = make_nonce(counter);
-    auto encrypted = crypto::chacha20poly1305_encrypt(key, nonce, bytes, {}, resource_);
-    // Prepend the counter in the clear (WireGuard transport header equivalent).
+    const auto nonce = make_nonce(epoch, counter);
+    // The clear epoch||counter header is authenticated as associated data.
+    std::array<std::uint8_t, 16> header{};
+    for (std::size_t i = 0; i < 8U; i += 1U) {
+      const auto shift = static_cast<unsigned>(8U * (7U - i));
+      header[i] = static_cast<std::uint8_t>((epoch >> shift) & 0xFFU);
+      header[8U + i] = static_cast<std::uint8_t>((counter >> shift) & 0xFFU);
+    }
+    auto encrypted = crypto::chacha20poly1305_encrypt(key, nonce, bytes, header, resource_);
+    // Prepend the session epoch and counter in the clear.
     PmrVector<std::uint8_t> framed(resource_);
-    framed.reserve(8U + encrypted.size());
-    put_u64(framed, counter);
+    framed.reserve(header.size() + encrypted.size());
+    framed.insert(framed.end(), header.begin(), header.end());
     framed.insert(framed.end(), encrypted.begin(), encrypted.end());
     bytes = std::move(framed);
   }
@@ -1402,6 +1477,12 @@ dojio::OperationId TunnelUdpFlow::send_datagram(PmrVector<std::byte> bytes, Writ
     return dojio::k_invalid_operation_id;
   }
   const std::size_t count = bytes.size();
+  if (count > k_max_tunnel_datagram) {
+    // Never emit a datagram that would exceed the direct-path MTU.
+    callback(ring_, tl::unexpected(make_error(ErrorOpcode::InvalidArgument,
+                                              fmt::format("datagram size {} exceeds the tunnel MTU", count))));
+    return dojio::k_invalid_operation_id;
+  }
   session->send_datagram(id_,
                          std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.data()), count));
   callback(ring_, static_cast<std::uint64_t>(count));
@@ -1541,7 +1622,7 @@ void TunnelListener::close() {
 // ---------------------------------------------------------------------------
 
 DerpServer::DerpServer(dojio::RingEngine& ring, NodePrivate key, PresharedKey psk, std::pmr::memory_resource* resource)
-    : ring_(ring), resource_(resource), key_(key), psk_(psk) {}
+    : ring_(ring), resource_(resource), key_(key), psk_(psk), clients_(resource) {}
 
 DerpServer::~DerpServer() { close(); }
 
@@ -1585,28 +1666,40 @@ void DerpServer::accept_loop() {
   if (closed_) {
     return;
   }
-  ring_.submit(dojio::accept(fd_),
-               [self = shared_from_this()](dojio::RingEngine&, dojio::Result<dojio::AcceptResult> result) {
-                 if (self->closed_) {
-                   return;
-                 }
-                 if (!result) {
-                   if (self->on_error_) {
-                     self->on_error_(from_dojio(result.error(), "accept"));
-                   }
-                   return;
-                 }
-                 auto connection = std::make_shared<AsyncConnection>(
-                     self->ring_, result->fd, [](std::shared_ptr<AsyncConnection>, DerpFrame) {},
-                     [](std::shared_ptr<AsyncConnection>) {}, self->resource_);
-                 auto derp = std::make_shared<DerpConnection>(self->ring_, connection, true, self->key_, NodePublic{},
-                                                              self->psk_, self->resource_);
-                 derp->start();
-                 if (self->handler_) {
-                   self->handler_(derp);
-                 }
-                 self->accept_loop();
-               });
+  ring_.submit(
+      dojio::accept(fd_), [self = shared_from_this()](dojio::RingEngine&, dojio::Result<dojio::AcceptResult> result) {
+        if (self->closed_) {
+          return;
+        }
+        if (!result) {
+          if (self->on_error_) {
+            self->on_error_(from_dojio(result.error(), "accept"));
+          }
+          return;
+        }
+        auto connection = std::make_shared<AsyncConnection>(
+            self->ring_, result->fd, [](std::shared_ptr<AsyncConnection>, DerpFrame) {},
+            [](std::shared_ptr<AsyncConnection>) {}, self->resource_);
+        auto derp = std::make_shared<DerpConnection>(self->ring_, connection, true, self->key_, NodePublic{},
+                                                     self->psk_, self->resource_);
+        derp->set_relay_handler([self](NodePublic source, NodePublic dest, PmrVector<std::uint8_t> packet) {
+          self->route(source, dest, std::move(packet));
+        });
+        derp->set_ready_handler([self](std::shared_ptr<DerpConnection> conn, NodePublic client) {
+          log(LogLevel::Debug, "derp: test relay client {} registered", client.to_string());
+          self->clients_[client] = std::move(conn);
+        });
+        derp->set_close_handler([self, weak = std::weak_ptr<DerpConnection>(derp)](std::shared_ptr<DerpConnection>) {
+          if (auto locked = weak.lock()) {
+            self->remove(locked->remote_key());
+          }
+        });
+        derp->start();
+        if (self->handler_) {
+          self->handler_(derp);
+        }
+        self->accept_loop();
+      });
 }
 
 void DerpServer::close() {
@@ -1616,6 +1709,33 @@ void DerpServer::close() {
   closed_ = true;
   if (fd_) {
     ::close(fd_.value());
+  }
+  auto clients = std::move(clients_);
+  clients_.clear();
+  for (auto& [client, connection] : clients) {
+    (void)client;
+    if (connection) {
+      connection->close();
+    }
+  }
+}
+
+void DerpServer::route(NodePublic source, NodePublic dest, PmrVector<std::uint8_t> packet) {
+  const auto it = clients_.find(dest);
+  if (it == clients_.end() || !it->second) {
+    log(LogLevel::Debug, "derp: test relay has no client for {} (source {})", dest.to_string(), source.to_string());
+    return;
+  }
+  it->second->send_packet_from(source, std::move(packet));
+}
+
+void DerpServer::remove(NodePublic client) {
+  clients_.erase(client);
+  for (auto& [key, connection] : clients_) {
+    (void)key;
+    if (connection) {
+      connection->send_peer_gone(client);
+    }
   }
 }
 

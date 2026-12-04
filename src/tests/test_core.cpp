@@ -1,5 +1,10 @@
 #include <doctest/doctest.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <span>
+#include <vector>
+
 #include <tailpeer/addr.hpp>
 #include <tailpeer/derp_frame.hpp>
 #include <tailpeer/key.hpp>
@@ -41,6 +46,42 @@ TEST_CASE("DERP frames round-trip") {
   REQUIRE(frames.has_value());
   REQUIRE(frames->size() == 1);
   CHECK((*frames)[0].type == DerpFrameType::KeepAlive);
+}
+
+TEST_CASE("DERP frame parser compacts a large partially-received frame") {
+  // Regression: the parser must not keep a >64 KiB consumed prefix buffered
+  // forever, and must not reallocate on every small chunk (quadratic growth).
+  DerpFrameParser parser;
+  const std::vector<std::uint8_t> payload(4096U, 0x5AU);
+  const auto frame = encode_derp_frame(DerpFrameType::SendPacket, payload);
+
+  // ~100 KiB of complete frames plus a partial trailing frame in one feed: the
+  // parser consumes a >64 KiB prefix while still holding the tail, which is the
+  // mid-buffer compaction branch.
+  std::vector<std::uint8_t> stream;
+  for (int i = 0; i < 25; i += 1) {
+    stream.insert(stream.end(), frame.begin(), frame.end());
+  }
+  stream.insert(stream.end(), frame.begin(), frame.begin() + 10);
+  auto frames = parser.feed(stream);
+  REQUIRE(frames.has_value());
+  CHECK(frames->size() == 25U);
+  CHECK(parser.buffered() == 10U);
+
+  // Completing the trailing frame parses it and drains the buffer.
+  auto tail = parser.feed(std::span<const std::uint8_t>(frame.data() + 10, frame.size() - 10));
+  REQUIRE(tail.has_value());
+  REQUIRE(tail->size() == 1U);
+  CHECK(tail->front().payload.size() == payload.size());
+  CHECK(parser.buffered() == 0U);
+}
+
+TEST_CASE("DERP frame parser rejects an oversized frame") {
+  DerpFrameParser parser;
+  const std::vector<std::uint8_t> header{static_cast<std::uint8_t>(DerpFrameType::SendPacket), 0x02U, 0x00U, 0x00U,
+                                         0x01U}; // 32 MiB + 1
+  auto frames = parser.feed(header);
+  CHECK_FALSE(frames.has_value());
 }
 
 TEST_CASE("tunnel frames round-trip") {
