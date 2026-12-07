@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/ring_engine.hpp>
 #include <dojio/socket.hpp>
 #include <dojio/timer.hpp>
@@ -40,16 +41,16 @@ namespace {
 /// when nothing else is pending.
 template <typename Predicate>
 bool wait_for(dojio::RingEngine& engine, Predicate predicate, std::chrono::nanoseconds timeout) {
-  bool timed_out = false;
-  engine.submit(dojio::Timer{timeout}, [&timed_out](dojio::RingEngine& ring, dojio::Result<dojio::TimeoutResult>) {
-    timed_out = true;
+  auto timed_out = dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), false);
+  engine.submit(dojio::Timer{timeout}, [timed_out](dojio::RingEngine& ring, dojio::Result<dojio::TimeoutResult>) {
+    *timed_out = true;
     ring.request_stop();
   });
   // Evaluate the predicate once per iteration and cache it: predicates are
   // allowed to have side effects (e.g. receiving a datagram), so the final
   // answer must not be a second, fresh call.
   bool satisfied = predicate();
-  while (!satisfied && !timed_out) {
+  while (!satisfied && !*timed_out) {
     engine.process(dojio::RingEngine::ProcessMode::WaitOnce);
     satisfied = predicate();
   }

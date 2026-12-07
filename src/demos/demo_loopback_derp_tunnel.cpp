@@ -70,30 +70,30 @@ int main() {
   state->server = std::shared_ptr<tailpeer::Server>(std::move(*server_result));
 
   state->server->set_on_tcp([](dojio::RingEngine&, std::uint16_t, tailpeer::TcpStream stream) {
-    auto stream_state = std::make_shared<tailpeer::TcpStream>(std::move(stream));
+    tailpeer::TcpStream stream_state = std::move(stream);
     auto buffer = std::vector<std::byte>(4096);
-    stream_state->read(
+    stream_state.read(
         std::move(buffer),
-        [stream_state](dojio::RingEngine&, tailpeer::Result<dojio::ReadResult<std::vector<std::byte>>> result) {
+        [stream_state](dojio::RingEngine&, tailpeer::Result<dojio::ReadResult<std::vector<std::byte>>> result) mutable {
           if (!result || result->size == 0) {
-            stream_state->close();
+            stream_state.close();
             return;
           }
           auto data = std::move(result->buffer);
           data.resize(static_cast<std::size_t>(result->size));
-          stream_state->write(
-              std::move(data),
-              [stream_state](dojio::RingEngine&, tailpeer::Result<dojio::WriteResult<std::vector<std::byte>>> wr) {
-                if (!wr) {
-                  stream_state->close();
-                  return;
-                }
-                stream_state->close_write([](dojio::RingEngine&, tailpeer::Result<void>) {});
-              });
+          stream_state.write(std::move(data),
+                             [stream_state](dojio::RingEngine&,
+                                            tailpeer::Result<dojio::WriteResult<std::vector<std::byte>>> wr) mutable {
+                               if (!wr) {
+                                 stream_state.close();
+                                 return;
+                               }
+                               stream_state.close_write([](dojio::RingEngine&, tailpeer::Result<void>) {});
+                             });
         });
   });
 
-  state->server->start([state](dojio::RingEngine& ring, tailpeer::Result<tailpeer::Addr> addr) {
+  state->server->start([state = state.get()](dojio::RingEngine& ring, tailpeer::Result<tailpeer::Addr> addr) {
     if (!addr) {
       fail(ring, addr.error());
       return;
@@ -118,37 +118,38 @@ int main() {
           fail(r2, stream.error());
           return;
         }
-        auto stream_state = std::make_shared<tailpeer::TcpStream>(std::move(*stream));
+        tailpeer::TcpStream stream_state = std::move(*stream);
         std::string message = "hello over the tailpeer tunnel\n";
         auto bytes = std::vector<std::byte>(message.size());
         std::memcpy(bytes.data(), message.data(), message.size());
-        stream_state->write(
-            std::move(bytes),
-            [stream_state](dojio::RingEngine& r3, tailpeer::Result<dojio::WriteResult<std::vector<std::byte>>> wr) {
+        stream_state.write(
+            std::move(bytes), [stream_state](dojio::RingEngine& r3,
+                                             tailpeer::Result<dojio::WriteResult<std::vector<std::byte>>> wr) mutable {
               if (!wr) {
                 fail(r3, wr.error());
                 return;
               }
-              stream_state->close_write([](dojio::RingEngine&, tailpeer::Result<void>) {});
+              stream_state.close_write([](dojio::RingEngine&, tailpeer::Result<void>) {});
               auto buffer = std::vector<std::byte>(4096);
-              stream_state->read(std::move(buffer),
-                                 [stream_state](dojio::RingEngine& r4,
-                                                tailpeer::Result<dojio::ReadResult<std::vector<std::byte>>> result) {
-                                   if (!result) {
-                                     fail(r4, result.error());
-                                     return;
-                                   }
-                                   auto data = std::move(result->buffer);
-                                   data.resize(static_cast<std::size_t>(result->size));
-                                   std::string text;
-                                   text.reserve(data.size());
-                                   for (const auto byte : data) {
-                                     text.push_back(static_cast<char>(byte));
-                                   }
-                                   fmt::print("echo: {}", text);
-                                   stream_state->close();
-                                   r4.request_stop();
-                                 });
+              stream_state.read(
+                  std::move(buffer),
+                  [stream_state](dojio::RingEngine& r4,
+                                 tailpeer::Result<dojio::ReadResult<std::vector<std::byte>>> result) mutable {
+                    if (!result) {
+                      fail(r4, result.error());
+                      return;
+                    }
+                    auto data = std::move(result->buffer);
+                    data.resize(static_cast<std::size_t>(result->size));
+                    std::string text;
+                    text.reserve(data.size());
+                    for (const auto byte : data) {
+                      text.push_back(static_cast<char>(byte));
+                    }
+                    fmt::print("echo: {}", text);
+                    stream_state.close();
+                    r4.request_stop();
+                  });
             });
       });
     });

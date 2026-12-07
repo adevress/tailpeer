@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/ring_engine.hpp>
 
@@ -144,6 +145,10 @@ public:
   void send_frame(DerpFrameType type, PmrVector<std::uint8_t> payload);
   void close();
   [[nodiscard]] bool closed() const noexcept { return closed_; }
+  /// Shared liveness flag captured by value (via SharedValue, never a
+  /// std::shared_ptr) by the dojio completion callbacks (DOJIO_USAGE_GUIDELINE.md
+  /// rule #2); cleared by close().
+  [[nodiscard]] dojio::SharedValue<bool> alive_flag() const noexcept { return alive_; }
 
 private:
   friend class DerpConnection;
@@ -161,6 +166,7 @@ private:
   PmrDeque<PmrVector<std::uint8_t>> write_queue_;
   bool closed_ = false;
   bool writing_ = false;
+  dojio::SharedValue<bool> alive_;
 };
 
 /// DERP handshake + packet framing on top of AsyncConnection.
@@ -200,6 +206,10 @@ public:
   void set_close_handler(CloseHandler handler) { on_close_ = std::move(handler); }
 
   [[nodiscard]] bool ready() const noexcept { return ready_; }
+  /// Shared liveness flag captured by value (via SharedValue, never a
+  /// std::shared_ptr) by the dojio completion callbacks (DOJIO_USAGE_GUIDELINE.md
+  /// rule #2); cleared by close().
+  [[nodiscard]] dojio::SharedValue<bool> alive_flag() const noexcept { return alive_; }
   /// True when the peer announced itself as this relay's home connection
   /// (FrameNotePreferred 0x07). Used by tests to pin the wire behaviour.
   [[nodiscard]] bool note_preferred_received() const noexcept { return note_preferred_received_; }
@@ -227,6 +237,7 @@ private:
   MeowHandler on_meow_;
   RelayHandler on_relay_;
   CloseHandler on_close_;
+  dojio::SharedValue<bool> alive_;
 };
 
 /// Abstract packet transport for a tunnel session: the same AEAD-framed tunnel
@@ -295,7 +306,7 @@ public:
 
   void set_handlers(TcpHandler on_tcp, UdpHandler on_udp, TcpForwardHandler on_tcp_forward,
                     UdpForwardHandler on_udp_forward);
-  void register_listener(std::uint16_t port, std::shared_ptr<TunnelListener> listener);
+  void register_listener(std::uint16_t port, dojio::SharedValue<TunnelListener> listener);
   void unregister_listener(std::uint16_t port);
 
   Result<class TcpStream> open_tcp(std::uint16_t port);
@@ -316,6 +327,10 @@ public:
   [[nodiscard]] std::size_t active_streams() const noexcept { return streams_.size(); }
   [[nodiscard]] std::size_t active_flows() const noexcept { return flows_.size(); }
   [[nodiscard]] std::shared_ptr<PacketTransport> transport() const noexcept { return transport_; }
+  /// Shared liveness flag captured by value (via SharedValue, never a
+  /// std::shared_ptr) by the dojio completion callbacks (DOJIO_USAGE_GUIDELINE.md
+  /// rule #2); cleared by close().
+  [[nodiscard]] dojio::SharedValue<bool> alive_flag() const noexcept { return alive_; }
   /// Random per-instance session epoch. It is mixed into the AEAD nonce (so a
   /// recreated session never reuses a nonce under the same static PSK) and lets
   /// the peer detect a recreated session and reset its replay window.
@@ -358,13 +373,14 @@ private:
   /// flap), so the window is reset instead of silently dropping every frame.
   std::uint64_t recv_epoch_ = 0;
   bool recv_epoch_valid_ = false;
-  PmrMap<std::uint32_t, std::shared_ptr<TunnelStream>> streams_;
-  PmrMap<std::uint32_t, std::shared_ptr<TunnelUdpFlow>> flows_;
-  PmrMap<std::uint16_t, std::shared_ptr<TunnelListener>> listeners_;
+  PmrMap<std::uint32_t, dojio::SharedValue<TunnelStream>> streams_;
+  PmrMap<std::uint32_t, dojio::SharedValue<TunnelUdpFlow>> flows_;
+  PmrMap<std::uint16_t, dojio::SharedValue<TunnelListener>> listeners_;
   TcpHandler on_tcp_;
   UdpHandler on_udp_;
   TcpForwardHandler on_tcp_forward_;
   UdpForwardHandler on_udp_forward_;
+  dojio::SharedValue<bool> alive_;
 };
 
 class TunnelStream : public detail::StreamState, public std::enable_shared_from_this<TunnelStream> {
@@ -389,6 +405,10 @@ public:
   void on_fin_seq(std::uint64_t final_seq);
   void on_reset();
   [[nodiscard]] std::uint32_t id() const noexcept { return id_; }
+  /// Shared liveness flag captured by value (via SharedValue, never a
+  /// std::shared_ptr) by the dojio completion callbacks (DOJIO_USAGE_GUIDELINE.md
+  /// rule #2); cleared by close().
+  [[nodiscard]] dojio::SharedValue<bool> alive_flag() const noexcept { return alive_; }
 
 private:
   /// One queued outbound segment, retained until it is acknowledged so it can
@@ -463,6 +483,7 @@ private:
   std::size_t recv_buffered_ = 0; ///< received but not yet read by the application
   std::uint32_t recv_since_ack_ = 0;
   std::optional<std::uint64_t> peer_fin_seq_{};
+  dojio::SharedValue<bool> alive_;
 };
 
 class TunnelUdpFlow : public detail::UdpFlowState {
@@ -509,8 +530,8 @@ public:
   [[nodiscard]] std::uint16_t port() const noexcept override { return port_; }
   void close() override;
 
-  void deliver_tcp(std::shared_ptr<detail::StreamState> stream);
-  void deliver_udp(std::shared_ptr<detail::UdpFlowState> flow);
+  void deliver_tcp(dojio::SharedValue<detail::StreamState> stream);
+  void deliver_udp(dojio::SharedValue<detail::UdpFlowState> flow);
   void set_close_handler(std::function<void()> handler) { on_close_ = std::move(handler); }
 
 private:
@@ -520,8 +541,8 @@ private:
   bool closed_ = false;
   TcpAcceptCallback tcp_callback_;
   UdpAcceptCallback udp_callback_;
-  PmrDeque<std::shared_ptr<detail::StreamState>> tcp_queue_;
-  PmrDeque<std::shared_ptr<detail::UdpFlowState>> udp_queue_;
+  PmrDeque<dojio::SharedValue<detail::StreamState>> tcp_queue_;
+  PmrDeque<dojio::SharedValue<detail::UdpFlowState>> udp_queue_;
   std::function<void()> on_close_;
 };
 
@@ -542,6 +563,10 @@ public:
   Result<void> start(std::uint32_t bind_address, std::uint16_t port, ConnectionHandler handler, ErrorHandler on_error);
   void close();
   [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
+  /// Shared liveness flag captured by value (via SharedValue, never a
+  /// std::shared_ptr) by the dojio completion callbacks (DOJIO_USAGE_GUIDELINE.md
+  /// rule #2); cleared by close().
+  [[nodiscard]] dojio::SharedValue<bool> alive_flag() const noexcept { return alive_; }
 
 private:
   void accept_loop();
@@ -558,6 +583,7 @@ private:
   ConnectionHandler handler_;
   ErrorHandler on_error_;
   PmrMap<NodePublic, std::shared_ptr<DerpConnection>> clients_;
+  dojio::SharedValue<bool> alive_;
 };
 
 /// A client-side direct DERP connection.
@@ -572,6 +598,10 @@ public:
 
   void connect(dojio::Ipv4Endpoint endpoint, ReadyHandler on_ready, ErrorHandler on_error);
   void close();
+  /// Shared liveness flag captured by value (via SharedValue, never a
+  /// std::shared_ptr) by the dojio completion callbacks (DOJIO_USAGE_GUIDELINE.md
+  /// rule #2); cleared by close().
+  [[nodiscard]] dojio::SharedValue<bool> alive_flag() const noexcept { return alive_; }
 
 private:
   dojio::RingEngine& ring_;
@@ -581,6 +611,7 @@ private:
   PresharedKey psk_;
   bool closed_ = false;
   std::shared_ptr<DerpConnection> connection_;
+  dojio::SharedValue<bool> alive_;
 };
 
 } // namespace tailpeer::detail

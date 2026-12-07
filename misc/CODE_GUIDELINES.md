@@ -1,14 +1,42 @@
-# Tailpeer code guidelines
+# Code Guidelines
 
-Tailpeer inherits the Dojio C++20/MISRA C++:2023 style. The short version:
+- As a general rule, follow the recommendations of the C++ Core Guidelines.
+- Always brace conditional and loop bodies, even a single statement (MISRA C++ Rule 9.3.1).
+- Always declare an explicit underlying type on enumerations (MISRA C++ Rule 10.2.1).
+- Mark single-argument constructors and conversion operators as explicit (MISRA C++ Rule 15.1.3).
+- Initialize variables at declaration (MISRA C++ Rule 11.6.1).
+- For the rest, in C++ use a style similar to the CPP core guidelines
 
-- `#pragma once` in every header; `//` comments and `///` API documentation.
-- Public API in `namespace tailpeer`; internal headers in `tailpeer::detail`.
-- Types and enum classes are `CamelCase`; functions and variables are `snake_case`.
-- Private members end in `_`; compile-time constants start with `k_`.
-- Use fixed-width integers (`std::uint32_t`, `std::int64_t`, ...) outside POSIX/ABI boundaries.
-- Never use `using namespace`, C-style casts, or `reinterpret_cast` in public headers.
-- Avoid pre/post increment outside `for` loop headers; use `x += 1`.
-- Return `Result<T>` (`tl::expected<T, TailpeerError>`) for expected failures.
-- Public headers must not include POSIX, Linux, OpenSSL or libsodium headers.
-- Keep `dojio::RingEngine` single-threaded; all I/O is asynchronous.
+# Code style 
+- Use '//' comment style and '///' for documentations
+- Use `pragma once` instead of include guards
+- Respect the existing namespace hierarchy
+- Avoid the usage of `using namespace` in C++
+- Type need to be written in CamelCase
+- functions and variable names are in snakecase
+- do not use pre-increment and post-increment syntax outside of for loops
+- Use fixed-size integer types everywhere (`std::int32_t`, `std::uint64_t`, ...). Platform-dependent
+  integer types (`int`, `long`, `unsigned`, `short`, `std::size_t`, ...) are only allowed at C API call
+  boundaries (syscalls, POSIX functions, kernel structs, `main`'s signature), with an explicit cast
+
+
+
+# Code best practice
+- Avoid multiple bool in struct
+ -  Use std::bitset associated constexpr alias/flag for the bit positionning
+- Avoid the usage of raw pointers for array and C style array
+ - Use std::array for static array
+ - Use std::span for read only access over an array
+ - Use std::string_view for view
+ - Use std::vector for basic resizable storage
+ - Use mdspan or xtensor for multi dimensional tensors
+- Avoid returning or passing pointers to functions
+ - Use reference when you can
+ - Use optional<> for nullable
+- Avoid to use exception
+ - Exception should be used mainly for assertion and logic error
+ - Use tl::expected for result and error management. Follow the Result<value,Error> style of Rust
+- Avoid the usage of <iostream> and <fstream>
+ - Prefer the usage of libfmt or std::format for formatting
+ - Prefer dojio ( https://github.com/radiostreams/dojio ) if you can use asynchronous I/O
+

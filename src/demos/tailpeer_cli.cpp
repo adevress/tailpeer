@@ -12,6 +12,7 @@
 #include <variant>
 #include <vector>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/ring_engine.hpp>
 #include <dojio/timer.hpp>
 #include <fmt/format.h>
@@ -56,15 +57,16 @@ void print_usage() {
 }
 
 int run_engine_until_done(dojio::RingEngine& engine, std::chrono::seconds timeout) {
-  bool done = false;
-  engine.submit(dojio::Timer{timeout}, [&done, &engine](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
-    if (!done) {
-      fmt::print(stderr, "operation timed out\n");
-      r.request_stop();
-    }
-  });
+  auto done = dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), false);
+  engine.submit(dojio::Timer{timeout},
+                [done, engine = &engine](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
+                  if (!*done) {
+                    fmt::print(stderr, "operation timed out\n");
+                    r.request_stop();
+                  }
+                });
   engine.process(dojio::RingEngine::ProcessMode::Forever);
-  done = true;
+  *done = true;
   return 0;
 }
 
@@ -145,23 +147,26 @@ void print_path_debug(const Client& client) {
 
 /// Waits (on the ring) until the direct UDP path is active or the deadline passes,
 /// then runs `next`.
-void wait_punch_then(dojio::RingEngine& engine, const std::shared_ptr<Client>& client,
-                     std::chrono::steady_clock::time_point deadline, std::function<void(dojio::RingEngine&)> next) {
+template <typename Next>
+void wait_punch_then(dojio::RingEngine& engine, const Client* client, std::chrono::steady_clock::time_point deadline,
+                     Next next) {
   if (client->server_path_state() == PeerPathState::DirectActive || std::chrono::steady_clock::now() >= deadline) {
     next(engine);
     return;
   }
+  // Value captures only (pointers + moved functor), per DOJIO_USAGE_GUIDELINE.md
+  // rules #1/#4; the timer resubmits through this free function directly.
   engine.submit(dojio::Timer{std::chrono::milliseconds{100}},
-                [&engine, client, deadline, next = std::move(next)](dojio::RingEngine&,
-                                                                    dojio::Result<dojio::TimeoutResult>) mutable {
-                  wait_punch_then(engine, client, deadline, std::move(next));
+                [engine = &engine, client, deadline,
+                 next = std::move(next)](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) mutable {
+                  wait_punch_then(*engine, client, deadline, std::move(next));
                 });
 }
 
 /// Waits for the hole punch, prints the debug path line, and stops the engine.
 void report_path_when_punched(dojio::RingEngine& engine, const std::shared_ptr<Client>& client,
                               std::chrono::steady_clock::time_point deadline) {
-  wait_punch_then(engine, client, deadline, [engine_ptr = &engine, client](dojio::RingEngine&) {
+  wait_punch_then(engine, client.get(), deadline, [engine_ptr = &engine, client](dojio::RingEngine&) {
     print_path_debug(*client);
     engine_ptr->request_stop();
   });
@@ -411,33 +416,34 @@ int main(int argc, char** argv) {
     services::LsOptions options;
     options.client.server = Addr{host};
     options.remote_path = path;
-    bool done = false;
-    bool ok = true;
+    auto done = dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), false);
+    auto ok = dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), true);
     services::list_files(
         *engine, options,
-        [&done, &ok, long_format](dojio::RingEngine& r, Result<PmrVector<services::RemoteFileEntry>> entries) {
+        [done, ok, long_format](dojio::RingEngine& r, Result<PmrVector<services::RemoteFileEntry>> entries) {
           if (!entries) {
-            ok = false;
+            *ok = false;
             fmt::print(stderr, "{}\n", entries.error().message);
           } else {
             for (const auto& entry : *entries) {
               fmt::print("{}\n", services::format_ls_entry(entry, long_format));
             }
           }
-          done = true;
+          *done = true;
           r.request_stop();
         });
-    if (!done) {
+    if (!*done) {
       engine->submit(dojio::Timer{std::chrono::seconds(10)},
-                     [&done, &ok](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
-                       if (!done) {
-                         ok = false;
+                     [done, ok](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
+                       if (!*done) {
+                         *ok = false;
                          fmt::print(stderr, "operation timed out\n");
                          r.request_stop();
                        }
                      });
       engine->process(dojio::RingEngine::ProcessMode::Forever);
     }
+    return *ok ? 0 : 1;
     return ok ? 0 : 1;
   }
 
@@ -498,30 +504,30 @@ int main(int argc, char** argv) {
       }
       options.target = local_target.string();
     }
-    bool done = false;
-    bool ok = true;
-    services::copy_files(*engine, options, [&done, &ok](dojio::RingEngine& r, Result<services::CopyStats> stats) {
+    auto done = dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), false);
+    auto ok = dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), true);
+    services::copy_files(*engine, options, [done, ok](dojio::RingEngine& r, Result<services::CopyStats> stats) {
       if (!stats) {
-        ok = false;
+        *ok = false;
         fmt::print(stderr, "{}\n", stats.error().message);
       } else {
         fmt::print("copied {} bytes\n", stats->bytes_copied);
       }
-      done = true;
+      *done = true;
       r.request_stop();
     });
-    if (!done) {
+    if (!*done) {
       engine->submit(dojio::Timer{std::chrono::seconds(30)},
-                     [&done, &ok](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
-                       if (!done) {
-                         ok = false;
+                     [done, ok](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
+                       if (!*done) {
+                         *ok = false;
                          fmt::print(stderr, "operation timed out\n");
                          r.request_stop();
                        }
                      });
       engine->process(dojio::RingEngine::ProcessMode::Forever);
     }
-    return ok ? 0 : 1;
+    return *ok ? 0 : 1;
   }
 
   if (command == "send") {
@@ -534,19 +540,19 @@ int main(int argc, char** argv) {
     if (argc >= 4) {
       options.port = static_cast<std::uint16_t>(std::stoul(argv[3]));
     }
-    bool done = false;
-    services::send_stream(*engine, options, [&done](dojio::RingEngine& r, Result<services::TransferStats> stats) {
+    auto done = dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), false);
+    services::send_stream(*engine, options, [done](dojio::RingEngine& r, Result<services::TransferStats> stats) {
       if (!stats) {
         fmt::print(stderr, "{}\n", stats.error().message);
       } else {
         fmt::print("sent {} bytes\n", stats->bytes);
       }
-      done = true;
+      *done = true;
       r.request_stop();
     });
     engine->submit(dojio::Timer{std::chrono::seconds(30)},
-                   [&done](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
-                     if (!done) {
+                   [done](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
+                     if (!*done) {
                        r.request_stop();
                      }
                    });
@@ -556,7 +562,7 @@ int main(int argc, char** argv) {
 
   if (command == "recv") {
     services::RecvOptions options;
-    bool done = false;
+    auto done = dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), false);
     services::recv_stream(
         *engine, options,
         [](dojio::RingEngine&, Result<Addr> addr) {
@@ -564,13 +570,13 @@ int main(int argc, char** argv) {
             fmt::print("server address: {}\n", addr->str());
           }
         },
-        [&done](dojio::RingEngine& r, Result<services::TransferStats> stats) {
+        [done](dojio::RingEngine& r, Result<services::TransferStats> stats) {
           if (!stats) {
             fmt::print(stderr, "{}\n", stats.error().message);
           } else {
             fmt::print("received {} bytes\n", stats->bytes);
           }
-          done = true;
+          *done = true;
           r.request_stop();
         });
     engine->process(dojio::RingEngine::ProcessMode::Forever);

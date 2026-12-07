@@ -34,26 +34,43 @@ using namespace tailpeer;
 
 // Per-connection application logic: read a chunk, write it straight back, and
 // re-arm.  dojio never blocks the ring thread, so every step is a callback.
-void echo(const std::shared_ptr<TcpStream>& stream) {
+void echo(TcpStream stream) {
   auto buffer = std::vector<std::byte>(16 * 1024);
-  stream->read(
-      std::move(buffer), [stream](dojio::RingEngine&, Result<dojio::ReadResult<std::vector<std::byte>>> result) {
-        if (!result || result->size == 0) {
-          // Read error or clean EOF (peer called close_write): drop the stream.
-          stream->close();
-          return;
-        }
-        auto data = std::move(result->buffer);
-        data.resize(static_cast<std::size_t>(result->size));
-        stream->write(std::move(data),
-                      [stream](dojio::RingEngine&, Result<dojio::WriteResult<std::vector<std::byte>>> write_result) {
-                        if (!write_result) {
-                          stream->close();
-                          return;
-                        }
-                        echo(stream); // arm the next read
-                      });
-      });
+  stream.read(std::move(buffer), [stream](dojio::RingEngine&,
+                                          Result<dojio::ReadResult<std::vector<std::byte>>> result) mutable {
+    if (!result || result->size == 0) {
+      // Read error or clean EOF (peer called close_write): drop the stream.
+      stream.close();
+      return;
+    }
+    auto data = std::move(result->buffer);
+    data.resize(static_cast<std::size_t>(result->size));
+    stream.write(std::move(data),
+                 [stream](dojio::RingEngine&, Result<dojio::WriteResult<std::vector<std::byte>>> write_result) mutable {
+                   if (!write_result) {
+                     stream.close();
+                     return;
+                   }
+                   echo(stream); // arm the next read
+                 });
+  });
+}
+
+/// One accept iteration; re-arms through this free function directly (no
+/// std::function self-reference, DOJIO_USAGE_GUIDELINE.md rule #4). The
+/// listener handle is captured by value (SharedValue-based, rule #2).
+void accept_next(Listener listener) {
+  listener.accept_tcp([listener](dojio::RingEngine&, Result<TcpStream> stream) mutable {
+    if (!stream) {
+      if (stream.error().opcode != ErrorOpcode::Closed) {
+        fmt::print(stderr, "accept failed: {}\n", stream.error().message);
+      }
+      return;
+    }
+    fmt::print("accepted connection from {}\n", stream->peer_key().to_string());
+    echo(std::move(*stream));
+    accept_next(listener); // ready for the next connection
+  });
 }
 
 } // namespace
@@ -85,25 +102,11 @@ int main(int argc, char** argv) {
     fmt::print(stderr, "listen_tcp({}) failed: {}\n", port, listener_result.error().message);
     return EXIT_FAILURE;
   }
-  auto listener = std::make_shared<Listener>(std::move(*listener_result));
+  Listener listener{std::move(*listener_result)};
 
   // Accept loop: the listener holds at most one pending accept, so re-arm
   // after every connection (or after an error).
-  auto accept = std::make_shared<std::function<void()>>();
-  *accept = [listener, accept]() {
-    listener->accept_tcp([listener, accept](dojio::RingEngine&, Result<TcpStream> stream) {
-      if (!stream) {
-        if (stream.error().opcode != ErrorOpcode::Closed) {
-          fmt::print(stderr, "accept failed: {}\n", stream.error().message);
-        }
-        return;
-      }
-      fmt::print("accepted connection from {}\n", stream->peer_key().to_string());
-      echo(std::make_shared<TcpStream>(std::move(*stream)));
-      (*accept)(); // ready for the next connection
-    });
-  };
-  (*accept)();
+  accept_next(listener);
 
   // `start()` completes once the server is reachable and yields the address a
   // peer needs in order to connect.

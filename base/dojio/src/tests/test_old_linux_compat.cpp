@@ -24,6 +24,7 @@
 
 #include <fmt/format.h>
 
+#include <dojio/composite_operations.hpp>
 #include <dojio/result.hpp>
 #include <dojio/ring_engine.hpp>
 
@@ -248,6 +249,35 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs mkdirat through the synchronous pat
   }
 }
 
+TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs mkdir_recursive through the synchronous path") {
+  for (const bool sqpoll : {true, false}) {
+    CAPTURE(sqpoll);
+    auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64, .sqpoll = sqpoll});
+    REQUIRE(ring_engine_result.has_value());
+    auto engine = std::move(ring_engine_result).value();
+    using Mode = dojio::RingEngine::ProcessMode;
+    using State = dojio::RingEngine::OperationState;
+    const std::string base = make_tmp_path("old_linux_mkdir_recursive");
+    REQUIRE(::mkdir(base.c_str(), 0755) == 0);
+    const std::string deep = base + "/a/b/c";
+
+    // every mkdirat of the chain is forced inline on this build
+    bool done = false;
+    dojio::mkdir_recursive(*engine, deep, 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
+      REQUIRE(r.has_value());
+      done = true;
+    });
+    engine->process(Mode::Batch);
+    CHECK(done);
+    struct stat st {};
+    REQUIRE(::stat(deep.c_str(), &st) == 0);
+    CHECK(S_ISDIR(st.st_mode));
+    CHECK(engine->count_operations(State::Pending) == 0);
+
+    std::filesystem::remove_all(base);
+  }
+}
+
 TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs unlinkat through the synchronous path") {
   for (const bool sqpoll : {true, false}) {
     CAPTURE(sqpoll);
@@ -294,8 +324,8 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs send_to/recv_from through the synch
     using Mode = dojio::RingEngine::ProcessMode;
     using State = dojio::RingEngine::OperationState;
 
-    auto sock = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram,
-                                     dojio::SocketProtocol::Udp, dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+    auto sock = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
+                                     dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
     REQUIRE(sock.has_value());
     const dojio::FileDescriptor fd = *sock;
 
@@ -320,13 +350,13 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs send_to/recv_from through the synch
     std::string received;
     dojio::IpEndpoint peer{};
     std::uint64_t sent = 0;
-    engine->submit(dojio::send_to(fd, std::vector<std::byte>{std::byte{'i'}, std::byte{'n'}, std::byte{'l'},
-                                                           std::byte{'!'}},
-                                  dojio::Ipv4Endpoint::loopback(port)),
-                   [&](dojio::RingEngine&, dojio::Result<dojio::SendToResult<std::vector<std::byte>>> r) {
-                     REQUIRE(r.has_value());
-                     sent = r->size;
-                   });
+    engine->submit(
+        dojio::send_to(fd, std::vector<std::byte>{std::byte{'i'}, std::byte{'n'}, std::byte{'l'}, std::byte{'!'}},
+                       dojio::Ipv4Endpoint::loopback(port)),
+        [&](dojio::RingEngine&, dojio::Result<dojio::SendToResult<std::vector<std::byte>>> r) {
+          REQUIRE(r.has_value());
+          sent = r->size;
+        });
     engine->process(Mode::Batch);
     CHECK(sent == 4);
     engine->submit(dojio::recv_from(fd, std::vector<std::byte>(64)),

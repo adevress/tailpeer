@@ -1,5 +1,10 @@
 # tailpeer
 
+[![build](https://img.shields.io/github/check-runs/adevress/tailpeer/master?nameFilter=build%20%2B%20tests&label=build)](https://github.com/adevress/tailpeer/actions/workflows/ci.yml)
+[![format](https://img.shields.io/github/check-runs/adevress/tailpeer/master?nameFilter=nix-format%20check&label=format)](https://github.com/adevress/tailpeer/actions/workflows/ci.yml)
+[![asan](https://img.shields.io/github/check-runs/adevress/tailpeer/master?nameFilter=address%20sanitizer%20build%20%2B%20tests&label=asan)](https://github.com/adevress/tailpeer/actions/workflows/ci.yml)
+[![ubsan](https://img.shields.io/github/check-runs/adevress/tailpeer/master?nameFilter=undefined%20sanitizer%20build%20%2B%20tests&label=ubsan)](https://github.com/adevress/tailpeer/actions/workflows/ci.yml)
+
 `libtailpeer` is a C++20, asynchronous reimplementation of the Tailcat peer-to-peer
 tunnel on top of [dojio](https://github.com/radiostreams/dojio) (`io_uring`).
 
