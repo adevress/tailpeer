@@ -1,107 +1,103 @@
-# ---------------------------------------------------------------------------
-# tailpeer — local Nix recipe
+# Build recipe for tailpeer (see misc/PACKAGING_GUIDELINES.md).
 #
-# `libtailpeer` is a C++20 async reimplementation of the Tailcat peer-to-peer
-# tunnel built on top of dojio (io_uring).  This single file holds all of the
-# build logic; `flake.nix` and `default.nix` are thin wrappers around it.
+# Every dependency is a lambda parameter and no dependency version or repository
+# address appears here: external dependencies (dojio, kiwaii, fmt, tl-expected,
+# libsodium, OpenSSL, zlib) are resolved by dependencies.nix (or by the flake,
+# which then calls nixpkgs' callPackage on this file) and embedded CMake
+# FetchContent dependencies (doctest, nanobench) arrive as packages whose `.src`
+# trees are handed to FetchContent offline.
 #
-# Usable without flakes:
-#   nix-build ./default.nix                 # library + `tailpeer` CLI
-#   nix-build ./package.nix -A tests        # build & run the ctest suite (e2e)
-#   nix-build ./package.nix -A format       # formatted copy of the sources
-#   nix-build ./package.nix -A formatCheck  # fail if sources need formatting
-#
-# There is intentionally no `default` attribute in any recipe: tailpeer is
-# only built when it is named explicitly (e.g. `-A tailpeer`).
-#
-# `nixpkgs` is an explicit argument so callers can override the package set.
-# ---------------------------------------------------------------------------
+# The `tailpeer` library, the end-to-end test run, and the formatting targets
+# are all exposed from here; `flake.nix` / `default.nix` project them into the
+# package set.
 {
-  # Explicit argument (overridable) so callers can swap the upstream package set.
-  nixpkgs ? <nixpkgs>,
-  system ? builtins.currentSystem,
-  # Optional override for the dojio checkout (path or derivation).  Defaults to
-  # the in-tree `base/dojio` checkout, then to the upstream revision pinned
-  # below.
-  dojioSrc ? null,
-  # Optional override for the kiwaii checkout (path or derivation).  Defaults to
-  # a sibling `kiwaii` checkout, then to the pinned upstream revision below.
-  kiwaiiSrc ? null,
-  # Source tree to build; defaults to the directory containing this file.
-  src ? ./.,
-  # Escape hatch, e.g. [ "-DTAILPEER_SANITIZER_ADDRESS=ON" ].
-  extraCmakeFlags ? [ ],
+  lib,
+  stdenv,
+  cmake,
+  ninja,
+  pkg-config,
+  clang-tools,
+  # external dependencies, built by their own repository's Nix recipe
+  dojio,
+  kiwaii,
+  fmt,
+  tl-expected,
+  openssl,
+  zlib,
+  libsodium,
+  # embedded test/benchmark dependencies whose source trees are handed to CMake
+  # FetchContent so the sandboxed build never hits the network
+  doctest,
+  nanobench,
+  # CMake options (CMakeLists.txt) exposed as build knobs
+  tailpeer_lto ? true,
+  tailpeer_sanitizer_address ? false,
+  tailpeer_sanitizer_undefined ? false,
 }:
 
 let
-  pkgs = import nixpkgs { inherit system; };
-  lib = pkgs.lib;
-
-  # Only ship what the CMake build actually needs.  This keeps the `build/` and
-  # vendored `base/` trees (if present in the working copy) out of the store.
-  tailpeerSrc = lib.fileset.toSource {
-    root = src;
-    fileset = lib.fileset.unions [
-      (src + "/CMakeLists.txt")
-      (src + "/tailpeer.pc.in")
-      (src + "/.clang-format")
-      (src + "/external")
-      (src + "/include")
-      (src + "/src")
-    ];
-  };
-
-  # Version lives once, in tailpeer.pc.in, and is reused everywhere.
+  # The version is declared once, in tailpeer.pc.in, and reused everywhere.
   version =
     let
       line = lib.findFirst (l: lib.hasPrefix "Version:" l) "" (
-        lib.splitString "\n" (builtins.readFile (tailpeerSrc + "/tailpeer.pc.in"))
+        lib.splitString "\n" (builtins.readFile ./tailpeer.pc.in)
       );
       parsed = builtins.match "Version:[ \t]*([0-9]+\\.[0-9]+\\.[0-9]+)" line;
     in
     if parsed == null then "0.0.0" else builtins.head parsed;
 
-  # dojio main carries the socket extensions tailpeer relies on (unconnected
-  # UDP `send_to`/`recv_from`, `IpEndpoint`, dual-stack `connect`, merged via
-  # PR #19).  Mirror `external/CMakeLists.txt` and prefer the in-tree checkout
-  # under `base/dojio`; the upstream fetch is only a last-resort placeholder
-  # for a tree that lacks `base/dojio`.
-  inTreeDojio = ./base/dojio;
-  dojio =
-    if dojioSrc != null then
-      dojioSrc
-    else if builtins.pathExists (inTreeDojio + "/CMakeLists.txt") then
-      inTreeDojio
-    else
-      pkgs.fetchFromGitHub {
-        owner = "radiostreams";
-        repo = "dojio";
-        rev = "cbf4af2a45a36a8b5e6c9bef021bc1eaf8c171e6"; # main, addons merged (PR #19)
-        hash = "sha256-Il+9+D1krh7hxxYEAQCOpjU9ibIuD7AgHgLrwzd5uRE=";
-      };
+  # Only ship what the CMake build actually needs. This keeps the `build/` and
+  # vendored `base/` trees (if present in the working copy) out of the store.
+  tailpeerSrc = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [
+      (./. + "/CMakeLists.txt")
+      (./. + "/tailpeer.pc.in")
+      (./. + "/.clang-format")
+      (./. + "/external")
+      (./. + "/include")
+      (./. + "/src")
+    ];
+  };
 
-  # kiwaii is the asynchronous HTTP/DNS library used for the DERP map fetch and
-  # DERP-over-HTTP upgrade.  A sibling checkout is preferred (offline builds);
-  # the fallback is pinned so a plain `nix-build` still works from a clean tree.
-  inTreeKiwaii = ./kiwaii;
-  kiwaii =
-    if kiwaiiSrc != null then
-      kiwaiiSrc
-    else if builtins.pathExists (inTreeKiwaii + "/CMakeLists.txt") then
-      inTreeKiwaii
-    else
-      pkgs.fetchFromGitHub {
-        owner = "adevress";
-        repo = "kiwaii";
-        rev = "f7fb3f9aa36a648bb3d40506ff6c2230db19a3d2";
-        hash = "sha256-nE/6H6AUr7WvvTPTbWNZqe+lRVWoYVzk81OKdXI9Guw=";
-      };
+  # point a FetchContent dependency at the source tree resolved by nixpkgs
+  fetch_content_source =
+    name: source: lib.cmakeFeature "FETCHCONTENT_SOURCE_DIR_${name}" (toString source);
 
-  bool = b: if b then "ON" else "OFF";
+  # the objects of an LTO static library need an LTO-aware ar/ranlib, otherwise
+  # the archive index is unusable; only GCC ships those wrappers in its output.
+  # With any other toolchain (clang, ...) CMake keeps the compiler defaults.
+  lto_tools = lib.optionals (tailpeer_lto && stdenv.cc.isGNU) [
+    (lib.cmakeFeature "CMAKE_AR" "${stdenv.cc.cc}/bin/gcc-ar")
+    (lib.cmakeFeature "CMAKE_RANLIB" "${stdenv.cc.cc}/bin/gcc-ranlib")
+  ];
 
-  # The external/CMakeLists.txt of both projects use FetchContent.  Point every
-  # dependency at the nixpkgs-provided sources so the build stays hermetic and
-  # never touches the network.
+  commonInputs = {
+    nativeBuildInputs = [
+      cmake
+      ninja
+      pkg-config
+    ];
+
+    buildInputs = [
+      dojio
+      kiwaii
+      fmt
+      tl-expected
+      openssl
+      zlib
+      libsodium
+    ];
+  };
+
+  meta = {
+    description = "Async peer-to-peer WireGuard and DERP tunnel library on dojio";
+    homepage = "https://github.com/adevress/tailpeer";
+    license = lib.licenses.mit;
+    platforms = lib.platforms.linux;
+  };
+
+  # CMake flags shared by the library and the test builds.
   cmakeFlagsFor =
     {
       tests,
@@ -110,57 +106,38 @@ let
     }:
     [
       "-DCMAKE_BUILD_TYPE=RelWithDebInfo"
-      "-DTAILPEER_BUILD_TESTS=${bool tests}"
-      "-DTAILPEER_BUILD_BENCHES=${bool benches}"
-      "-DTAILPEER_BUILD_DEMOS=${bool demos}"
-      "-DTAILPEER_LTO=ON"
+      (lib.cmakeBool "TAILPEER_BUILD_TESTS" tests)
+      (lib.cmakeBool "TAILPEER_BUILD_BENCHES" benches)
+      (lib.cmakeBool "TAILPEER_BUILD_DEMOS" demos)
+      (lib.cmakeBool "TAILPEER_LTO" tailpeer_lto)
+      (lib.cmakeBool "TAILPEER_SANITIZER_ADDRESS" tailpeer_sanitizer_address)
+      (lib.cmakeBool "TAILPEER_SANITIZER_UNDEFINED" tailpeer_sanitizer_undefined)
       # dojio/tailpeer add -flto to their compile flags but not to the link
       # flags; enabling CMake IPO makes sure -flto reaches the link step too,
-      # otherwise GCC 15 leaves the LTO archive symbols unresolved.
-      "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON"
-      "-DTAILPEER_DOJIO_SOURCE_DIR=${dojio}"
-      "-DTAILPEER_KIWAII_SOURCE_DIR=${kiwaii}"
-      "-DFETCHCONTENT_SOURCE_DIR_DOCTEST=${pkgs.doctest.src}"
-      "-DFETCHCONTENT_SOURCE_DIR_NANOBENCH=${pkgs.nanobench.src}"
-      "-DFETCHCONTENT_SOURCE_DIR_TL_EXPECTED=${pkgs.tl-expected.src}"
-      "-DFETCHCONTENT_SOURCE_DIR_FMT=${pkgs.fmt.src}"
-      # dojio's demos parse their CLI with cxxopts; point FetchContent at the
-      # nixpkgs source so the build never needs the network.
-      "-DFETCHCONTENT_SOURCE_DIR_CXXOPTS=${pkgs.cxxopts.src}"
+      # otherwise GCC leaves the LTO archive symbols unresolved.
+      (lib.cmakeBool "CMAKE_INTERPROCEDURAL_OPTIMIZATION" tailpeer_lto)
+      # the nixpkgs cmake hook passes absolute install dirs, which the
+      # relocatable tailpeer.pc cannot express; keep the defaults
+      "-DCMAKE_INSTALL_LIBDIR=lib"
+      "-DCMAKE_INSTALL_INCLUDEDIR=include"
+      (fetch_content_source "DOCTEST" doctest.src)
+      (fetch_content_source "NANOBENCH" nanobench.src)
+      # every embedded dependency is provided above: the build must not download
+      (lib.cmakeBool "FETCHCONTENT_FULLY_DISCONNECTED" true)
     ]
-    ++ extraCmakeFlags;
-
-  nativeBuildInputs = with pkgs; [
-    cmake
-    ninja
-    pkg-config
-  ];
-
-  buildInputs = with pkgs; [
-    libsodium
-    openssl
-    zlib
-  ];
-
-  meta = {
-    description = "Async peer-to-peer WireGuard and DERP tunnel library on dojio";
-    homepage = "https://github.com/adevress/tailpeer";
-    license = lib.licenses.mit;
-    platforms = lib.platforms.linux;
-    mainProgram = "tailpeer";
-  };
+    ++ lto_tools;
 
   # -------------------------------------------------------------------------
   # Default target: libtailpeer (static), public headers, pkg-config metadata
   # and the `tailpeer` CLI.
   # -------------------------------------------------------------------------
-  tailpeer = pkgs.stdenv.mkDerivation {
+  tailpeer = stdenv.mkDerivation {
     pname = "tailpeer";
-    inherit version meta;
+    inherit version;
 
     src = tailpeerSrc;
 
-    inherit nativeBuildInputs buildInputs;
+    inherit (commonInputs) nativeBuildInputs buildInputs;
 
     cmakeFlags = cmakeFlagsFor {
       tests = false;
@@ -172,20 +149,60 @@ let
     postInstall = ''
       runHook prePostInstall
       install -Dm755 src/tailpeer "$out/bin/tailpeer"
-
-      # The nix cmake hook passes an absolute CMAKE_INSTALL_LIBDIR/INCLUDEDIR,
-      # which the upstream .pc.in templates join onto ''${prefix} as
-      # "''${prefix}//nix/store/.../lib".  nixpkgs' cmakePcfileCheckPhase rejects
-      # that, so collapse the duplicated prefix.
-      substituteInPlace "$out"/lib/pkgconfig/*.pc \
-        --replace-fail "/$out/lib" "/lib" \
-        --replace-fail "/$out/include" "/include"
       runHook postPostInstall
     '';
 
-    passthru = {
-      inherit format formatCheck tests;
-      e2e = tests;
+    # With LTO the objects of libtailpeer.a are LTO bytecode: stripping the
+    # archive rebuilds its symbol index without the LTO plugin and the library
+    # then fails to link in consumers. Keep the index written by gcc-ar.
+    dontStrip = tailpeer_lto;
+
+    meta = meta // {
+      mainProgram = "tailpeer";
+    };
+  };
+
+  # -------------------------------------------------------------------------
+  # Special target: end-to-end test execution.
+  # Builds the whole project (library, tests, demos) and runs the ctest suite,
+  # including the hermetic loopback DERP/tunnel test.
+  # -------------------------------------------------------------------------
+  tests = stdenv.mkDerivation {
+    pname = "tailpeer-tests";
+    inherit version;
+
+    src = tailpeerSrc;
+
+    inherit (commonInputs) nativeBuildInputs buildInputs;
+
+    cmakeFlags = cmakeFlagsFor {
+      tests = true;
+      benches = false;
+      demos = true;
+    };
+
+    # Make the cmake hook keep BUILD_TESTING=ON (enable_testing()) and run
+    # checkPhase after the build.
+    doCheck = true;
+
+    checkPhase = ''
+      runHook preCheck
+      ctest --output-on-failure -R '^tailpeer'
+      runHook postCheck
+    '';
+
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out"
+      ctest -N -R '^tailpeer' > "$out/tests-run.txt"
+      echo "tailpeer ${version}: end-to-end ctest suite passed" >> "$out/tests-run.txt"
+      runHook postInstall
+    '';
+
+    dontStrip = tailpeer_lto;
+
+    meta = meta // {
+      description = "tailpeer end-to-end test run";
     };
   };
 
@@ -194,12 +211,12 @@ let
   # Rewrites include/ and src/ with clang-format and exposes the result under
   # $out/share/tailpeer so it can be inspected or diffed against the checkout.
   # -------------------------------------------------------------------------
-  format = pkgs.stdenv.mkDerivation {
+  format = stdenv.mkDerivation {
     pname = "tailpeer-format";
     inherit version;
 
     dontUnpack = true;
-    nativeBuildInputs = [ pkgs.clang-tools ];
+    nativeBuildInputs = [ clang-tools ];
 
     installPhase = ''
       runHook preInstall
@@ -220,17 +237,15 @@ let
   # -------------------------------------------------------------------------
   # Special target: source formatting check (fails when sources are dirty).
   # -------------------------------------------------------------------------
-  formatCheck = pkgs.stdenv.mkDerivation {
+  formatCheck = stdenv.mkDerivation {
     pname = "tailpeer-format-check";
     inherit version;
 
     dontUnpack = true;
-    nativeBuildInputs = [ pkgs.clang-tools ];
+    nativeBuildInputs = [ clang-tools ];
 
     buildPhase = ''
       runHook preBuild
-      # tailpeerSrc carries .clang-format at its root, so clang-format picks the
-      # project style up automatically for the files below it.
       clang-format --dry-run --Werror \
         $(find ${tailpeerSrc}/include ${tailpeerSrc}/src -type f \( -name '*.hpp' -o -name '*.cpp' \))
       runHook postBuild
@@ -245,49 +260,6 @@ let
 
     meta = meta // {
       description = "tailpeer formatting check";
-    };
-  };
-
-  # -------------------------------------------------------------------------
-  # Special target: end-to-end test execution.
-  # Builds the whole project (library, tests, demos) and runs the ctest suite,
-  # including the hermetic loopback DERP/tunnel test.
-  # -------------------------------------------------------------------------
-  tests = pkgs.stdenv.mkDerivation {
-    pname = "tailpeer-tests";
-    inherit version;
-
-    src = tailpeerSrc;
-
-    inherit nativeBuildInputs buildInputs;
-
-    cmakeFlags = cmakeFlagsFor {
-      tests = true;
-      benches = false;
-      demos = true;
-    };
-
-    # Make the cmake hook keep BUILD_TESTING=ON (enable_testing()) and run
-    # checkPhase after the build.
-    doCheck = true;
-
-    checkPhase = ''
-      runHook preCheck
-      ctest --output-on-failure -R '^tailpeer'
-      runHook postCheck
-    '';
-
-    # The derivation output is a small marker describing what was executed.
-    installPhase = ''
-      runHook preInstall
-      mkdir -p "$out"
-      ctest -N -R '^tailpeer' > "$out/tests-run.txt"
-      echo "tailpeer ${version}: end-to-end ctest suite passed" >> "$out/tests-run.txt"
-      runHook postInstall
-    '';
-
-    meta = meta // {
-      description = "tailpeer end-to-end test run";
     };
   };
 in

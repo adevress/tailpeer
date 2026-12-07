@@ -1,124 +1,189 @@
-include(FetchContent)
-
 # ---------------------------------------------------------------------------
-# Dojio (io_uring async engine).  A local checkout is preferred so the build
-# works offline; otherwise FetchContent clones the upstream repository.
+# Dependency resolution for tailpeer (see misc/PACKAGING_GUIDELINES.md).
+#
+# dojio and kiwaii are *external* dependencies (Step#1/Step#3 of the
+# guidelines): their own repositories ship a Nix recipe that builds and installs
+# them, and tailpeer only links against the installed library. They are located
+# here through pkg-config first, then a CMake package config, then a plain
+# header/library lookup: tailpeer never builds nor fetches them.
+#
+# doctest (unit tests) and nanobench (benchmarks) are *embedded* dependencies
+# (Step#2): they are test/benchmark only, so they stay fetched with
+# FetchContent. The Nix build hands their nixpkgs source trees through
+# FETCHCONTENT_SOURCE_DIR_<NAME> so the sandboxed configure step stays offline.
 # ---------------------------------------------------------------------------
-set(TAILPEER_DOJIO_SOURCE_DIR "" CACHE PATH "Path to a local dojio checkout")
-if(NOT TAILPEER_DOJIO_SOURCE_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../base/dojio/CMakeLists.txt")
-  set(TAILPEER_DOJIO_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../base/dojio")
-endif()
-if(NOT TAILPEER_DOJIO_SOURCE_DIR AND EXISTS "/home/devresse/workspace/dojio/CMakeLists.txt")
-  set(TAILPEER_DOJIO_SOURCE_DIR "/home/devresse/workspace/dojio")
-endif()
-
-# Reuse the dependencies already downloaded by a dojio build when possible.
-if(TAILPEER_DOJIO_SOURCE_DIR AND EXISTS "${TAILPEER_DOJIO_SOURCE_DIR}/build-agent/_deps")
-  set(_tp_deps "${TAILPEER_DOJIO_SOURCE_DIR}/build-agent/_deps")
-  foreach(_dep doctest nanobench tl_expected fmt cxxopts)
-    string(TOUPPER "${_dep}" _dep_upper)
-    if(EXISTS "${_tp_deps}/${_dep}-src" AND NOT FETCHCONTENT_SOURCE_DIR_${_dep_upper})
-      set(FETCHCONTENT_SOURCE_DIR_${_dep_upper} "${_tp_deps}/${_dep}-src" CACHE PATH "" FORCE)
-    endif()
-  endforeach()
-endif()
-
-if(TAILPEER_DOJIO_SOURCE_DIR AND EXISTS "${TAILPEER_DOJIO_SOURCE_DIR}/CMakeLists.txt")
-  add_subdirectory("${TAILPEER_DOJIO_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/dojio")
-else()
-  FetchContent_Declare(dojio
-    GIT_REPOSITORY https://github.com/radiostreams/dojio.git
-    GIT_TAG cbf4af2a45a36a8b5e6c9bef021bc1eaf8c171e6 # main, send_to/recv_from addons merged (PR #19)
-    GIT_SHALLOW TRUE)
-  FetchContent_MakeAvailable(dojio)
-endif()
-
-# ---------------------------------------------------------------------------
-# kiwaii: asynchronous HTTP/1.1 client + DNS resolver used for the DERP map
-# fetch and DERP over HTTPS.  Its own CMake project pulls a pinned dojio and
-# would conflict with the checkout above, so only its sources are consumed
-# here and the library is built against the same dojio target.
-# ---------------------------------------------------------------------------
-set(TAILPEER_KIWAII_SOURCE_DIR "" CACHE PATH "Path to a local kiwaii checkout")
-if(NOT TAILPEER_KIWAII_SOURCE_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../kiwaii/include/kiwaii/kiwaii.hpp")
-  set(TAILPEER_KIWAII_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../kiwaii")
-endif()
-if(NOT TAILPEER_KIWAII_SOURCE_DIR AND EXISTS "/home/devresse/workspace/kiwaii/include/kiwaii/kiwaii.hpp")
-  set(TAILPEER_KIWAII_SOURCE_DIR "/home/devresse/workspace/kiwaii")
-endif()
-
-if(NOT TAILPEER_KIWAII_SOURCE_DIR)
-  FetchContent_Declare(kiwaii
-    GIT_REPOSITORY https://github.com/adevress/kiwaii.git
-    GIT_TAG f7fb3f9aa36a648bb3d40506ff6c2230db19a3d2)
-  FetchContent_GetProperties(kiwaii)
-  if(NOT kiwaii_POPULATED)
-    FetchContent_Populate(kiwaii)
-  endif()
-  set(TAILPEER_KIWAII_SOURCE_DIR "${kiwaii_SOURCE_DIR}" CACHE PATH "kiwaii sources" FORCE)
-endif()
 
 find_package(Threads REQUIRED)
-find_package(ZLIB REQUIRED)
-find_package(OpenSSL REQUIRED)
+find_package(PkgConfig REQUIRED)
 
-set(TAILPEER_KIWAII_SOURCES
-  "src/kiwaii/http/headers.cpp"
-  "src/kiwaii/http/message.cpp"
-  "src/kiwaii/http/url.cpp"
-  "src/kiwaii/http/parser.cpp"
-  "src/kiwaii/http/compression.cpp"
-  "src/kiwaii/http/multipart.cpp"
-  "src/kiwaii/http/server.cpp"
-  "src/kiwaii/http/client.cpp"
-  "src/kiwaii/tls/tls.cpp"
-  "src/kiwaii/dns/name.cpp"
-  "src/kiwaii/dns/message.cpp"
-  "src/kiwaii/dns/resolv_conf.cpp"
-  "src/kiwaii/dns/resolver.cpp"
+# Resolve an external dependency into the imported-style target
+# tailpeer_ext::<name>, carrying the include directories and the libraries the
+# dependency needs. Resolution order: pkg-config, then a CMake package config,
+# then a plain header/library lookup.
+function(tailpeer_find_external name)
+  cmake_parse_arguments(
+    _dep
+    "HEADER_ONLY"
+    "PKG_CONFIG;CMAKE_PACKAGE;HEADER"
+    "CMAKE_TARGETS;LIBRARIES"
+    ${ARGN}
+  )
+
+  add_library(tailpeer_ext_${name} INTERFACE)
+  add_library(tailpeer_ext::${name} ALIAS tailpeer_ext_${name})
+
+  # 1. pkg-config
+  if(_dep_PKG_CONFIG)
+    pkg_check_modules(TAILPEER_PC_${name} QUIET IMPORTED_TARGET GLOBAL ${_dep_PKG_CONFIG})
+    if(TAILPEER_PC_${name}_FOUND)
+      target_link_libraries(tailpeer_ext_${name} INTERFACE PkgConfig::TAILPEER_PC_${name})
+      return()
+    endif()
+  endif()
+
+  # 2. CMake package config
+  if(_dep_CMAKE_PACKAGE)
+    find_package(${_dep_CMAKE_PACKAGE} QUIET)
+    set(_targets_found ON)
+    foreach(_target IN LISTS _dep_CMAKE_TARGETS)
+      if(NOT TARGET ${_target})
+        set(_targets_found OFF)
+      endif()
+    endforeach()
+    if(_dep_CMAKE_TARGETS AND _targets_found)
+      target_link_libraries(tailpeer_ext_${name} INTERFACE ${_dep_CMAKE_TARGETS})
+      return()
+    endif()
+  endif()
+
+  # 3. headers and libraries
+  find_path(TAILPEER_${name}_INCLUDE_DIR ${_dep_HEADER})
+  if(NOT TAILPEER_${name}_INCLUDE_DIR)
+    message(
+      FATAL_ERROR
+      "tailpeer: cannot locate the ${name} dependency (missing header ${_dep_HEADER})"
+    )
+  endif()
+  target_include_directories(tailpeer_ext_${name} INTERFACE ${TAILPEER_${name}_INCLUDE_DIR})
+
+  if(NOT _dep_HEADER_ONLY)
+    foreach(_lib IN LISTS _dep_LIBRARIES)
+      find_library(TAILPEER_${name}_${_lib}_LIBRARY ${_lib})
+      if(NOT TAILPEER_${name}_${_lib}_LIBRARY)
+        message(
+          FATAL_ERROR
+          "tailpeer: cannot locate the ${name} dependency (missing library ${_lib})"
+        )
+      endif()
+      target_link_libraries(tailpeer_ext_${name} INTERFACE ${TAILPEER_${name}_${_lib}_LIBRARY})
+    endforeach()
+  endif()
+endfunction()
+
+# External dependencies, all built by their own repository's Nix recipe.
+tailpeer_find_external(
+  dojio
+  PKG_CONFIG dojio
+  CMAKE_PACKAGE dojio
+  CMAKE_TARGETS dojio::dojio
+  HEADER dojio/dojio.hpp
+  LIBRARIES dojio
+)
+tailpeer_find_external(
+  kiwaii
+  PKG_CONFIG kiwaii
+  CMAKE_PACKAGE kiwaii
+  CMAKE_TARGETS kiwaii::kiwaii
+  HEADER kiwaii/kiwaii.hpp
+  LIBRARIES kiwaii
+)
+tailpeer_find_external(
+  fmt
+  PKG_CONFIG fmt
+  CMAKE_PACKAGE fmt
+  CMAKE_TARGETS fmt::fmt
+  HEADER fmt/format.h
+  LIBRARIES fmt
+)
+tailpeer_find_external(
+  tl_expected
+  HEADER_ONLY
+  CMAKE_PACKAGE tl-expected
+  CMAKE_TARGETS tl::expected
+  HEADER tl/expected.hpp
 )
 
-set(_kiwaii_abs_sources "")
-foreach(_source IN LISTS TAILPEER_KIWAII_SOURCES)
-  list(APPEND _kiwaii_abs_sources "${TAILPEER_KIWAII_SOURCE_DIR}/${_source}")
-endforeach()
-
-add_library(kiwaii STATIC ${_kiwaii_abs_sources})
-target_include_directories(kiwaii PUBLIC "${TAILPEER_KIWAII_SOURCE_DIR}/include")
-target_link_libraries(kiwaii
-  PUBLIC dojio
-  PRIVATE fmt::fmt Threads::Threads ZLIB::ZLIB OpenSSL::SSL OpenSSL::Crypto)
-target_compile_options(kiwaii PRIVATE ${TAILPEER_COMMON_FLAGS})
-
-# ---------------------------------------------------------------------------
-# Crypto / TLS.  libsodium supplies X25519, NaCl crypto_box (XSalsa20-Poly1305)
+# Crypto / TLS. libsodium supplies X25519, NaCl crypto_box (XSalsa20-Poly1305)
 # and ChaCha20-Poly1305. OpenSSL supplies BLAKE2s, HMAC, TLS and kiwaii's HTTPS
-# client.
-# ---------------------------------------------------------------------------
-find_package(PkgConfig QUIET)
-if(PkgConfig_FOUND)
-  pkg_check_modules(TP_SODIUM QUIET IMPORTED_TARGET libsodium)
-  pkg_check_modules(TP_OPENSSL QUIET IMPORTED_TARGET openssl)
-endif()
+# client; zlib is needed by kiwaii's content codings. All are external
+# dependencies resolved through pkg-config/CMake.
+tailpeer_find_external(
+  sodium
+  PKG_CONFIG libsodium
+  HEADER sodium.h
+  LIBRARIES sodium
+)
+tailpeer_find_external(
+  openssl
+  PKG_CONFIG openssl
+  CMAKE_PACKAGE OpenSSL
+  CMAKE_TARGETS OpenSSL::SSL OpenSSL::Crypto
+  HEADER openssl/ssl.h
+  LIBRARIES ssl crypto
+)
+tailpeer_find_external(
+  zlib
+  PKG_CONFIG zlib
+  CMAKE_PACKAGE ZLIB
+  CMAKE_TARGETS ZLIB::ZLIB
+  HEADER zlib.h
+  LIBRARIES z
+)
 
 add_library(tailpeer_crypto INTERFACE)
-if(TP_SODIUM_FOUND)
-  target_link_libraries(tailpeer_crypto INTERFACE PkgConfig::TP_SODIUM)
-else()
-  find_library(TP_SODIUM_LIBRARY NAMES sodium REQUIRED)
-  find_path(TP_SODIUM_INCLUDE_DIR NAMES sodium.h REQUIRED)
-  target_link_libraries(tailpeer_crypto INTERFACE "${TP_SODIUM_LIBRARY}")
-  target_include_directories(tailpeer_crypto INTERFACE "${TP_SODIUM_INCLUDE_DIR}")
-endif()
+target_link_libraries(tailpeer_crypto INTERFACE tailpeer_ext::sodium tailpeer_ext::openssl)
 
-if(TP_OPENSSL_FOUND)
-  target_link_libraries(tailpeer_crypto INTERFACE PkgConfig::TP_OPENSSL)
-else()
-  target_link_libraries(tailpeer_crypto INTERFACE OpenSSL::Crypto OpenSSL::SSL)
-endif()
+# kiwaii is a static library: its implementation-only dependencies (fmt, zlib,
+# OpenSSL) are not part of its plain pkg-config `Libs` line, so link them
+# explicitly here as well.
+add_library(tailpeer_kiwaii INTERFACE)
+target_link_libraries(
+  tailpeer_kiwaii
+  INTERFACE
+    tailpeer_ext::kiwaii
+    tailpeer_ext::dojio
+    tailpeer_ext::fmt
+    tailpeer_ext::zlib
+    tailpeer_ext::openssl
+    Threads::Threads
+)
 
-# fmt is provided by dojio's external/CMakeLists.txt.  Keep the header-only mode
-# so that libtailpeer.a remains self-contained.
-if(TARGET fmt)
-  target_compile_definitions(fmt INTERFACE FMT_HEADER_ONLY)
-endif()
+# ---------------------------------------------------------------------------
+# Embedded dependencies: doctest (tests) and nanobench (benchmarks).
+# ---------------------------------------------------------------------------
+include(FetchContent)
+
+foreach(_dep DOCTEST NANOBENCH)
+  if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_${_dep} AND DEFINED ENV{FETCHCONTENT_SOURCE_DIR_${_dep}})
+    set(FETCHCONTENT_SOURCE_DIR_${_dep}
+        "$ENV{FETCHCONTENT_SOURCE_DIR_${_dep}}"
+        CACHE PATH "${_dep} source tree")
+  endif()
+endforeach()
+
+set(DOCTEST_NO_INSTALL ON CACHE BOOL "do not install doctest with tailpeer" FORCE)
+FetchContent_Declare(
+  doctest
+  GIT_REPOSITORY https://github.com/doctest/doctest.git
+  GIT_TAG v2.4.12
+  GIT_SHALLOW TRUE
+)
+
+FetchContent_Declare(
+  nanobench
+  GIT_REPOSITORY https://github.com/martinus/nanobench.git
+  GIT_TAG v4.3.11
+  GIT_SHALLOW TRUE
+)
+
+FetchContent_MakeAvailable(doctest nanobench)

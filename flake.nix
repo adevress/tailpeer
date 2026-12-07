@@ -1,10 +1,35 @@
 {
   description = "tailpeer — async peer-to-peer WireGuard and DERP tunnel library on dojio";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+
+    # dojio main with the UDP send_to/recv_from extensions tailpeer relies on
+    # (merged via PR #19). Its own repository ships the Nix recipe used to build
+    # the binary dependency.
+    dojio = {
+      url = "github:radiostreams/dojio/cbf4af2a45a36a8b5e6c9bef021bc1eaf8c171e6";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
+    # kiwaii "packaging" branch: the asynchronous HTTP/DNS library used for the
+    # DERP map fetch and the DERP-over-HTTP upgrade. Its own repository ships the
+    # Nix recipe used to build the binary dependency; it reuses the dojio input
+    # above.
+    kiwaii = {
+      url = "github:adevress/kiwaii/packaging";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.dojio.follows = "dojio";
+    };
+  };
 
   outputs =
-    { nixpkgs, ... }:
+    {
+      self,
+      nixpkgs,
+      dojio,
+      kiwaii,
+    }:
     let
       systems = [
         "x86_64-linux"
@@ -13,9 +38,15 @@
 
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
 
-      # All build logic lives in package.nix; this file only projects it into
-      # the flake output schema.
-      packagesFor = system: import ./package.nix { inherit nixpkgs system; };
+      # All build logic lives in package.nix / default.nix; the dojio and kiwaii
+      # binary dependencies come from their own flake outputs.
+      packagesFor =
+        system:
+        import ./default.nix {
+          inherit nixpkgs system;
+          dojio = dojio.packages.${system}.dojio;
+          kiwaii = kiwaii.packages.${system}.kiwaii;
+        };
     in
     {
       # NOTE: there is deliberately no `default` package.  `nix build .`
@@ -33,6 +64,10 @@
 
       checks = forAllSystems (system: {
         inherit (packagesFor system) tests;
+      });
+
+      devShells = forAllSystems (system: {
+        default = (packagesFor system).devShell;
       });
     };
 }

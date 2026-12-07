@@ -1,5 +1,50 @@
 {
   "nodes": {
+    "dojio": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796657854,
+        "narHash": "sha256-Il+9+D1krh7hxxYEAQCOpjU9ibIuD7AgHgLrwzd5uRE=",
+        "owner": "radiostreams",
+        "repo": "dojio",
+        "rev": "cbf4af2a45a36a8b5e6c9bef021bc1eaf8c171e6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "radiostreams",
+        "repo": "dojio",
+        "rev": "cbf4af2a45a36a8b5e6c9bef021bc1eaf8c171e6",
+        "type": "github"
+      }
+    },
+    "kiwaii": {
+      "inputs": {
+        "dojio": [
+          "dojio"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796431536,
+        "narHash": "sha256-ti2+9fX2WdmPrptIJj3gRP19oD/735CvLLCIg9WDbz4=",
+        "owner": "adevress",
+        "repo": "kiwaii",
+        "rev": "708f257eec5ce704af05894cdf63fefa49cf08a4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "adevress",
+        "ref": "packaging",
+        "repo": "kiwaii",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1795959198,
@@ -18,6 +63,8 @@
     },
     "root": {
       "inputs": {
+        "dojio": "dojio",
+        "kiwaii": "kiwaii",
         "nixpkgs": "nixpkgs"
       }
     }
