@@ -56,9 +56,11 @@ PmrVector<std::uint8_t> bytes_from_string(std::string_view text, std::pmr::memor
 DerpRelayClient::DerpRelayClient(dojio::RingEngine& ring, NodePrivate local_key, RelayNode node,
                                  std::pmr::memory_resource* resource)
     : ring_(ring), resource_(resource), local_key_(local_key), node_(std::move(node)), parser_(resource),
-      plain_queue_(resource), raw_queue_(resource), recv_buffer_(resource) {}
+      plain_queue_(resource), raw_queue_(resource), recv_buffer_(resource),
+      alive_(dojio::SharedValue<bool>::make(resource, true)) {}
 
 DerpRelayClient::~DerpRelayClient() {
+  *alive_ = false;
   if (fd_) {
     ::close(fd_.value());
     fd_ = dojio::FileDescriptor{};
@@ -76,7 +78,12 @@ void DerpRelayClient::connect(ReadyHandler on_ready, ErrorHandler on_error) {
       node_.insecure_for_tests ? " (plaintext test relay)" : " (TLS)");
   resolve_ipv4(
       ring_, node_.host, node_.port,
-      [self = shared_from_this()](Result<dojio::Ipv4Endpoint> endpoint) { self->on_resolved(std::move(endpoint)); },
+      [this, alive = alive_](Result<dojio::Ipv4Endpoint> endpoint) {
+        if (!*alive) {
+          return;
+        }
+        on_resolved(std::move(endpoint));
+      },
       resource_);
 }
 
@@ -99,27 +106,31 @@ void DerpRelayClient::on_resolved(Result<dojio::Ipv4Endpoint> endpoint) {
   const int keepalive = 1;
   ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
   const std::string target = endpoint_to_string(std::move(*endpoint));
-  connect_op_ = ring_.submit(
-      dojio::connect(dojio::FileDescriptor{fd}, *endpoint),
-      [self = shared_from_this(), fd, target](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> result) {
-        self->connect_op_ = dojio::k_invalid_operation_id;
-        if (self->phase_ == Phase::Closed) {
-          ::close(fd);
-          return;
-        }
-        if (!result) {
-          ::close(fd);
-          self->fail(relay_failure("connect DERP relay", result.error(), target));
-          return;
-        }
-        self->fd_ = dojio::FileDescriptor{fd};
-        log(LogLevel::Debug, "derp: TCP connected to relay {}", target);
-        if (self->node_.insecure_for_tests) {
-          self->start_plaintext();
-        } else {
-          self->start_tls();
-        }
-      });
+  connect_op_ =
+      ring_.submit(dojio::connect(dojio::FileDescriptor{fd}, *endpoint),
+                   [this, alive = alive_, fd, target](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> result) {
+                     if (!*alive) {
+                       ::close(fd);
+                       return;
+                     }
+                     connect_op_ = dojio::k_invalid_operation_id;
+                     if (phase_ == Phase::Closed) {
+                       ::close(fd);
+                       return;
+                     }
+                     if (!result) {
+                       ::close(fd);
+                       fail(relay_failure("connect DERP relay", result.error(), target));
+                       return;
+                     }
+                     fd_ = dojio::FileDescriptor{fd};
+                     log(LogLevel::Debug, "derp: TCP connected to relay {}", target);
+                     if (node_.insecure_for_tests) {
+                       start_plaintext();
+                     } else {
+                       start_tls();
+                     }
+                   });
 }
 
 void DerpRelayClient::start_tls() {
@@ -170,12 +181,15 @@ void DerpRelayClient::start_read() {
   }
   reading_ = true;
   recv_buffer_.resize(k_relay_read_buffer);
-  recv_op_ = ring_.submit(dojio::recv(fd_, std::move(recv_buffer_)),
-                          [self = shared_from_this()](
-                              dojio::RingEngine&, dojio::Result<dojio::RecvResult<PmrVector<std::uint8_t>>> result) {
-                            self->recv_op_ = dojio::k_invalid_operation_id;
-                            self->on_raw_read(std::move(result));
-                          });
+  recv_op_ = ring_.submit(
+      dojio::recv(fd_, std::move(recv_buffer_)),
+      [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::RecvResult<PmrVector<std::uint8_t>>> result) {
+        if (!*alive) {
+          return;
+        }
+        recv_op_ = dojio::k_invalid_operation_id;
+        on_raw_read(std::move(result));
+      });
 }
 
 void DerpRelayClient::on_raw_read(dojio::Result<dojio::RecvResult<PmrVector<std::uint8_t>>> result) {
@@ -521,38 +535,41 @@ void DerpRelayClient::flush_raw() {
   auto bytes = std::move(raw_queue_.front());
   raw_queue_.pop_front();
   raw_queued_bytes_ -= bytes.size();
-  send_op_ = ring_.submit(dojio::send(fd_, std::move(bytes)),
-                          [self = shared_from_this()](
-                              dojio::RingEngine&, dojio::Result<dojio::SendResult<PmrVector<std::uint8_t>>> result) {
-                            self->send_op_ = dojio::k_invalid_operation_id;
-                            if (self->closed()) {
-                              return;
-                            }
-                            if (!result) {
-                              self->fail(relay_failure("write DERP relay", result.error(), self->node_.host));
-                              return;
-                            }
-                            const auto sent = static_cast<std::size_t>(result->size);
-                            if (sent == 0U && !result->buffer.empty()) {
-                              // A zero-length write with data pending would spin the
-                              // ring forever; treat it as a dead connection.
-                              self->writing_raw_ = false;
-                              self->fail(make_error(ErrorOpcode::IoFailure, "DERP relay write made no progress"));
-                              return;
-                            }
-                            if (sent < result->buffer.size()) {
-                              auto remainder = std::move(result->buffer);
-                              remainder.erase(remainder.begin(), remainder.begin() + static_cast<std::ptrdiff_t>(sent));
-                              self->raw_queued_bytes_ += remainder.size();
-                              self->raw_queue_.push_front(std::move(remainder));
-                            }
-                            self->writing_raw_ = false;
-                            if (!self->raw_queue_.empty()) {
-                              self->flush_raw();
-                              return;
-                            }
-                            self->on_raw_drained();
-                          });
+  send_op_ = ring_.submit(
+      dojio::send(fd_, std::move(bytes)),
+      [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::SendResult<PmrVector<std::uint8_t>>> result) {
+        if (!*alive) {
+          return;
+        }
+        send_op_ = dojio::k_invalid_operation_id;
+        if (closed()) {
+          return;
+        }
+        if (!result) {
+          fail(relay_failure("write DERP relay", result.error(), node_.host));
+          return;
+        }
+        const auto sent = static_cast<std::size_t>(result->size);
+        if (sent == 0U && !result->buffer.empty()) {
+          // A zero-length write with data pending would spin the
+          // ring forever; treat it as a dead connection.
+          writing_raw_ = false;
+          fail(make_error(ErrorOpcode::IoFailure, "DERP relay write made no progress"));
+          return;
+        }
+        if (sent < result->buffer.size()) {
+          auto remainder = std::move(result->buffer);
+          remainder.erase(remainder.begin(), remainder.begin() + static_cast<std::ptrdiff_t>(sent));
+          raw_queued_bytes_ += remainder.size();
+          raw_queue_.push_front(std::move(remainder));
+        }
+        writing_raw_ = false;
+        if (!raw_queue_.empty()) {
+          flush_raw();
+          return;
+        }
+        on_raw_drained();
+      });
 }
 
 void DerpRelayClient::on_raw_drained() {
@@ -589,14 +606,16 @@ void DerpRelayClient::start_ping_timer() {
   if (closed()) {
     return;
   }
-  auto self = shared_from_this();
   ping_timer_ = ring_.submit(dojio::Timer{std::chrono::seconds{30}},
-                             [self](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+                             [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
                                if (!result) {
                                  return; // cancelled by close()
                                }
-                               self->ping_timer_ = dojio::k_invalid_operation_id;
-                               self->ping_tick();
+                               if (!*alive) {
+                                 return;
+                               }
+                               ping_timer_ = dojio::k_invalid_operation_id;
+                               ping_tick();
                              });
 }
 
@@ -625,6 +644,7 @@ void DerpRelayClient::close_impl(bool notify) {
     return;
   }
   phase_ = Phase::Closed;
+  *alive_ = false;
   if (ping_timer_ != dojio::k_invalid_operation_id) {
     ring_.cancel(ping_timer_);
     ping_timer_ = dojio::k_invalid_operation_id;

@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/operations.hpp>
 #include <dojio/ring_engine.hpp>
 #include <dojio/timer.hpp>
@@ -68,8 +69,8 @@ struct Run {
 
 /// Repeatedly polls `cond` on the ring until it holds or the deadline passes,
 /// then calls `next` (or fails the run).
-void wait_until(Run& run, std::function<bool()> cond, std::function<void()> next,
-                std::chrono::steady_clock::time_point deadline) {
+template <typename Cond, typename Next>
+void wait_until(Run& run, Cond cond, Next next, std::chrono::steady_clock::time_point deadline) {
   if (run.done) {
     return;
   }
@@ -81,10 +82,14 @@ void wait_until(Run& run, std::function<bool()> cond, std::function<void()> next
     run.fail(*run.ring, "wait_until timed out");
     return;
   }
-  run.ring->submit(dojio::Timer{k_poll_interval}, [&run, cond = std::move(cond), next = std::move(next), deadline](
-                                                      dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) mutable {
-    wait_until(run, std::move(cond), std::move(next), deadline);
-  });
+  // Value captures only (pointer to the run + moved functors), per
+  // DOJIO_USAGE_GUIDELINE.md rules #1/#4: no reference captures, no
+  // std::function type erasure in the dojio callback.
+  run.ring->submit(dojio::Timer{k_poll_interval},
+                   [run = &run, cond = std::move(cond), next = std::move(next),
+                    deadline](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) mutable {
+                     wait_until(*run, std::move(cond), std::move(next), deadline);
+                   });
 }
 
 /// Pumps the ring until no operation is pending (or the cap elapses). Only call
@@ -102,9 +107,9 @@ void drain_engine(dojio::RingEngine& engine, std::chrono::milliseconds cap = std
 
 void run_engine(dojio::RingEngine& engine, Run& run, std::chrono::seconds budget = std::chrono::seconds{15}) {
   run.budget_timer =
-      engine.submit(dojio::Timer{budget}, [&run](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
-        if (!run.done) {
-          run.fail(r, "test budget exhausted");
+      engine.submit(dojio::Timer{budget}, [run = &run](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
+        if (!run->done) {
+          run->fail(r, "test budget exhausted");
         }
       });
   const auto deadline = std::chrono::steady_clock::now() + budget + std::chrono::seconds{2};
@@ -284,6 +289,61 @@ TEST_CASE("two magicsock instances hole-punch over real UDP and data flows direc
   drain_engine(*engine);
 }
 
+/// State of the mock STUN server: the ring, the bound socket and the pending
+/// recv op. Kept in a dojio::SharedValue captured by value by the recv loop
+/// (DOJIO_USAGE_GUIDELINE.md rules #1/#2).
+struct StunServerState {
+  dojio::RingEngine* engine = nullptr;
+  dojio::FileDescriptor fd;
+  dojio::OperationId recv_op{};
+};
+
+/// One iteration of the mock STUN responder: recv a binding request, answer
+/// with XOR-MAPPED-ADDRESS, resubmit. The completion resubmits through this
+/// free function directly (no std::function self-reference, rule #4).
+void stun_recv_loop(dojio::SharedValue<StunServerState> state) {
+  state->recv_op = state->engine->submit(
+      dojio::recv_from(state->fd, std::vector<std::uint8_t>(2048)),
+      [state](dojio::RingEngine&, dojio::Result<dojio::RecvFromResult<std::vector<std::uint8_t>>> result) mutable {
+        if (!result || result->size < 20U) {
+          if (result) {
+            stun_recv_loop(state);
+          }
+          return;
+        }
+        const auto packet =
+            std::span<const std::uint8_t>(result->buffer.data(), static_cast<std::size_t>(result->size));
+        // build a binding response with XOR-MAPPED-ADDRESS
+        std::vector<std::uint8_t> response(20U + 12U, 0U);
+        response[0] = 0x01;
+        response[1] = 0x01;
+        response[2] = 0x00;
+        response[3] = 12;
+        response[4] = 0x21;
+        response[5] = 0x12;
+        response[6] = 0xA4;
+        response[7] = 0x42;
+        std::memcpy(response.data() + 8, packet.data() + 8, 12);
+        response[20] = 0x00;
+        response[21] = 0x20;
+        response[22] = 0x00;
+        response[23] = 8;
+        response[25] = 0x01; // IPv4
+        const auto peer4 = std::get<dojio::Ipv4Endpoint>(result->peer);
+        const std::uint16_t xport = static_cast<std::uint16_t>(peer4.port ^ 0x2112U);
+        const std::uint32_t xaddr = peer4.address ^ 0x2112A442U;
+        response[26] = static_cast<std::uint8_t>((xport >> 8U) & 0xFFU);
+        response[27] = static_cast<std::uint8_t>(xport & 0xFFU);
+        response[28] = static_cast<std::uint8_t>((xaddr >> 24U) & 0xFFU);
+        response[29] = static_cast<std::uint8_t>((xaddr >> 16U) & 0xFFU);
+        response[30] = static_cast<std::uint8_t>((xaddr >> 8U) & 0xFFU);
+        response[31] = static_cast<std::uint8_t>(xaddr & 0xFFU);
+        state->engine->submit(dojio::send_to(state->fd, std::move(response), result->peer),
+                              [](dojio::RingEngine&, dojio::Result<dojio::SendToResult<std::vector<std::uint8_t>>>) {});
+        stun_recv_loop(state);
+      });
+}
+
 TEST_CASE("magicsock discovers its reflexive address via a mock STUN server") {
   auto engine_result = dojio::RingEngine::create();
   REQUIRE(engine_result.has_value());
@@ -306,51 +366,13 @@ TEST_CASE("magicsock discovers its reflexive address via a mock STUN server") {
   REQUIRE(::getsockname(stun_fd.value(), reinterpret_cast<sockaddr*>(&addr), &len) == 0);
   const auto stun_port = static_cast<std::uint16_t>(ntohs(addr.sin_port));
 
-  dojio::OperationId stun_recv_op{};
-  std::function<void()> stun_loop = [&] {
-    stun_recv_op = engine->submit(
-        dojio::recv_from(stun_fd, std::vector<std::uint8_t>(2048)),
-        [&, stun_loop](dojio::RingEngine&,
-                       dojio::Result<dojio::RecvFromResult<std::vector<std::uint8_t>>> result) mutable {
-          if (!result || result->size < 20U) {
-            if (result) {
-              stun_loop();
-            }
-            return;
-          }
-          const auto packet =
-              std::span<const std::uint8_t>(result->buffer.data(), static_cast<std::size_t>(result->size));
-          // build a binding response with XOR-MAPPED-ADDRESS
-          std::vector<std::uint8_t> response(20U + 12U, 0U);
-          response[0] = 0x01;
-          response[1] = 0x01;
-          response[2] = 0x00;
-          response[3] = 12;
-          response[4] = 0x21;
-          response[5] = 0x12;
-          response[6] = 0xA4;
-          response[7] = 0x42;
-          std::memcpy(response.data() + 8, packet.data() + 8, 12);
-          response[20] = 0x00;
-          response[21] = 0x20;
-          response[22] = 0x00;
-          response[23] = 8;
-          response[25] = 0x01; // IPv4
-          const auto peer4 = std::get<dojio::Ipv4Endpoint>(result->peer);
-          const std::uint16_t xport = static_cast<std::uint16_t>(peer4.port ^ 0x2112U);
-          const std::uint32_t xaddr = peer4.address ^ 0x2112A442U;
-          response[26] = static_cast<std::uint8_t>((xport >> 8U) & 0xFFU);
-          response[27] = static_cast<std::uint8_t>(xport & 0xFFU);
-          response[28] = static_cast<std::uint8_t>((xaddr >> 24U) & 0xFFU);
-          response[29] = static_cast<std::uint8_t>((xaddr >> 16U) & 0xFFU);
-          response[30] = static_cast<std::uint8_t>((xaddr >> 8U) & 0xFFU);
-          response[31] = static_cast<std::uint8_t>(xaddr & 0xFFU);
-          engine->submit(dojio::send_to(stun_fd, std::move(response), result->peer),
-                         [](dojio::RingEngine&, dojio::Result<dojio::SendToResult<std::vector<std::uint8_t>>>) {});
-          stun_loop();
-        });
-  };
-  stun_loop();
+  // The STUN responder loop resubmits through the free function stun_recv_loop
+  // directly (no std::function self-reference, per DOJIO_USAGE_GUIDELINE.md
+  // rule #4); its state travels in a SharedValue captured by value (rules #1/#2).
+  auto stun_state = dojio::SharedValue<StunServerState>::make(std::pmr::new_delete_resource());
+  stun_state->engine = engine.get();
+  stun_state->fd = stun_fd;
+  stun_recv_loop(stun_state);
 
   MagicsockOptions options = test_options();
   options.stun_servers = {dojio::Ipv4Endpoint::loopback(stun_port)};
@@ -381,8 +403,8 @@ TEST_CASE("magicsock discovers its reflexive address via a mock STUN server") {
   REQUIRE(run.done);
   CHECK(!run.failed);
   ms->close();
-  if (stun_recv_op != dojio::k_invalid_operation_id) {
-    engine->cancel(stun_recv_op);
+  if (stun_state->recv_op != dojio::k_invalid_operation_id) {
+    engine->cancel(stun_state->recv_op);
   }
   ::close(stun_fd.value());
   drain_engine(*engine);
@@ -617,16 +639,16 @@ TEST_CASE("e2e: hole punching carries the TCP overlay without any DERP fallback"
 namespace {
 
 /// Runs `next` on the ring after `delay` (unless the run already finished).
-void after_delay(Run& run, std::chrono::nanoseconds delay, std::function<void()> next) {
+template <typename Next> void after_delay(Run& run, std::chrono::nanoseconds delay, Next next) {
   if (run.done) {
     return;
   }
-  run.ring->submit(dojio::Timer{delay},
-                   [&run, next = std::move(next)](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) mutable {
-                     if (!run.done) {
-                       next();
-                     }
-                   });
+  run.ring->submit(dojio::Timer{delay}, [run = &run, next = std::move(next)](
+                                            dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) mutable {
+    if (!run->done) {
+      next();
+    }
+  });
 }
 
 /// A Ping from a peer whose own probe window already expired must still punch

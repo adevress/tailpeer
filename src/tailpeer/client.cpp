@@ -7,6 +7,7 @@
 #include <random>
 #include <utility>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/timer.hpp>
 #include <fmt/format.h>
 
@@ -47,10 +48,27 @@ RelayNode relay_node_for(const DerpNode& node) {
 
 } // namespace
 
+/// State shared (via dojio::SharedValue, per misc/DOJIO_USAGE_GUIDELINE.md
+/// rules #1/#2: value captures only, never references or std::shared_ptr) by
+/// the drain_tcp polling loop across its dojio::Timer submissions.
+struct ClientDrainState {
+  ClientImpl* self = nullptr;
+  std::chrono::steady_clock::time_point deadline{};
+  std::function<void(dojio::RingEngine&, Result<void>)> callback;
+  dojio::SharedValue<bool> alive;
+};
+
+/// One drain_tcp poll iteration; resubmits itself through a direct lambda.
+void drain_tcp_tick(dojio::SharedValue<ClientDrainState> state);
+
 class ClientImpl {
 public:
+  friend void drain_tcp_tick(dojio::SharedValue<ClientDrainState> state);
+
   ClientImpl(dojio::RingEngine& ring, ClientOptions options, std::pmr::memory_resource* resource)
-      : ring_(ring), resource_(resource), options_(std::move(options)), region_(resource), waiters_(resource) {}
+      : ring_(ring), resource_(resource), options_(std::move(options)), region_(resource), waiters_(resource) {
+    alive_ = dojio::SharedValue<bool>::make(resource, true);
+  }
 
   ~ClientImpl() { close(); }
 
@@ -745,29 +763,8 @@ public:
       return;
     }
     auto deadline = std::chrono::steady_clock::now() + timeout;
-    auto tick = std::make_shared<std::function<void()>>();
-    auto alive = alive_;
-    *tick = [this, deadline, callback, tick, alive]() {
-      if (!*alive) {
-        return;
-      }
-      if (!session_ || session_->active_streams() == 0) {
-        callback(ring_, Result<void>{});
-        return;
-      }
-      if (std::chrono::steady_clock::now() >= deadline) {
-        callback(ring_, tl::unexpected(make_error(ErrorOpcode::Timeout, "drain_tcp timed out")));
-        return;
-      }
-      ring_.submit(dojio::Timer{std::chrono::milliseconds{10}},
-                   [tick](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
-                     if (!result) {
-                       return; // cancelled
-                     }
-                     (*tick)();
-                   });
-    };
-    (*tick)();
+    auto state = dojio::SharedValue<ClientDrainState>::make(resource_, this, deadline, std::move(callback), alive_);
+    drain_tcp_tick(state);
   }
 
   [[nodiscard]] NodePublic public_key() const noexcept { return key_.public_key(); }
@@ -832,16 +829,44 @@ private:
   dojio::OperationId meow_timer_{};
   dojio::OperationId reconnect_timer_{};
   bool closed_ = false;
-  /// Shared "still alive" flag captured by callbacks. Only ever read/written on
-  /// the RingEngine thread (a Client is not thread-safe), so a plain bool behind
-  /// a shared_ptr is enough to detect destruction from inside a callback.
-  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+  /// Shared "still alive" flag captured by the dojio callbacks. Only ever
+  /// read/written on the RingEngine thread (a Client is not thread-safe); held
+  /// in a dojio::SharedValue (never a std::shared_ptr) per
+  /// misc/DOJIO_USAGE_GUIDELINE.md rule #2, so a callback firing after teardown
+  /// can detect destruction without touching `this`.
+  dojio::SharedValue<bool> alive_;
   PmrVector<std::function<void(Result<void>)>> waiters_;
   PingCallback ping_callback_;
   std::chrono::steady_clock::time_point ping_start_{};
   dojio::OperationId ping_timer_ = dojio::k_invalid_operation_id;
   dojio::OperationId setup_timer_{};
 };
+
+/// One drain_tcp poll iteration. The dojio::Timer completion resubmits through
+/// this free function directly (no std::function self-reference), per
+/// DOJIO_USAGE_GUIDELINE.md rules #1/#4; the loop state travels in a
+/// SharedValue captured by value, per rule #2.
+void drain_tcp_tick(dojio::SharedValue<ClientDrainState> state) {
+  auto& s = *state;
+  if (!*s.alive) {
+    return;
+  }
+  if (!s.self->session_ || s.self->session_->active_streams() == 0) {
+    s.callback(s.self->ring_, Result<void>{});
+    return;
+  }
+  if (std::chrono::steady_clock::now() >= s.deadline) {
+    s.callback(s.self->ring_, tl::unexpected(make_error(ErrorOpcode::Timeout, "drain_tcp timed out")));
+    return;
+  }
+  s.self->ring_.submit(dojio::Timer{std::chrono::milliseconds{10}},
+                       [state](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+                         if (!result) {
+                           return; // cancelled
+                         }
+                         drain_tcp_tick(state);
+                       });
+}
 
 } // namespace detail
 

@@ -1,7 +1,18 @@
-# Tailpeer engineering notes
+## Code style instructions
+- Follow `misc/CODE_GUIDELINES.md`
 
-- Follow the Dojio C++20/MISRA style in `misc/CODE_GUIDELINES.md`.
-- Public headers live under `include/tailpeer/`; implementation details stay in `src/tailpeer/`.
-- Use `tl::expected` / `tailpeer::Result<T>` for fallible operations.
-- Never block the `dojio::RingEngine` thread; use `dojio` operations and timers.
-- Keep protocol codecs byte-exact with `base/tailcat/` and add a regression test for every wire change.
+
+## Dependency resolution
+
+- Read @misc/PACKAGING_GUIDELINES.md for dependency resolution
+
+## Test instructions
+ - Run `ctest -V`
+
+## Formatting instructions
+- Run `task format`
+
+## Usage instructions
+ - If you are using Dojio API in an other project, respect the rules defined in @misc/DOJIO_USAGE_GUIDELINE.md
+
+

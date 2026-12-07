@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/operations.hpp>
 #include <fmt/format.h>
 
@@ -88,10 +89,10 @@ DerpRegion address_region(const DerpRegion& region, std::pmr::memory_resource* r
 /// with XOR-MAPPED-ADDRESS = the observed source. Runs entirely on the ring.
 /// It backs the `tailpeer tool stun` diagnostic and local test fixtures; tunnel
 /// servers use the STUN endpoints advertised by their DERP region.
-class StunResponder : public std::enable_shared_from_this<StunResponder> {
+class StunResponder {
 public:
   StunResponder(dojio::RingEngine& ring, std::pmr::memory_resource* resource)
-      : ring_(ring), resource_(resource), recv_buf_(resource) {}
+      : ring_(ring), resource_(resource), recv_buf_(resource), alive_(dojio::SharedValue<bool>::make(resource, true)) {}
 
   ~StunResponder() { close(); }
 
@@ -128,6 +129,7 @@ public:
       return;
     }
     closed_ = true;
+    *alive_ = false;
     if (recv_op_ != dojio::k_invalid_operation_id) {
       ring_.cancel(recv_op_);
       recv_op_ = dojio::k_invalid_operation_id;
@@ -147,27 +149,27 @@ private:
     }
     recv_op_ = ring_.submit(
         dojio::recv_from(fd_, std::move(recv_buf_)),
-        [self = shared_from_this()](dojio::RingEngine&,
-                                    dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
-          if (self->closed_) {
+        [this, alive = alive_](dojio::RingEngine&,
+                               dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
+          if (closed_ || !*alive) {
             return;
           }
           if (!result) {
-            self->recv_buf_ = PmrVector<std::uint8_t>(2048U, self->resource_);
-            self->recv_loop();
+            recv_buf_ = PmrVector<std::uint8_t>(2048U, resource_);
+            recv_loop();
             return;
           }
           const auto count = static_cast<std::size_t>(result->size);
           const auto packet = std::span<const std::uint8_t>(result->buffer.data(), count);
           if (count >= 20U && read_be16(packet, 0) == k_stun_binding_request &&
               read_be32(packet, 4) == k_stun_magic_cookie) {
-            auto response = encode_stun_binding_response(packet, result->peer, self->resource_);
-            self->ring_.submit(dojio::send_to(self->fd_, std::move(response), result->peer),
-                               [](dojio::RingEngine&, dojio::Result<dojio::SendToResult<PmrVector<std::uint8_t>>>) {});
+            auto response = encode_stun_binding_response(packet, result->peer, resource_);
+            ring_.submit(dojio::send_to(fd_, std::move(response), result->peer),
+                         [](dojio::RingEngine&, dojio::Result<dojio::SendToResult<PmrVector<std::uint8_t>>>) {});
           }
-          self->recv_buf_ = std::move(result->buffer);
-          self->recv_buf_.resize(2048U);
-          self->recv_loop();
+          recv_buf_ = std::move(result->buffer);
+          recv_buf_.resize(2048U);
+          recv_loop();
         });
   }
 
@@ -178,12 +180,30 @@ private:
   dojio::OperationId recv_op_{};
   std::uint16_t port_ = 0;
   bool closed_ = false;
+  dojio::SharedValue<bool> alive_;
 };
+
+/// State shared (via dojio::SharedValue, per misc/DOJIO_USAGE_GUIDELINE.md
+/// rules #1/#2: value captures only, never references or std::shared_ptr) by
+/// the drain_tcp polling loop across its dojio::Timer submissions.
+struct ServerDrainState {
+  ServerImpl* self = nullptr;
+  std::chrono::steady_clock::time_point deadline{};
+  std::function<void(dojio::RingEngine&, Result<void>)> callback;
+  dojio::SharedValue<bool> alive;
+};
+
+/// One drain_tcp poll iteration; resubmits itself through a direct lambda.
+void drain_tcp_tick(dojio::SharedValue<ServerDrainState> state);
 
 class ServerImpl {
 public:
+  friend void drain_tcp_tick(dojio::SharedValue<ServerDrainState> state);
+
   ServerImpl(dojio::RingEngine& ring, ServerOptions options, std::pmr::memory_resource* resource)
-      : ring_(ring), resource_(resource), options_(std::move(options)), listeners_(resource), sessions_(resource) {}
+      : ring_(ring), resource_(resource), options_(std::move(options)), listeners_(resource), sessions_(resource) {
+    alive_ = dojio::SharedValue<bool>::make(resource, true);
+  }
 
   ~ServerImpl() { close(); }
 
@@ -239,25 +259,27 @@ public:
   }
 
   Result<Listener> listen_tcp(std::uint16_t port) {
-    auto listener = std::make_shared<TunnelListener>(ring_, port, resource_);
+    auto listener = dojio::SharedValue<TunnelListener>::make(resource_, ring_, port, resource_);
     listener->set_close_handler([this, port]() { listeners_.erase(port); });
     listeners_[port] = listener;
     log(LogLevel::Debug, "server: listening on tunnel TCP port {}", port);
     for (auto& [key, session] : sessions_) {
       session->register_listener(port, listener);
     }
-    return Listener{listener};
+    auto handle = listener; // SharedValue copy shares the listener
+    return Listener{std::move(handle)};
   }
 
   Result<Listener> listen_udp(std::uint16_t port) {
-    auto listener = std::make_shared<TunnelListener>(ring_, port, resource_);
+    auto listener = dojio::SharedValue<TunnelListener>::make(resource_, ring_, port, resource_);
     listener->set_close_handler([this, port]() { listeners_.erase(port); });
     listeners_[port] = listener;
     log(LogLevel::Debug, "server: listening on tunnel UDP port {}", port);
     for (auto& [key, session] : sessions_) {
       session->register_listener(port, listener);
     }
-    return Listener{listener};
+    auto handle = listener; // SharedValue copy shares the listener
+    return Listener{std::move(handle)};
   }
 
   bool disconnect_client(const NodePublic& client_key) {
@@ -279,29 +301,8 @@ public:
       return;
     }
     auto deadline = std::chrono::steady_clock::now() + timeout;
-    auto tick = std::make_shared<std::function<void()>>();
-    auto alive = alive_;
-    *tick = [this, deadline, callback, tick, alive]() {
-      if (!*alive) {
-        return;
-      }
-      if (active_streams() == 0) {
-        callback(ring_, Result<void>{});
-        return;
-      }
-      if (std::chrono::steady_clock::now() >= deadline) {
-        callback(ring_, tl::unexpected(make_error(ErrorOpcode::Timeout, "drain_tcp timed out")));
-        return;
-      }
-      ring_.submit(dojio::Timer{std::chrono::milliseconds{10}},
-                   [tick](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
-                     if (!result) {
-                       return; // cancelled
-                     }
-                     (*tick)();
-                   });
-    };
-    (*tick)();
+    auto state = dojio::SharedValue<ServerDrainState>::make(resource_, this, deadline, std::move(callback), alive_);
+    drain_tcp_tick(state);
   }
 
   [[nodiscard]] Addr tailcat_addr() const { return addr_; }
@@ -330,7 +331,7 @@ public:
     for (auto& session : sessions) {
       session->close();
     }
-    PmrVector<std::shared_ptr<TunnelListener>> listeners(resource_);
+    PmrVector<dojio::SharedValue<TunnelListener>> listeners(resource_);
     listeners.reserve(listeners_.size());
     for (auto& [port, listener] : listeners_) {
       listeners.push_back(listener);
@@ -579,21 +580,27 @@ private:
   void arm_relay_connect_timeout(const std::shared_ptr<DerpRelayClient>& relay) {
     cancel_relay_connect_timeout();
     auto alive = alive_;
-    relay_connect_timer_ =
-        ring_.submit(dojio::Timer{std::chrono::seconds{10}},
-                     [this, alive, relay](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
-                       if (!result) {
-                         return; // cancelled: the attempt completed or was superseded
-                       }
-                       relay_connect_timer_ = dojio::k_invalid_operation_id;
-                       if (!*alive || closed_ || pending_relay_ != relay) {
-                         return;
-                       }
-                       log(LogLevel::Warn, "server: DERP relay connect timed out; trying the next node");
-                       pending_relay_.reset();
-                       relay->close();
-                       try_next_relay();
-                     });
+    // The timer callback captures the relay by raw pointer plus its SharedValue
+    // liveness flag (never a std::shared_ptr), per DOJIO_USAGE_GUIDELINE.md
+    // rules #1/#2; pending_relay_ keeps the object alive until the timer is
+    // cancelled or fires.
+    DerpRelayClient* relay_ptr = relay.get();
+    auto relay_alive = relay->alive_flag();
+    relay_connect_timer_ = ring_.submit(
+        dojio::Timer{std::chrono::seconds{10}},
+        [this, alive, relay_ptr, relay_alive](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+          if (!result) {
+            return; // cancelled: the attempt completed or was superseded
+          }
+          relay_connect_timer_ = dojio::k_invalid_operation_id;
+          if (!*alive || closed_ || !*relay_alive || pending_relay_.get() != relay_ptr) {
+            return;
+          }
+          log(LogLevel::Warn, "server: DERP relay connect timed out; trying the next node");
+          relay_ptr->close();
+          pending_relay_.reset();
+          try_next_relay();
+        });
   }
 
   void cancel_relay_connect_timeout() {
@@ -801,14 +808,14 @@ private:
   bool closed_ = false;
   bool started_ = false;
   bool start_notified_ = false;
-  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+  dojio::SharedValue<bool> alive_;
   std::function<void(dojio::RingEngine&, Result<Addr>)> start_callback_;
   std::function<bool(const NodePublic&)> allow_client_;
   std::function<void(dojio::RingEngine&, std::uint16_t, TcpStream)> on_tcp_;
   std::function<void(dojio::RingEngine&, std::uint16_t, UdpFlow)> on_udp_;
   std::function<void(dojio::RingEngine&, IpEndpoint, TcpStream)> on_tcp_forward_;
   std::function<void(dojio::RingEngine&, IpEndpoint, UdpFlow)> on_udp_forward_;
-  PmrMap<std::uint16_t, std::shared_ptr<TunnelListener>> listeners_;
+  PmrMap<std::uint16_t, dojio::SharedValue<TunnelListener>> listeners_;
   PmrMap<NodePublic, std::shared_ptr<TunnelSession>> sessions_;
   std::shared_ptr<DerpRelayClient> relay_;
   std::shared_ptr<DerpRelayClient> pending_relay_;
@@ -817,6 +824,32 @@ private:
   std::uint32_t reconnect_attempt_ = 0;
   MagicsockPtr magicsock_;
 };
+
+/// One drain_tcp poll iteration. The dojio::Timer completion resubmits through
+/// this free function directly (no std::function self-reference), per
+/// DOJIO_USAGE_GUIDELINE.md rules #1/#4; the loop state travels in a
+/// SharedValue captured by value, per rule #2.
+void drain_tcp_tick(dojio::SharedValue<ServerDrainState> state) {
+  auto& s = *state;
+  if (!*s.alive) {
+    return;
+  }
+  if (s.self->active_streams() == 0) {
+    s.callback(s.self->ring_, Result<void>{});
+    return;
+  }
+  if (std::chrono::steady_clock::now() >= s.deadline) {
+    s.callback(s.self->ring_, tl::unexpected(make_error(ErrorOpcode::Timeout, "drain_tcp timed out")));
+    return;
+  }
+  s.self->ring_.submit(dojio::Timer{std::chrono::milliseconds{10}},
+                       [state](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+                         if (!result) {
+                           return; // cancelled
+                         }
+                         drain_tcp_tick(state);
+                       });
+}
 
 } // namespace detail
 

@@ -20,6 +20,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/operations.hpp>
 #include <dojio/socket.hpp>
@@ -80,14 +81,19 @@ std::vector<dojio::Ipv4Endpoint> stun_endpoints_for(const DerpRegion& region) {
   return endpoints;
 }
 
-class SelectState : public std::enable_shared_from_this<SelectState> {
+class SelectState {
 public:
   SelectState(dojio::RingEngine& ring, DerpMap map, std::int64_t requested_region_id, RegionCallback callback,
               std::pmr::memory_resource* resource)
       : ring_(ring), map_(std::move(map)), requested_region_id_(requested_region_id), callback_(std::move(callback)),
         resource_(resource), recv_buffer_(resource) {}
 
-  void start() {
+  /// The state is owned by a dojio::SharedValue (never a std::shared_ptr, per
+  /// misc/DOJIO_USAGE_GUIDELINE.md rule #2); the dojio completion callbacks below
+  /// capture a copy of it by value, which keeps the state alive while operations
+  /// are in flight.
+  void start(dojio::SharedValue<SelectState> self) {
+    self_ = std::move(self);
     if (done_) {
       return;
     }
@@ -149,9 +155,8 @@ public:
       return;
     }
 
-    auto self = shared_from_this();
     timer_ = ring_.submit(dojio::Timer{k_region_probe_timeout},
-                          [self](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { self->choose(); });
+                          [self = self_](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { self->choose(); });
     recv_loop();
   }
 
@@ -161,10 +166,9 @@ private:
       return;
     }
     recv_buffer_.resize(2048U);
-    auto self = shared_from_this();
     recv_op_ = ring_.submit(
         dojio::recv_from(fd_, std::move(recv_buffer_), 0),
-        [self](dojio::RingEngine&, dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
+        [self = self_](dojio::RingEngine&, dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
           if (self->done_) {
             return;
           }
@@ -288,6 +292,7 @@ private:
   dojio::OperationId recv_op_{};
   std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
   bool done_ = false;
+  dojio::SharedValue<SelectState> self_;
 };
 
 } // namespace
@@ -315,8 +320,9 @@ void shuffle_region_nodes(DerpRegion& region) {
 
 void select_region(dojio::RingEngine& ring, DerpMap map, std::int64_t requested_region_id, RegionCallback callback,
                    std::pmr::memory_resource* resource) {
-  auto state = std::make_shared<SelectState>(ring, std::move(map), requested_region_id, std::move(callback), resource);
-  state->start();
+  auto state = dojio::SharedValue<SelectState>::make(resource, ring, std::move(map), requested_region_id,
+                                                     std::move(callback), resource);
+  state->start(state);
 }
 
 } // namespace tailpeer::detail

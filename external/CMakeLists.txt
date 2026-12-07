@@ -28,7 +28,7 @@ if(TAILPEER_DOJIO_SOURCE_DIR AND EXISTS "${TAILPEER_DOJIO_SOURCE_DIR}/CMakeLists
 else()
   FetchContent_Declare(dojio
     GIT_REPOSITORY https://github.com/radiostreams/dojio.git
-    GIT_TAG main
+    GIT_TAG cbf4af2a45a36a8b5e6c9bef021bc1eaf8c171e6 # main, send_to/recv_from addons merged (PR #19)
     GIT_SHALLOW TRUE)
   FetchContent_MakeAvailable(dojio)
 endif()

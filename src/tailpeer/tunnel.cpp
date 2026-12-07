@@ -166,7 +166,7 @@ Result<TunnelFrame> decode_tunnel_frame(std::span<const std::uint8_t> bytes, std
 AsyncConnection::AsyncConnection(dojio::RingEngine& ring, dojio::FileDescriptor fd, FrameHandler on_frame,
                                  CloseHandler on_close, std::pmr::memory_resource* resource)
     : ring_(ring), fd_(fd), resource_(resource), on_frame_(std::move(on_frame)), on_close_(std::move(on_close)),
-      parser_(resource), write_queue_(resource) {}
+      parser_(resource), write_queue_(resource), alive_(dojio::SharedValue<bool>::make(resource, true)) {}
 
 AsyncConnection::~AsyncConnection() = default;
 
@@ -179,37 +179,37 @@ void AsyncConnection::read_loop() {
   // std::uint8_t satisfies dojio::BufferLike, so the recv buffer feeds the
   // parser directly without a std::byte conversion.
   auto buffer = PmrVector<std::uint8_t>(64U * 1024U, resource_);
-  ring_.submit(dojio::recv(fd_, std::move(buffer)),
-               [self = shared_from_this()](dojio::RingEngine&,
-                                           dojio::Result<dojio::RecvResult<PmrVector<std::uint8_t>>> result) {
-                 if (self->closed_) {
-                   return;
-                 }
-                 if (!result) {
-                   self->fail();
-                   return;
-                 }
-                 if (result->size == 0) {
-                   self->close();
-                   return;
-                 }
-                 const auto count = static_cast<std::size_t>(result->size);
-                 const auto span = std::span<const std::uint8_t>(result->buffer.data(), count);
-                 auto frames = self->parser_.feed(span);
-                 if (!frames) {
-                   self->fail();
-                   return;
-                 }
-                 for (auto& frame : *frames) {
-                   if (self->closed_) {
-                     return;
-                   }
-                   self->on_frame_(self, std::move(frame));
-                 }
-                 if (!self->closed_) {
-                   self->read_loop();
-                 }
-               });
+  ring_.submit(
+      dojio::recv(fd_, std::move(buffer)),
+      [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::RecvResult<PmrVector<std::uint8_t>>> result) {
+        if (closed_ || !*alive) {
+          return;
+        }
+        if (!result) {
+          fail();
+          return;
+        }
+        if (result->size == 0) {
+          close();
+          return;
+        }
+        const auto count = static_cast<std::size_t>(result->size);
+        const auto span = std::span<const std::uint8_t>(result->buffer.data(), count);
+        auto frames = parser_.feed(span);
+        if (!frames) {
+          fail();
+          return;
+        }
+        for (auto& frame : *frames) {
+          if (closed_) {
+            return;
+          }
+          on_frame_(shared_from_this(), std::move(frame));
+        }
+        if (!closed_) {
+          read_loop();
+        }
+      });
 }
 
 void AsyncConnection::send_frame(DerpFrameType type, PmrVector<std::uint8_t> payload) {
@@ -232,30 +232,29 @@ void AsyncConnection::write_loop() {
   // std::byte copy, no extra allocation.
   auto bytes = std::move(write_queue_.front());
   write_queue_.pop_front();
-  ring_.submit(dojio::send(fd_, std::move(bytes)),
-               [self = shared_from_this()](dojio::RingEngine&,
-                                           dojio::Result<dojio::SendResult<PmrVector<std::uint8_t>>> result) {
-                 if (self->closed_) {
-                   return;
-                 }
-                 if (!result) {
-                   self->fail();
-                   return;
-                 }
-                 const auto sent = static_cast<std::size_t>(result->size);
-                 if (sent < result->buffer.size()) {
-                   // Partial write: drop the sent prefix in place (memmove, no
-                   // allocation) and requeue the remainder.
-                   result->buffer.erase(result->buffer.begin(),
-                                        result->buffer.begin() + static_cast<std::ptrdiff_t>(sent));
-                   self->write_queue_.push_front(std::move(result->buffer));
-                 }
-                 if (!self->write_queue_.empty()) {
-                   self->write_loop();
-                 } else {
-                   self->writing_ = false;
-                 }
-               });
+  ring_.submit(
+      dojio::send(fd_, std::move(bytes)),
+      [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::SendResult<PmrVector<std::uint8_t>>> result) {
+        if (closed_ || !*alive) {
+          return;
+        }
+        if (!result) {
+          fail();
+          return;
+        }
+        const auto sent = static_cast<std::size_t>(result->size);
+        if (sent < result->buffer.size()) {
+          // Partial write: drop the sent prefix in place (memmove, no
+          // allocation) and requeue the remainder.
+          result->buffer.erase(result->buffer.begin(), result->buffer.begin() + static_cast<std::ptrdiff_t>(sent));
+          write_queue_.push_front(std::move(result->buffer));
+        }
+        if (!write_queue_.empty()) {
+          write_loop();
+        } else {
+          writing_ = false;
+        }
+      });
 }
 
 void AsyncConnection::close() {
@@ -263,6 +262,7 @@ void AsyncConnection::close() {
     return;
   }
   closed_ = true;
+  *alive_ = false;
   if (fd_) {
     ::close(fd_.value());
   }
@@ -281,17 +281,24 @@ DerpConnection::DerpConnection(dojio::RingEngine& ring, std::shared_ptr<AsyncCon
                                NodePrivate local_key, NodePublic expected_remote, PresharedKey psk,
                                std::pmr::memory_resource* resource)
     : ring_(ring), resource_(resource), connection_(std::move(connection)), is_server_(is_server),
-      local_key_(local_key), expected_remote_(expected_remote), psk_(psk), remote_key_(expected_remote) {}
+      local_key_(local_key), expected_remote_(expected_remote), psk_(psk), remote_key_(expected_remote),
+      alive_(dojio::SharedValue<bool>::make(resource, true)) {}
 
 DerpConnection::~DerpConnection() = default;
 
 void DerpConnection::start() {
-  connection_->on_frame_ = [self = shared_from_this()](std::shared_ptr<AsyncConnection>, DerpFrame frame) {
-    self->handle_frame(std::move(frame));
+  connection_->on_frame_ = [this, alive = alive_](std::shared_ptr<AsyncConnection>, DerpFrame frame) {
+    if (!*alive) {
+      return;
+    }
+    handle_frame(std::move(frame));
   };
-  connection_->on_close_ = [self = shared_from_this()](std::shared_ptr<AsyncConnection>) {
-    if (self->on_close_) {
-      self->on_close_(self);
+  connection_->on_close_ = [this, alive = alive_](std::shared_ptr<AsyncConnection>) {
+    if (!*alive) {
+      return;
+    }
+    if (on_close_) {
+      on_close_(shared_from_this());
     }
   };
   log(LogLevel::Debug, "derp: {} connection starting, sending ServerKey handshake",
@@ -472,6 +479,7 @@ void DerpConnection::send_ping(std::array<std::uint8_t, 8> payload) {
 }
 
 void DerpConnection::close() {
+  *alive_ = false;
   if (connection_) {
     connection_->close();
   }
@@ -490,7 +498,7 @@ TunnelSession::TunnelSession(dojio::RingEngine& ring, std::shared_ptr<PacketTran
                              NodePublic remote_key, PresharedKey psk, std::pmr::memory_resource* resource)
     : ring_(ring), resource_(resource), transport_(std::move(transport)), local_key_(local_key),
       remote_key_(remote_key), psk_(psk), send_epoch_(random_epoch()), streams_(resource), flows_(resource),
-      listeners_(resource) {}
+      listeners_(resource), alive_(dojio::SharedValue<bool>::make(resource, true)) {}
 
 TunnelSession::~TunnelSession() = default;
 
@@ -502,7 +510,7 @@ void TunnelSession::set_handlers(TcpHandler on_tcp, UdpHandler on_udp, TcpForwar
   on_udp_forward_ = std::move(on_udp_forward);
 }
 
-void TunnelSession::register_listener(std::uint16_t port, std::shared_ptr<TunnelListener> listener) {
+void TunnelSession::register_listener(std::uint16_t port, dojio::SharedValue<TunnelListener> listener) {
   listeners_[port] = std::move(listener);
 }
 
@@ -522,8 +530,9 @@ Result<TcpStream> TunnelSession::open_tcp(std::uint16_t port) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "tunnel session closed"));
   }
   const std::uint32_t id = next_id();
-  auto stream = std::make_shared<TunnelStream>(ring_, shared_from_this(), id, tc_addr_for_key(local_key_, port),
-                                               tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
+  auto stream = dojio::SharedValue<TunnelStream>::make(resource_, ring_, shared_from_this(), id,
+                                                       tc_addr_for_key(local_key_, port),
+                                                       tc_addr_for_key(remote_key_, 0), remote_key_);
   streams_[id] = stream;
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenTcp;
@@ -531,7 +540,8 @@ Result<TcpStream> TunnelSession::open_tcp(std::uint16_t port) {
   put_u16(frame.payload, port);
   log(LogLevel::Debug, "tunnel: opening TCP stream id={} to remote port {}", id, port);
   send_frame(frame);
-  return TcpStream{stream};
+  auto handle = stream;
+  return TcpStream{std::move(handle)};
 }
 
 Result<TcpStream> TunnelSession::open_tcp_forward(IpEndpoint endpoint) {
@@ -549,8 +559,8 @@ Result<TcpStream> TunnelSession::open_tcp_forward(IpEndpoint endpoint) {
         }
       },
       endpoint);
-  auto stream = std::make_shared<TunnelStream>(ring_, shared_from_this(), id, tc_addr_for_key(local_key_, 0), target,
-                                               remote_key_, resource_);
+  auto stream = dojio::SharedValue<TunnelStream>::make(resource_, ring_, shared_from_this(), id,
+                                                       tc_addr_for_key(local_key_, 0), target, remote_key_);
   streams_[id] = stream;
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenTcpForward;
@@ -558,7 +568,8 @@ Result<TcpStream> TunnelSession::open_tcp_forward(IpEndpoint endpoint) {
   frame.payload.assign(target.address.begin(), target.address.end());
   put_u16(frame.payload, target.port);
   send_frame(frame);
-  return TcpStream{stream};
+  auto handle = stream;
+  return TcpStream{std::move(handle)};
 }
 
 Result<UdpFlow> TunnelSession::open_udp(std::uint16_t port) {
@@ -566,15 +577,17 @@ Result<UdpFlow> TunnelSession::open_udp(std::uint16_t port) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "tunnel session closed"));
   }
   const std::uint32_t id = next_id();
-  auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), id, tc_addr_for_key(local_key_, port),
-                                              tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
+  auto flow = dojio::SharedValue<TunnelUdpFlow>::make(resource_, ring_, shared_from_this(), id,
+                                                      tc_addr_for_key(local_key_, port),
+                                                      tc_addr_for_key(remote_key_, 0), remote_key_);
   flows_[id] = flow;
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenUdp;
   frame.id = id;
   put_u16(frame.payload, port);
   send_frame(frame);
-  return UdpFlow{flow};
+  auto handle = flow;
+  return UdpFlow{std::move(handle)};
 }
 
 Result<UdpFlow> TunnelSession::open_udp_forward(IpEndpoint endpoint) {
@@ -592,8 +605,8 @@ Result<UdpFlow> TunnelSession::open_udp_forward(IpEndpoint endpoint) {
         }
       },
       endpoint);
-  auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), id, tc_addr_for_key(local_key_, 0), target,
-                                              remote_key_, resource_);
+  auto flow = dojio::SharedValue<TunnelUdpFlow>::make(resource_, ring_, shared_from_this(), id,
+                                                      tc_addr_for_key(local_key_, 0), target, remote_key_);
   flows_[id] = flow;
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenUdpForward;
@@ -601,7 +614,8 @@ Result<UdpFlow> TunnelSession::open_udp_forward(IpEndpoint endpoint) {
   frame.payload.assign(target.address.begin(), target.address.end());
   put_u16(frame.payload, target.port);
   send_frame(frame);
-  return UdpFlow{flow};
+  auto handle = flow;
+  return UdpFlow{std::move(handle)};
 }
 
 void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
@@ -670,17 +684,19 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
       return;
     }
     const std::uint16_t port = read_u16(frame->payload, 0);
-    auto stream =
-        std::make_shared<TunnelStream>(ring_, shared_from_this(), frame->id, tc_addr_for_key(local_key_, port),
-                                       tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
+    auto stream = dojio::SharedValue<TunnelStream>::make(resource_, ring_, shared_from_this(), frame->id,
+                                                         tc_addr_for_key(local_key_, port),
+                                                         tc_addr_for_key(remote_key_, 0), remote_key_);
     streams_[frame->id] = stream;
     log(LogLevel::Debug, "tunnel: incoming TCP stream id={} for port {}{}", frame->id, port,
         listeners_.find(port) != listeners_.end() ? " (listener)" : " (handler)");
     const auto listener = listeners_.find(port);
     if (listener != listeners_.end()) {
-      listener->second->deliver_tcp(stream);
+      auto stream_copy = stream; // SharedValue copy shares the stream
+      listener->second->deliver_tcp(std::move(stream_copy));
     } else if (on_tcp_) {
-      on_tcp_(port, TcpStream{stream});
+      auto stream_copy = stream;
+      on_tcp_(port, TcpStream{std::move(stream_copy)});
     } else {
       log(LogLevel::Warn, "tunnel: no listener or handler on remote port {}: resetting stream id={}", port, frame->id);
       send_reset(frame->id);
@@ -694,11 +710,12 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     dojio::Ipv6Endpoint endpoint{};
     std::copy(frame->payload.begin(), frame->payload.begin() + 16, endpoint.address.begin());
     endpoint.port = read_u16(frame->payload, 16);
-    auto stream = std::make_shared<TunnelStream>(ring_, shared_from_this(), frame->id, tc_addr_for_key(local_key_, 0),
-                                                 endpoint, remote_key_, resource_);
+    auto stream = dojio::SharedValue<TunnelStream>::make(resource_, ring_, shared_from_this(), frame->id,
+                                                         tc_addr_for_key(local_key_, 0), endpoint, remote_key_);
     streams_[frame->id] = stream;
     if (on_tcp_forward_) {
-      on_tcp_forward_(endpoint, TcpStream{stream});
+      auto stream_copy = stream;
+      on_tcp_forward_(endpoint, TcpStream{std::move(stream_copy)});
     } else {
       send_reset(frame->id);
     }
@@ -709,14 +726,17 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
       return;
     }
     const std::uint16_t port = read_u16(frame->payload, 0);
-    auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), frame->id, tc_addr_for_key(local_key_, port),
-                                                tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
+    auto flow = dojio::SharedValue<TunnelUdpFlow>::make(resource_, ring_, shared_from_this(), frame->id,
+                                                        tc_addr_for_key(local_key_, port),
+                                                        tc_addr_for_key(remote_key_, 0), remote_key_);
     flows_[frame->id] = flow;
     const auto listener = listeners_.find(port);
     if (listener != listeners_.end()) {
-      listener->second->deliver_udp(flow);
+      auto flow_copy = flow; // SharedValue copy shares the flow
+      listener->second->deliver_udp(std::move(flow_copy));
     } else if (on_udp_) {
-      on_udp_(port, UdpFlow{flow});
+      auto flow_copy = flow;
+      on_udp_(port, UdpFlow{std::move(flow_copy)});
     } else {
       send_close_udp(frame->id);
     }
@@ -729,11 +749,12 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     dojio::Ipv6Endpoint endpoint{};
     std::copy(frame->payload.begin(), frame->payload.begin() + 16, endpoint.address.begin());
     endpoint.port = read_u16(frame->payload, 16);
-    auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), frame->id, tc_addr_for_key(local_key_, 0),
-                                                endpoint, remote_key_, resource_);
+    auto flow = dojio::SharedValue<TunnelUdpFlow>::make(resource_, ring_, shared_from_this(), frame->id,
+                                                        tc_addr_for_key(local_key_, 0), endpoint, remote_key_);
     flows_[frame->id] = flow;
     if (on_udp_forward_) {
-      on_udp_forward_(endpoint, UdpFlow{flow});
+      auto flow_copy = flow;
+      on_udp_forward_(endpoint, UdpFlow{std::move(flow_copy)});
     } else {
       send_close_udp(frame->id);
     }
@@ -920,6 +941,7 @@ void TunnelSession::close() {
     return;
   }
   closed_ = true;
+  *alive_ = false;
   for (auto& [id, stream] : streams_) {
     stream->on_reset();
   }
@@ -941,7 +963,8 @@ TunnelStream::TunnelStream(dojio::RingEngine& ring, std::shared_ptr<TunnelSessio
                            dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote, NodePublic peer,
                            std::pmr::memory_resource* resource)
     : ring_(ring), resource_(resource), session_(session), id_(id), local_(local), remote_(remote), peer_(peer),
-      read_queue_(resource), pending_buffer_(resource), send_segments_(resource), recv_out_of_order_(resource) {}
+      read_queue_(resource), pending_buffer_(resource), send_segments_(resource), recv_out_of_order_(resource),
+      alive_(dojio::SharedValue<bool>::make(resource, true)) {}
 
 dojio::OperationId TunnelStream::read_bytes(PmrVector<std::byte> buffer, ReadCallback callback) {
   if (closed_) {
@@ -1031,6 +1054,7 @@ void TunnelStream::close() {
   }
   const auto session = session_.lock();
   closed_ = true;
+  *alive_ = false;
   cancel_retransmit_timer();
   if (session) {
     session->send_reset(id_);
@@ -1270,16 +1294,16 @@ void TunnelStream::arm_retransmit_timer() {
   }
   const std::uint64_t generation = retransmit_generation_;
   retransmit_timer_ =
-      ring_.submit(dojio::Timer{delay}, [self = shared_from_this(),
-                                         generation](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
-        // A cancelled timer completes with an error, and a re-armed timer bumps
-        // the generation: only a still-current expiry may retransmit.
-        if (!result || self->retransmit_generation_ != generation) {
-          return;
-        }
-        self->retransmit_timer_ = dojio::k_invalid_operation_id;
-        self->on_retransmit_timeout();
-      });
+      ring_.submit(dojio::Timer{delay},
+                   [this, alive = alive_, generation](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+                     // A cancelled timer completes with an error, and a re-armed timer bumps
+                     // the generation: only a still-current expiry may retransmit.
+                     if (!result || !*alive || retransmit_generation_ != generation) {
+                       return;
+                     }
+                     retransmit_timer_ = dojio::k_invalid_operation_id;
+                     on_retransmit_timeout();
+                   });
 }
 
 void TunnelStream::cancel_retransmit_timer() {
@@ -1575,7 +1599,7 @@ dojio::OperationId TunnelListener::accept_udp(UdpAcceptCallback callback) {
   return dojio::OperationId{1};
 }
 
-void TunnelListener::deliver_tcp(std::shared_ptr<detail::StreamState> stream) {
+void TunnelListener::deliver_tcp(dojio::SharedValue<detail::StreamState> stream) {
   if (closed_) {
     return;
   }
@@ -1587,7 +1611,7 @@ void TunnelListener::deliver_tcp(std::shared_ptr<detail::StreamState> stream) {
   tcp_queue_.push_back(std::move(stream));
 }
 
-void TunnelListener::deliver_udp(std::shared_ptr<detail::UdpFlowState> flow) {
+void TunnelListener::deliver_udp(dojio::SharedValue<detail::UdpFlowState> flow) {
   if (closed_) {
     return;
   }
@@ -1622,7 +1646,8 @@ void TunnelListener::close() {
 // ---------------------------------------------------------------------------
 
 DerpServer::DerpServer(dojio::RingEngine& ring, NodePrivate key, PresharedKey psk, std::pmr::memory_resource* resource)
-    : ring_(ring), resource_(resource), key_(key), psk_(psk), clients_(resource) {}
+    : ring_(ring), resource_(resource), key_(key), psk_(psk), clients_(resource),
+      alive_(dojio::SharedValue<bool>::make(resource, true)) {}
 
 DerpServer::~DerpServer() { close(); }
 
@@ -1666,40 +1691,46 @@ void DerpServer::accept_loop() {
   if (closed_) {
     return;
   }
-  ring_.submit(
-      dojio::accept(fd_), [self = shared_from_this()](dojio::RingEngine&, dojio::Result<dojio::AcceptResult> result) {
-        if (self->closed_) {
-          return;
+  ring_.submit(dojio::accept(fd_), [this, alive = alive_](dojio::RingEngine&,
+                                                          dojio::Result<dojio::AcceptResult> result) {
+    if (closed_ || !*alive) {
+      return;
+    }
+    if (!result) {
+      if (on_error_) {
+        on_error_(from_dojio(result.error(), "accept"));
+      }
+      return;
+    }
+    auto connection = std::make_shared<AsyncConnection>(
+        ring_, result->fd, [](std::shared_ptr<AsyncConnection>, DerpFrame) {}, [](std::shared_ptr<AsyncConnection>) {},
+        resource_);
+    auto derp = std::make_shared<DerpConnection>(ring_, connection, true, key_, NodePublic{}, psk_, resource_);
+    derp->set_relay_handler([this, alive](NodePublic source, NodePublic dest, PmrVector<std::uint8_t> packet) {
+      if (*alive) {
+        route(source, dest, std::move(packet));
+      }
+    });
+    derp->set_ready_handler([this, alive](std::shared_ptr<DerpConnection> conn, NodePublic client) {
+      if (!*alive) {
+        return;
+      }
+      log(LogLevel::Debug, "derp: test relay client {} registered", client.to_string());
+      clients_[client] = std::move(conn);
+    });
+    derp->set_close_handler([this, alive, weak = std::weak_ptr<DerpConnection>(derp)](std::shared_ptr<DerpConnection>) {
+      if (*alive) {
+        if (auto locked = weak.lock()) {
+          remove(locked->remote_key());
         }
-        if (!result) {
-          if (self->on_error_) {
-            self->on_error_(from_dojio(result.error(), "accept"));
-          }
-          return;
-        }
-        auto connection = std::make_shared<AsyncConnection>(
-            self->ring_, result->fd, [](std::shared_ptr<AsyncConnection>, DerpFrame) {},
-            [](std::shared_ptr<AsyncConnection>) {}, self->resource_);
-        auto derp = std::make_shared<DerpConnection>(self->ring_, connection, true, self->key_, NodePublic{},
-                                                     self->psk_, self->resource_);
-        derp->set_relay_handler([self](NodePublic source, NodePublic dest, PmrVector<std::uint8_t> packet) {
-          self->route(source, dest, std::move(packet));
-        });
-        derp->set_ready_handler([self](std::shared_ptr<DerpConnection> conn, NodePublic client) {
-          log(LogLevel::Debug, "derp: test relay client {} registered", client.to_string());
-          self->clients_[client] = std::move(conn);
-        });
-        derp->set_close_handler([self, weak = std::weak_ptr<DerpConnection>(derp)](std::shared_ptr<DerpConnection>) {
-          if (auto locked = weak.lock()) {
-            self->remove(locked->remote_key());
-          }
-        });
-        derp->start();
-        if (self->handler_) {
-          self->handler_(derp);
-        }
-        self->accept_loop();
-      });
+      }
+    });
+    derp->start();
+    if (handler_) {
+      handler_(derp);
+    }
+    accept_loop();
+  });
 }
 
 void DerpServer::close() {
@@ -1707,6 +1738,7 @@ void DerpServer::close() {
     return;
   }
   closed_ = true;
+  *alive_ = false;
   if (fd_) {
     ::close(fd_.value());
   }
@@ -1745,7 +1777,8 @@ void DerpServer::remove(NodePublic client) {
 
 DerpClient::DerpClient(dojio::RingEngine& ring, NodePrivate key, NodePublic server_key, PresharedKey psk,
                        std::pmr::memory_resource* resource)
-    : ring_(ring), resource_(resource), key_(key), server_key_(server_key), psk_(psk) {}
+    : ring_(ring), resource_(resource), key_(key), server_key_(server_key), psk_(psk),
+      alive_(dojio::SharedValue<bool>::make(resource, true)) {}
 
 DerpClient::~DerpClient() = default;
 
@@ -1759,9 +1792,9 @@ void DerpClient::connect(dojio::Ipv4Endpoint endpoint, ReadyHandler on_ready, Er
   const dojio::FileDescriptor descriptor{fd};
   ring_.submit(
       dojio::connect(descriptor, endpoint),
-      [self = shared_from_this(), descriptor, endpoint, on_ready = std::move(on_ready),
+      [this, alive = alive_, descriptor, endpoint, on_ready = std::move(on_ready),
        on_error = std::move(on_error)](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> result) mutable {
-        if (self->closed_) {
+        if (closed_ || !*alive) {
           ::close(descriptor.value());
           return;
         }
@@ -1772,11 +1805,10 @@ void DerpClient::connect(dojio::Ipv4Endpoint endpoint, ReadyHandler on_ready, Er
         }
         log(LogLevel::Debug, "derp: TCP connection to relay {} established", endpoint_to_string(endpoint));
         auto connection = std::make_shared<AsyncConnection>(
-            self->ring_, descriptor, [](std::shared_ptr<AsyncConnection>, DerpFrame) {},
-            [](std::shared_ptr<AsyncConnection>) {}, self->resource_);
-        auto derp = std::make_shared<DerpConnection>(self->ring_, connection, false, self->key_, self->server_key_,
-                                                     self->psk_, self->resource_);
-        self->connection_ = derp;
+            ring_, descriptor, [](std::shared_ptr<AsyncConnection>, DerpFrame) {},
+            [](std::shared_ptr<AsyncConnection>) {}, resource_);
+        auto derp = std::make_shared<DerpConnection>(ring_, connection, false, key_, server_key_, psk_, resource_);
+        connection_ = derp;
         derp->set_ready_handler(
             [on_ready](std::shared_ptr<DerpConnection> conn, NodePublic) { on_ready(std::move(conn)); });
         derp->start();
@@ -1785,6 +1817,7 @@ void DerpClient::connect(dojio::Ipv4Endpoint endpoint, ReadyHandler on_ready, Er
 
 void DerpClient::close() {
   closed_ = true;
+  *alive_ = false;
   if (connection_) {
     connection_->close();
     connection_.reset();

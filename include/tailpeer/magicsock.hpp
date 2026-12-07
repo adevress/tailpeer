@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/operation_id.hpp>
 #include <dojio/ring_engine.hpp>
@@ -108,7 +109,7 @@ using MagicsockPtr = std::shared_ptr<Magicsock>;
 /// operations (received buffers are recycled into the next recv_from, sent
 /// buffers into a small free list), so the steady-state hot path does no heap
 /// allocation.
-class Magicsock : public std::enable_shared_from_this<Magicsock> {
+class Magicsock {
 public:
   /// Delivers a data packet received on the direct UDP path (or via DERP fallback).
   using PacketHandler = std::function<void(NodePublic peer, PmrVector<std::uint8_t> payload)>;
@@ -133,6 +134,7 @@ public:
   /// syscalls once at startup; all packet I/O afterwards is async on the ring.
   void start();
   void close();
+  ~Magicsock();
   [[nodiscard]] bool closed() const noexcept { return closed_; }
 
   void set_packet_handler(PacketHandler handler) { on_packet_ = std::move(handler); }
@@ -162,6 +164,12 @@ public:
   [[nodiscard]] const MagicsockStats& stats() const noexcept { return stats_; }
   [[nodiscard]] std::optional<std::uint16_t> udp4_port() const noexcept;
   [[nodiscard]] std::optional<std::uint16_t> udp6_port() const noexcept;
+  /// Shared liveness flag captured (by value, via SharedValue — never a
+  /// std::shared_ptr) by the dojio completion callbacks, per
+  /// misc/DOJIO_USAGE_GUIDELINE.md rule #2. Cleared by close(); a callback that
+  /// fires after teardown reads the flag and never touches `this`.
+  [[nodiscard]] dojio::SharedValue<bool> alive_flag() const noexcept { return alive_; }
+
   [[nodiscard]] dojio::RingEngine& ring() noexcept { return ring_; }
   [[nodiscard]] NodePublic node_public() const noexcept { return node_key_.public_key(); }
   [[nodiscard]] DiscoPublic disco_public() const noexcept { return disco_private_.public_key(); }
@@ -270,6 +278,7 @@ private:
   std::uint32_t stun_round_responses_ = 0;
   bool started_ = false;
   bool closed_ = false;
+  dojio::SharedValue<bool> alive_;
 };
 
 /// True when the IPv6 endpoint is an IPv4-mapped address (::ffff:a.b.c.d).

@@ -78,7 +78,7 @@ struct FilesRun {
   }
 };
 
-void run_engine(dojio::RingEngine& engine, const std::shared_ptr<FilesRun>& run) {
+void run_engine(dojio::RingEngine& engine, FilesRun* run) {
   engine.submit(dojio::Timer{std::chrono::seconds(20)},
                 [run](dojio::RingEngine& ring, dojio::Result<dojio::TimeoutResult>) {
                   if (!run->done) {
@@ -117,7 +117,7 @@ TEST_CASE("file service lists and downloads files over the tunnel") {
   auto run = std::make_shared<FilesRun>();
   const auto download_path = root / "downloaded.bin";
 
-  server->start([run, download_path](dojio::RingEngine& ring, Result<Addr> addr) {
+  server->start([run = run.get(), download_path](dojio::RingEngine& ring, Result<Addr> addr) {
     run->server_addr = addr;
     if (!addr) {
       run->finish(ring);
@@ -147,7 +147,7 @@ TEST_CASE("file service lists and downloads files over the tunnel") {
                          });
   });
 
-  run_engine(*engine, run);
+  run_engine(*engine, run.get());
 
   CHECK_FALSE(run->timed_out);
   CHECK(run->done);
@@ -192,7 +192,7 @@ TEST_CASE("file service is read-only by default and rejects uploads") {
   const auto source_path = source_dir / "source.txt";
   write_file(source_path, "should not be uploaded");
 
-  server->start([run, source_path](dojio::RingEngine& ring, Result<Addr> addr) {
+  server->start([run = run.get(), source_path](dojio::RingEngine& ring, Result<Addr> addr) {
     run->server_addr = addr;
     if (!addr) {
       run->finish(ring);
@@ -209,7 +209,7 @@ TEST_CASE("file service is read-only by default and rejects uploads") {
     });
   });
 
-  run_engine(*engine, run);
+  run_engine(*engine, run.get());
 
   CHECK_FALSE(run->timed_out);
   CHECK(run->done);
@@ -241,7 +241,7 @@ TEST_CASE("file service uploads files when served read-write") {
   REQUIRE(services::attach_file_service(*engine, *server, config).has_value());
 
   auto run = std::make_shared<FilesRun>();
-  server->start([run, source_path](dojio::RingEngine& ring, Result<Addr> addr) {
+  server->start([run = run.get(), source_path](dojio::RingEngine& ring, Result<Addr> addr) {
     run->server_addr = addr;
     if (!addr) {
       run->finish(ring);
@@ -258,7 +258,7 @@ TEST_CASE("file service uploads files when served read-write") {
     });
   });
 
-  run_engine(*engine, run);
+  run_engine(*engine, run.get());
 
   CHECK_FALSE(run->timed_out);
   CHECK(run->done);

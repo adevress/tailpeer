@@ -61,11 +61,11 @@ let
     in
     if parsed == null then "0.0.0" else builtins.head parsed;
 
-  # dojio is developed in lock-step with tailpeer and currently carries socket
-  # extensions that are not upstream yet (unconnected UDP `send_to`/`recv_from`,
-  # `IpEndpoint`, dual-stack `connect`).  Mirror `external/CMakeLists.txt` and
-  # prefer the in-tree checkout under `base/dojio`; the upstream fetch is only a
-  # last-resort placeholder for a tree that lacks `base/dojio`.
+  # dojio main carries the socket extensions tailpeer relies on (unconnected
+  # UDP `send_to`/`recv_from`, `IpEndpoint`, dual-stack `connect`, merged via
+  # PR #19).  Mirror `external/CMakeLists.txt` and prefer the in-tree checkout
+  # under `base/dojio`; the upstream fetch is only a last-resort placeholder
+  # for a tree that lacks `base/dojio`.
   inTreeDojio = ./base/dojio;
   dojio =
     if dojioSrc != null then
@@ -76,8 +76,8 @@ let
       pkgs.fetchFromGitHub {
         owner = "radiostreams";
         repo = "dojio";
-        rev = "a8e4a1d9dce97bf32fbdabbf5c6312b41f41bdd5";
-        hash = "sha256-7sI+8//frJrIkwMTuiYSJJN7vHK7YgoWdWX5Q/nAkDM=";
+        rev = "cbf4af2a45a36a8b5e6c9bef021bc1eaf8c171e6"; # main, addons merged (PR #19)
+        hash = "sha256-Il+9+D1krh7hxxYEAQCOpjU9ibIuD7AgHgLrwzd5uRE=";
       };
 
   # kiwaii is the asynchronous HTTP/DNS library used for the DERP map fetch and

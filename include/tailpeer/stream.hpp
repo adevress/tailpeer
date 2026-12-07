@@ -10,6 +10,7 @@
 #include <span>
 #include <utility>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/operations.hpp>
 #include <dojio/ring_engine.hpp>
@@ -28,8 +29,10 @@ using CloseWriteCallback = std::function<void(dojio::RingEngine&, Result<void>)>
 class StreamState;
 class UdpFlowState;
 
-using TcpAcceptCallback = std::function<void(dojio::RingEngine&, Result<std::shared_ptr<StreamState>>)>;
-using UdpAcceptCallback = std::function<void(dojio::RingEngine&, Result<std::shared_ptr<UdpFlowState>>)>;
+// Accept callbacks hand over dojio::SharedValue handles (never std::shared_ptr)
+// per misc/DOJIO_USAGE_GUIDELINE.md rule #2.
+using TcpAcceptCallback = std::function<void(dojio::RingEngine&, Result<dojio::SharedValue<StreamState>>)>;
+using UdpAcceptCallback = std::function<void(dojio::RingEngine&, Result<dojio::SharedValue<UdpFlowState>>)>;
 
 class StreamState {
 public:
@@ -69,7 +72,7 @@ public:
 class TcpStream {
 public:
   TcpStream() = default;
-  explicit TcpStream(std::shared_ptr<detail::StreamState> state) : state_(std::move(state)) {}
+  explicit TcpStream(dojio::SharedValue<detail::StreamState> state) : state_(std::move(state)) {}
 
   template <dojio::BufferLike Buffer, typename Callback>
   dojio::OperationId read(Buffer buffer, Callback callback, std::pmr::memory_resource* resource = default_resource()) {
@@ -129,14 +132,14 @@ public:
   [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(state_); }
 
 private:
-  std::shared_ptr<detail::StreamState> state_{};
+  dojio::SharedValue<detail::StreamState> state_;
 };
 
 /// Value-based handle to a connected userspace UDP flow over the tunnel.
 class UdpFlow {
 public:
   UdpFlow() = default;
-  explicit UdpFlow(std::shared_ptr<detail::UdpFlowState> state) : state_(std::move(state)) {}
+  explicit UdpFlow(dojio::SharedValue<detail::UdpFlowState> state) : state_(std::move(state)) {}
 
   template <dojio::BufferLike Buffer, typename Callback>
   dojio::OperationId recv_datagram(Buffer buffer, Callback callback,
@@ -191,14 +194,14 @@ public:
   [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(state_); }
 
 private:
-  std::shared_ptr<detail::UdpFlowState> state_{};
+  dojio::SharedValue<detail::UdpFlowState> state_;
 };
 
 /// Async listener for TCP or UDP streams on a tunnel port.
 class Listener {
 public:
   Listener() = default;
-  explicit Listener(std::shared_ptr<detail::ListenerState> state) : state_(std::move(state)) {}
+  explicit Listener(dojio::SharedValue<detail::ListenerState> state) : state_(std::move(state)) {}
 
   template <typename Callback> dojio::OperationId accept_tcp(Callback callback) {
     if (!state_) {
@@ -206,7 +209,7 @@ public:
     }
     return state_->accept_tcp(
         [callback = std::move(callback)](dojio::RingEngine& ring,
-                                         Result<std::shared_ptr<detail::StreamState>> result) mutable {
+                                         Result<dojio::SharedValue<detail::StreamState>> result) mutable {
           if (!result) {
             callback(ring, tl::unexpected(result.error()));
             return;
@@ -221,7 +224,7 @@ public:
     }
     return state_->accept_udp(
         [callback = std::move(callback)](dojio::RingEngine& ring,
-                                         Result<std::shared_ptr<detail::UdpFlowState>> result) mutable {
+                                         Result<dojio::SharedValue<detail::UdpFlowState>> result) mutable {
           if (!result) {
             callback(ring, tl::unexpected(result.error()));
             return;
@@ -235,92 +238,98 @@ public:
   [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(state_); }
 
 private:
-  std::shared_ptr<detail::ListenerState> state_{};
+  dojio::SharedValue<detail::ListenerState> state_;
 };
+
+namespace detail {
+
+/// Shared state of proxy_tcp_to_fd. It travels between the dojio completion
+/// callbacks as a dojio::SharedValue captured by value — never a
+/// std::shared_ptr and never a reference capture — per
+/// misc/DOJIO_USAGE_GUIDELINE.md rules #1/#2; the loops resubmit through the
+/// free functions below directly (no std::function), per rule #4.
+template <typename CompletionCallback> struct ProxyState {
+  dojio::RingEngine* ring = nullptr;
+  TcpStream stream;
+  dojio::FileDescriptor fd;
+  CompletionCallback done;
+  bool read_done = false;
+  bool write_done = false;
+  bool finished = false;
+  std::pmr::memory_resource* resource = default_resource();
+};
+
+template <typename CompletionCallback> void proxy_finish(dojio::SharedValue<ProxyState<CompletionCallback>> state) {
+  auto& s = *state;
+  if (!s.finished && s.read_done && s.write_done) {
+    s.finished = true;
+    s.done(*s.ring, Result<void>{});
+  }
+}
+
+template <typename CompletionCallback> void proxy_read_loop(dojio::SharedValue<ProxyState<CompletionCallback>> state) {
+  auto buffer = PmrVector<std::byte>(16 * 1024, state->resource);
+  state->stream.read(
+      std::move(buffer), [state](dojio::RingEngine& r, Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
+        if (!result || result->size == 0) {
+          state->read_done = true;
+          proxy_finish(state);
+          return;
+        }
+        auto data = std::move(result->buffer);
+        data.resize(static_cast<std::size_t>(result->size));
+        r.submit(dojio::write(state->fd, std::move(data)),
+                 [state](dojio::RingEngine& r2, dojio::Result<dojio::WriteResult<PmrVector<std::byte>>> wr) {
+                   if (!wr) {
+                     state->read_done = true;
+                     proxy_finish(state);
+                     return;
+                   }
+                   proxy_read_loop(state);
+                 });
+      });
+}
+
+template <typename CompletionCallback> void proxy_write_loop(dojio::SharedValue<ProxyState<CompletionCallback>> state) {
+  auto buffer = PmrVector<std::byte>(16 * 1024, state->resource);
+  state->ring->submit(dojio::read(state->fd, std::move(buffer)),
+                      [state](dojio::RingEngine& r, dojio::Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
+                        if (!result || result->size == 0) {
+                          state->stream.close_write([state](dojio::RingEngine&, Result<void>) {
+                            state->write_done = true;
+                            proxy_finish(state);
+                          });
+                          return;
+                        }
+                        auto data = std::move(result->buffer);
+                        data.resize(static_cast<std::size_t>(result->size));
+                        state->stream.write(
+                            std::move(data),
+                            [state](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>> wr) {
+                              if (!wr) {
+                                state->write_done = true;
+                                proxy_finish(state);
+                                return;
+                              }
+                              proxy_write_loop(state);
+                            });
+                      });
+}
+
+} // namespace detail
 
 /// Bidirectional async proxy between a tunnel TcpStream and a local OS fd.
 template <typename CompletionCallback>
 void proxy_tcp_to_fd(dojio::RingEngine& ring, TcpStream tunnel_stream, dojio::FileDescriptor os_fd,
                      CompletionCallback on_done, std::pmr::memory_resource* resource = default_resource()) {
-  struct ProxyState {
-    dojio::RingEngine* ring = nullptr;
-    TcpStream stream;
-    dojio::FileDescriptor fd;
-    CompletionCallback done;
-    bool read_done = false;
-    bool write_done = false;
-    bool finished = false;
-  };
-
-  auto state = std::make_shared<ProxyState>();
+  auto state = dojio::SharedValue<detail::ProxyState<CompletionCallback>>::make(resource);
   state->ring = &ring;
   state->stream = std::move(tunnel_stream);
   state->fd = os_fd;
   state->done = std::move(on_done);
-
-  auto finish = [state]() {
-    if (!state->finished && state->read_done && state->write_done) {
-      state->finished = true;
-      state->done(*state->ring, Result<void>{});
-    }
-  };
-
-  auto read_loop = std::make_shared<std::function<void()>>();
-  *read_loop = [state, read_loop, finish, resource]() {
-    auto buffer = PmrVector<std::byte>(16 * 1024, resource);
-    state->stream.read(
-        std::move(buffer),
-        [state, read_loop, finish](dojio::RingEngine& r, Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
-          if (!result || result->size == 0) {
-            state->read_done = true;
-            finish();
-            return;
-          }
-          auto data = std::move(result->buffer);
-          data.resize(static_cast<std::size_t>(result->size));
-          r.submit(dojio::write(state->fd, std::move(data)),
-                   [state, read_loop, finish](dojio::RingEngine& r2,
-                                              dojio::Result<dojio::WriteResult<PmrVector<std::byte>>> wr) {
-                     if (!wr) {
-                       state->read_done = true;
-                       finish();
-                       return;
-                     }
-                     (*read_loop)();
-                   });
-        });
-  };
-  (*read_loop)();
-
-  auto write_loop = std::make_shared<std::function<void()>>();
-  *write_loop = [state, write_loop, finish, resource]() {
-    auto buffer = PmrVector<std::byte>(16 * 1024, resource);
-    state->ring->submit(
-        dojio::read(state->fd, std::move(buffer)),
-        [state, write_loop, finish](dojio::RingEngine& r,
-                                    dojio::Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
-          if (!result || result->size == 0) {
-            state->stream.close_write([state, finish](dojio::RingEngine&, Result<void>) {
-              state->write_done = true;
-              finish();
-            });
-            return;
-          }
-          auto data = std::move(result->buffer);
-          data.resize(static_cast<std::size_t>(result->size));
-          state->stream.write(
-              std::move(data),
-              [state, write_loop, finish](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>> wr) {
-                if (!wr) {
-                  state->write_done = true;
-                  finish();
-                  return;
-                }
-                (*write_loop)();
-              });
-        });
-  };
-  (*write_loop)();
+  state->resource = resource;
+  detail::proxy_read_loop(state);
+  detail::proxy_write_loop(state);
 }
 
 } // namespace tailpeer

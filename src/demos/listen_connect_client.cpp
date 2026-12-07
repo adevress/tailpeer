@@ -58,44 +58,47 @@ int main(int argc, char** argv) {
   auto client = std::shared_ptr<Client>(std::move(*client_result));
 
   // ---- connect side -----------------------------------------------
-  // `client` must outlive the dial: capture it in the completion handler.
-  client->dial_tcp_port(port, [client, message, port](dojio::RingEngine& ring, Result<TcpStream> stream_result) {
+  // `client` is owned by main and outlives the dial: capture a raw pointer and
+  // move the stream handle by value (never a std::shared_ptr between
+  // callbacks, per DOJIO_USAGE_GUIDELINE.md rules #1/#2).
+  client->dial_tcp_port(port, [client = client.get(), message, port](dojio::RingEngine& ring,
+                                                                     Result<TcpStream> stream_result) {
     if (!stream_result) {
       fail(ring, stream_result.error());
       return;
     }
-    auto stream = std::make_shared<TcpStream>(std::move(*stream_result));
+    TcpStream stream = std::move(*stream_result);
     fmt::print(stderr, "connected to tailnet port {}\n", port);
 
     auto bytes = std::vector<std::byte>(message.size());
     std::memcpy(bytes.data(), message.data(), message.size());
 
-    stream->write(std::move(bytes), [stream](dojio::RingEngine& r2,
-                                             Result<dojio::WriteResult<std::vector<std::byte>>> write_result) {
+    stream.write(std::move(bytes), [stream](dojio::RingEngine& r2,
+                                            Result<dojio::WriteResult<std::vector<std::byte>>> write_result) mutable {
       if (!write_result) {
         fail(r2, write_result.error());
         return;
       }
       // Half-close: the server sees EOF once it has drained our bytes.
-      stream->close_write([stream](dojio::RingEngine&, Result<void>) {
+      stream.close_write([stream](dojio::RingEngine&, Result<void>) mutable {
         auto buffer = std::vector<std::byte>(16 * 1024);
-        stream->read(std::move(buffer),
-                     [stream](dojio::RingEngine& r4, Result<dojio::ReadResult<std::vector<std::byte>>> read_result) {
-                       if (!read_result) {
-                         fail(r4, read_result.error());
-                         return;
-                       }
-                       auto data = std::move(read_result->buffer);
-                       data.resize(static_cast<std::size_t>(read_result->size));
-                       std::string text;
-                       text.reserve(data.size());
-                       for (const auto byte : data) {
-                         text.push_back(static_cast<char>(byte));
-                       }
-                       fmt::print("echoed back: {}\n", text);
-                       stream->close();
-                       r4.request_stop();
-                     });
+        stream.read(std::move(buffer), [stream](dojio::RingEngine& r4,
+                                                Result<dojio::ReadResult<std::vector<std::byte>>> read_result) mutable {
+          if (!read_result) {
+            fail(r4, read_result.error());
+            return;
+          }
+          auto data = std::move(read_result->buffer);
+          data.resize(static_cast<std::size_t>(read_result->size));
+          std::string text;
+          text.reserve(data.size());
+          for (const auto byte : data) {
+            text.push_back(static_cast<char>(byte));
+          }
+          fmt::print("echoed back: {}\n", text);
+          stream.close();
+          r4.request_stop();
+        });
       });
     });
   });

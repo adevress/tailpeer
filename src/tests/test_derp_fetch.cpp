@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/ring_engine.hpp>
 #include <dojio/socket.hpp>
 #include <dojio/timer.hpp>
@@ -26,7 +27,7 @@ Result<DerpMap> run_fetch(dojio::RingEngine& engine, detail::DerpMapFetchOptions
     done = true;
     result = std::move(fetched);
   });
-  auto timed_out = std::make_shared<bool>(false);
+  auto timed_out = dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), false);
   engine.submit(dojio::Timer{std::chrono::seconds{5}},
                 [timed_out](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { *timed_out = true; });
   while (!done && !*timed_out) {
@@ -72,13 +73,13 @@ TEST_CASE("DERP map fetch goes through the kiwaii HTTP client and sends Tailcat-
     fetched = std::move(result);
   });
 
-  bool timed_out = false;
+  auto timed_out = dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), false);
   engine->submit(dojio::Timer{std::chrono::seconds{5}},
-                 [&timed_out, &engine](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
-                   timed_out = true;
+                 [timed_out, engine = engine.get()](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
+                   *timed_out = true;
                    engine->request_stop();
                  });
-  while (!done && !timed_out) {
+  while (!done && !*timed_out) {
     engine->process(dojio::RingEngine::ProcessMode::WaitOnce);
   }
 
