@@ -47,6 +47,24 @@
           dojio = dojio.packages.${system}.dojio;
           kiwaii = kiwaii.packages.${system}.kiwaii;
         };
+
+      # The same dependency resolution as default.nix, exposed so the flake can
+      # re-call package.nix with extra build knobs (toolchain, sanitizers, ...).
+      dependenciesFor =
+        system:
+        import ./dependencies.nix {
+          inherit nixpkgs system;
+          dojio = dojio.packages.${system}.dojio;
+          kiwaii = kiwaii.packages.${system}.kiwaii;
+        };
+
+      # Re-call package.nix with knobs overriding its lambda defaults.
+      targetsFor =
+        system: extra:
+        let
+          dependencies = dependenciesFor system;
+        in
+        dependencies.pkgs.callPackage ./package.nix (dependencies.extra_deps // extra);
     in
     {
       # NOTE: there is deliberately no `default` package.  `nix build .`
@@ -56,9 +74,23 @@
         system:
         let
           p = packagesFor system;
+          clang = (dependenciesFor system).pkgs.llvmPackages.stdenv;
+          # The sanitizer variants build the test suite (its check phase runs
+          # ctest) under the sanitizer runtime. The runtimes need clang, as in
+          # the dojio flake; LTO is off.
+          sanitizerTests =
+            knob:
+            (targetsFor system {
+              stdenv = clang;
+              tailpeer_lto = false;
+              ${knob} = true;
+            }).tests;
         in
         {
           inherit (p) tailpeer format formatCheck tests e2e;
+
+          tailpeer-address-sanitizer = sanitizerTests "tailpeer_sanitizer_address";
+          tailpeer-undefined-sanitizer = sanitizerTests "tailpeer_sanitizer_undefined";
         }
       );
 
