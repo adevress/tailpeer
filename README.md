@@ -1,24 +1,64 @@
-# tailpeer
-
-`libtailpeer` is a C++20, asynchronous reimplementation of the Tailcat peer-to-peer
-tunnel on top of [dojio](https://github.com/radiostreams/dojio) (`io_uring`).
-
-Like tailcat, tailpeer allows to setup a direct connection between two hosts (even if these hosts are behind firewall)
-
-- Tailpeer does that by miming the (amazing!) protocol of tailscale and miming the tailcat architecture
-- Tailpeer prefers UDP hole punching and uses DERP only as the bootstrap/control channel and last-resort relay
-- Tailpeer uses the *same public DERP map as Tailcat* (`https://tailcat.dev/derpmap.json`): it extracts the relay and STUN endpoints from that map, and both peers connect outbound to the selected relay. No local DERP server is started. A self-hosted map/relay can be selected with `--derp-map` or an explicit region.
+# Tailpeer
 
 
-Operations supported
-- serve/copy/list files
-- forward ports
-- data pipes
+Tailpeer is a reimplementation of [Tailcat](https://github.com/tailscale/tailcat) in C++. You can see tailcat and tailpeer as a way to do netcat over the tailscale infrastructure.
 
-## What is the difference with tailcat ?
+Tailpeer can help you to open a safe, encrypted and reliable tunnel between two computers even if they are behind different firewalls. Tailpeer leverages Tailscale UDP hole punching mechanism and public DERP servers.
 
-Tailcat is a go binary
-Tailpeer is a C++ library that can also be integrated within an application for P2P communication.
+Tailpeer differs from tailcat by the following properties:
+- It is a library first and give you an API `libtailpeer` to use it directly into your application
+- It is C++ based and can be easily embedded in any language.
+- It is single-threaded and I/O uring based for performance.
+
+Like Tailcat, Tailpeer does not requires any admnistration priviledges to be used nor tailscale acount.
+
+
+## Usage
+
+Serve, copy and list files
+```bash
+# Serve files from a directory
+tailpeer serve files /tmp/mydirectory
+# serving /tmp/mydirectory read-only
+# server address: tcpGFwWCBwg_kYJCiMxj6MEferYwtKq4OSjAO-lzUh-CDhvAuaEWFrWCDiqx-8qlAV22__agytTjXmTi-CP7-sRxOU3v9wcYn_L2FxWCDNIsTlHKyb5ZWu8UFGYFn# jeFt2RuaM2tFF9SFIQkAcyGFygaFhToGjYWhudGMzMDRhLmlwbi5kZXZhNG0xNzIuMjM4LjcuMTI0YTZ4HjI2MDA6M2MxODo6MjAwMDozMWZmOmZlMjk6ZThlOA
+
+# List remote files
+tailpeer ls tcpGFwWCBwg_kYJCiMxj6MEferYwtKq4OSjAO-lzUh-CDhvAuaEWFrWCDiqx-8qlAV22__agytTjXmTi-CP7-sRxOU3v9wcYn_L2FxWCDNIsTlHKyb5ZWu8UFGYFnjeFt2RuaM2tFF9SFIQkAcyGFygaFhToGjYWhudGMzMDRhLmlwbi5kZXZhNG0xNzIuMjM4LjcuMTI0YTZ4HjI2MDA6M2MxODo6MjAwMDozMWZmOmZlMjk6ZThlOA
+
+# Copy a file fron remote
+tailpeer cp tcpGFwWCBwg_kYJCiMxj6MEferYwtKq4OSjAO-lzUh-CDhvAuaEWFrWCDiqx-8qlAV22__agytTjXmTi-CP7-sRxOU3v9wcYn_L2FxWCDNIsTlHKyb5ZWu8UFGYFnjeFt2RuaM2tFF9SFIQkAcyGFygaFhToGjYWhudGMzMDRhLmlwbi5kZXZhNG0xNzIuMjM4LjcuMTI0YTZ4HjI2MDA6M2MxODo6MjAwMDozMWZmOmZlMjk6ZThlOA:my_file.txt ~/my_file.txt
+# ls ~/my_file.txt
+
+```
+
+
+netcat send / recv
+
+```bash
+#  
+tailpeer recv
+# server address: tcpGFwWCCPkYqoYXeEWNawP0Pk4Kse6HcRxhCpDn3O7wSJJUtdY2FrWCC4OgqW6bgboPnzdtKFu8M2PXOzz-wrdVzuk0OFUpgsA2FxWCBYC1yGFj6-kMc1sVpMT4i7g62e6TWFtzv3twNIk2pq4mFygaFhToGjYWhudGMzMDJhLmlwbi5kZXZhNG0yMDguMTExLjM5LjM4YTZzMjYwNzpmNzQwOjA6M2Y6OjcyMA
+
+# forward local traffic to port 1044 to remote port 22
+echo "hello" | tailpeer send  tcpGFwWCCPkYqoYXeEWNawP0Pk4Kse6HcRxhCpDn3O7wSJJUtdY2FrWCC4OgqW6bgboPnzdtKFu8M2PXOzz-wrdVzuk0OFUpgsA2FxWCBYC1yGFj6-kMc1sVpMT4i7g62e6TWFtzv3twNIk2pq4mFygaFhToGjYWhudGMzMDJhLmlwbi5kZXZhNG0yMDguMTExLjM5LjM4YTZzMjYwNzpmNzQwOjA6M2Y6OjcyMA
+
+# on remote: hello
+
+```
+
+
+Forward a port
+
+```bash
+# 
+tailpeer serve port 22
+# bind to port 22
+# server address: tcpGFwWCBwg_kYJCiMxj6MEferYwtKq4OSjAO-lzUh-CDhvAuaEWFrWCDiqx-8qlAV22__agytTjXmTi-CP7-sRxOU3v9wcYn_L2FxWCDNIsTlHKyb5ZWu8UFGYFnjeFt2RuaM2tFF9SFIQkAcyGFygaFhToGjYWhudGMzMDRhLmlwbi5kZXZhNG0xNzIuMjM4LjcuMTI0YTZ4HjI2MDA6M2MxODo6MjAwMDozMWZmOmZlMjk6ZThlOA
+
+# forward local traffic to port 1044 to remote port 22
+tailpeer forward  tcpGFwWCBwg_kYJCiMxj6MEferYwtKq4OSjAO-lzUh-CDhvAuaEWFrWCDiqx-8qlAV22__agytTjXmTi-CP7-sRxOU3v9wcYn_L2FxWCDNIsTlHKyb5ZWu8UFGYFnjeFt2RuaM2tFF9SFIQkAcyGFygaFhToGjYWhudGMzMDRhLmlwbi5kZXZhNG0xNzIuMjM4LjcuMTI0YTZ4HjI2MDA6M2MxODo6MjAwMDozMWZmOmZlMjk6ZThlOA --port 1044
+
+```
 
 
 ## Build
@@ -29,18 +69,29 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
+## Run with Nix
+
+``` 
+# checkout this repo and cd inside
+nix run .#tailpeer -- --help
+
+
+```
+
+
+## Dependencies
+
+- Dojio Async I/O system [dojio](https://github.com/radiostreams/dojio) 
+- Kiwaii async HTTP client server library [https://github.com/adevress/kiwaii](https://github.com/adevress/kiwaii)
+- OpenSSL and libsodium for cryptography primitives.
+
 ## Good behavior
 
 This software uses the free and public infrastructure provided by Tailscale.
-- Please act consienciously, do not overload nor spam Tailscale infrastructure
-- Keep this software only for a fair usage and for a usage in accordance with the law
-- Please take a Tailscale subscription if you can (e.g VPN) as a give back. They do provide awesone products !).
+- Please act consienciously: Do not spam the free and open Tailscale infrastructure
+- Use this software only with respect of the law
+- Please take a Tailscale subscription if you can (They do provide awesone products !).
 
-Concretely, the client keeps its footprint low: the DERP/STUN map is cached for
-an hour (revalidated with `If-None-Match`), STUN probing backs off exponentially
-(up to 16x) while the network blocks UDP, relay traffic is capped at 4 MiB in
-flight, and a relay that stops answering the 30 s Ping/Pong watchdog is dropped
-instead of being polled forever.
 
 
 ## Layout
