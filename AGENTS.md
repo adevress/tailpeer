@@ -12,7 +12,12 @@
 ## Formatting instructions
 - Run `task format`
 
-## Usage instructions
- - If you are using Dojio API in an other project, respect the rules defined in @misc/DOJIO_USAGE_GUIDELINE.md
+## Dojio usage instructions
+ - The rules in @misc/DOJIO_USAGE_GUIDELINE.md apply to the *entire* project, not only to
+   consumers of the dojio library: every dojio callback, `BoxPtr`, `SharedValue`, `Channel`
+   and `RingEngine` interaction in `include/`, `src/` and the demos must respect them
+ - Rule #1 in particular: never capture `this` (nor any reference) in a dojio completion
+   callback; capture a `dojio::SharedValue` self-handle by value instead
+   (see the pattern in `src/tailpeer/magicsock.cpp`)
 
 

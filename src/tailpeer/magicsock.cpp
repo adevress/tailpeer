@@ -179,18 +179,14 @@ Magicsock::Magicsock(dojio::RingEngine& ring, NodePrivate node_key, MagicsockOpt
     : ring_(ring), resource_(resource), node_key_(node_key), disco_private_(disco_private_for_node(node_key)),
       options_(std::move(options)), stun_servers_(resource), recv_buf4_(resource), recv_buf6_(resource),
       peers_(resource), disco_index_(resource), endpoint_index_(resource), outstanding_(resource),
-      stun_pending_(resource), endpoints_(resource), advertised_(resource), send_free_(resource),
-      alive_(dojio::SharedValue<bool>::make(resource, true)) {
+      stun_pending_(resource), endpoints_(resource), advertised_(resource), send_free_(resource) {
   stun_servers_.reserve(options_.stun_servers.size());
   for (const auto& server : options_.stun_servers) {
     stun_servers_.push_back(server);
   }
 }
 
-Magicsock::~Magicsock() {
-  *alive_ = false;
-  close();
-}
+Magicsock::~Magicsock() { close(); }
 
 void Magicsock::start() {
   if (started_ || closed_) {
@@ -264,7 +260,6 @@ void Magicsock::close() {
     return;
   }
   closed_ = true;
-  *alive_ = false;
   if (stun_timer_ != dojio::k_invalid_operation_id) {
     ring_.cancel(stun_timer_);
     stun_timer_ = dojio::k_invalid_operation_id;
@@ -307,6 +302,10 @@ void Magicsock::close() {
   }
   on_packet_ = nullptr;
   derp_send_ = nullptr;
+  // Drop the self-reference: pending completions still hold their own copies
+  // and keep this instance alive until they have run and returned early on
+  // closed_.
+  self_.reset();
 }
 
 // ---------------------------------------------------------------------------
@@ -403,26 +402,27 @@ void Magicsock::recv_loop_v4() {
   }
   recv_op4_ = ring_.submit(
       dojio::recv_from(fd4_, std::move(recv_buf4_)),
-      [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
-        // Check the lifetime token first: `this` may already be gone when a
-        // queued completion runs after the Magicsock has been destroyed.
-        if (!*alive || closed_) {
+      [self = self_](dojio::RingEngine&, dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
+        // self keeps this instance alive for the whole callback: never a
+        // dangling `this` (DOJIO_USAGE_GUIDELINE.md rule #1).
+        if (self->closed_) {
           return;
         }
         if (!result) {
-          stats_.udp_recv_errors += 1U;
-          recv_buf4_ = PmrVector<std::uint8_t>(static_cast<std::size_t>(k_magicsock_udp_buffer_size), resource_);
-          recv_loop_v4();
+          self->stats_.udp_recv_errors += 1U;
+          self->recv_buf4_ =
+              PmrVector<std::uint8_t>(static_cast<std::size_t>(k_magicsock_udp_buffer_size), self->resource_);
+          self->recv_loop_v4();
           return;
         }
         const auto count = static_cast<std::size_t>(result->size);
-        dispatch_udp(std::span<const std::uint8_t>(result->buffer.data(), count), result->peer);
+        self->dispatch_udp(std::span<const std::uint8_t>(result->buffer.data(), count), result->peer);
         // Restore the full datagram capacity: dojio uses size() as the
         // recv length for regular vectors, so without this the next
         // recv_from would truncate to this datagram's size.
-        recv_buf4_ = std::move(result->buffer);
-        recv_buf4_.resize(static_cast<std::size_t>(k_magicsock_udp_buffer_size));
-        recv_loop_v4();
+        self->recv_buf4_ = std::move(result->buffer);
+        self->recv_buf4_.resize(static_cast<std::size_t>(k_magicsock_udp_buffer_size));
+        self->recv_loop_v4();
       });
 }
 
@@ -432,23 +432,24 @@ void Magicsock::recv_loop_v6() {
   }
   recv_op6_ = ring_.submit(
       dojio::recv_from(fd6_, std::move(recv_buf6_)),
-      [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
-        // See recv_loop_v4: the lifetime token must be checked before `this`.
-        if (!*alive || closed_) {
+      [self = self_](dojio::RingEngine&, dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
+        // See recv_loop_v4: self must be checked before touching the state.
+        if (self->closed_) {
           return;
         }
         if (!result) {
-          stats_.udp_recv_errors += 1U;
-          recv_buf6_ = PmrVector<std::uint8_t>(static_cast<std::size_t>(k_magicsock_udp_buffer_size), resource_);
-          recv_loop_v6();
+          self->stats_.udp_recv_errors += 1U;
+          self->recv_buf6_ =
+              PmrVector<std::uint8_t>(static_cast<std::size_t>(k_magicsock_udp_buffer_size), self->resource_);
+          self->recv_loop_v6();
           return;
         }
         const auto count = static_cast<std::size_t>(result->size);
-        dispatch_udp(std::span<const std::uint8_t>(result->buffer.data(), count), result->peer);
+        self->dispatch_udp(std::span<const std::uint8_t>(result->buffer.data(), count), result->peer);
         // See recv_loop_v4: restore the full datagram capacity.
-        recv_buf6_ = std::move(result->buffer);
-        recv_buf6_.resize(static_cast<std::size_t>(k_magicsock_udp_buffer_size));
-        recv_loop_v6();
+        self->recv_buf6_ = std::move(result->buffer);
+        self->recv_buf6_.resize(static_cast<std::size_t>(k_magicsock_udp_buffer_size));
+        self->recv_loop_v6();
       });
 }
 
@@ -758,14 +759,14 @@ void Magicsock::probe_round(const NodePublic& peer) {
   if (state->probe_rounds_left > 0U) {
     state->probe_timer =
         ring_.submit(dojio::Timer{options_.probe_interval},
-                     [this, alive = alive_, peer](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+                     [self = self_, peer](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
                        if (!result) {
                          return; // cancelled: a new probe round was started
                        }
-                       if (!*alive) {
+                       if (self->closed_) {
                          return;
                        }
-                       probe_round(peer);
+                       self->probe_round(peer);
                      });
     return;
   }
@@ -788,9 +789,13 @@ void Magicsock::send_ping(PeerState& state, dojio::Ipv6Endpoint target) {
   ProbeEntry entry{};
   entry.peer = state.node;
   entry.target = target;
-  entry.timer = ring_.submit(
-      dojio::Timer{options_.probe_timeout},
-      [this, tx_id](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { outstanding_.erase(tx_id); });
+  entry.timer = ring_.submit(dojio::Timer{options_.probe_timeout},
+                             [self = self_, tx_id](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
+                               if (self->closed_) {
+                                 return;
+                               }
+                               self->outstanding_.erase(tx_id);
+                             });
   outstanding_.emplace(tx_id, entry);
   stats_.disco_pings_sent += 1U;
   send_udp(std::move(buffer), to_ip_endpoint(target));
@@ -814,17 +819,17 @@ void Magicsock::promote(PeerState& state, IpEndpoint observed) {
   }
   endpoint_index_[to_v6(observed)] = state.node;
   if (state.heartbeat_timer == dojio::k_invalid_operation_id) {
-    state.heartbeat_timer = ring_.submit(
-        dojio::Timer{options_.heartbeat_interval},
-        [this, alive = alive_, peer = state.node](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
-          if (!result) {
-            return; // cancelled: the path was promoted or torn down
-          }
-          if (!*alive) {
-            return;
-          }
-          heartbeat_tick(peer);
-        });
+    state.heartbeat_timer =
+        ring_.submit(dojio::Timer{options_.heartbeat_interval},
+                     [self = self_, peer = state.node](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+                       if (!result) {
+                         return; // cancelled: the path was promoted or torn down
+                       }
+                       if (self->closed_) {
+                         return;
+                       }
+                       self->heartbeat_tick(peer);
+                     });
   }
 }
 
@@ -863,14 +868,14 @@ void Magicsock::heartbeat_tick(const NodePublic& peer) {
   }
   state->heartbeat_timer =
       ring_.submit(dojio::Timer{options_.heartbeat_interval},
-                   [this, alive = alive_, peer](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+                   [self = self_, peer](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
                      if (!result) {
                        return; // cancelled
                      }
-                     if (!*alive) {
+                     if (self->closed_) {
                        return;
                      }
-                     heartbeat_tick(peer);
+                     self->heartbeat_tick(peer);
                    });
 }
 
@@ -893,20 +898,21 @@ void Magicsock::send_udp(PmrVector<std::uint8_t> packet, IpEndpoint target) {
     return;
   }
   stats_.udp_packets_sent += 1U;
-  ring_.submit(
-      dojio::send_to(fd, std::move(packet), target),
-      [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::SendToResult<PmrVector<std::uint8_t>>> result) {
-        if (result) {
-          if (*alive && !closed_) {
-            release_send_buffer(std::move(result->buffer));
-          }
-          return;
-        }
-        stats_.udp_send_errors += 1U;
-        if (stats_.udp_send_errors == 1U) {
-          detail::log(LogLevel::Warn, "magicsock: direct UDP send failed: {}", dojio::detail::describe(result.error()));
-        }
-      });
+  ring_.submit(dojio::send_to(fd, std::move(packet), target),
+               [self = self_](dojio::RingEngine&, dojio::Result<dojio::SendToResult<PmrVector<std::uint8_t>>> result) {
+                 if (self->closed_) {
+                   return;
+                 }
+                 if (result) {
+                   self->release_send_buffer(std::move(result->buffer));
+                   return;
+                 }
+                 self->stats_.udp_send_errors += 1U;
+                 if (self->stats_.udp_send_errors == 1U) {
+                   detail::log(LogLevel::Warn, "magicsock: direct UDP send failed: {}",
+                               dojio::detail::describe(result.error()));
+                 }
+               });
 }
 
 void Magicsock::send_packet(const NodePublic& peer, PmrVector<std::uint8_t> payload) {
@@ -1057,10 +1063,14 @@ void Magicsock::stun_round() {
     auto buffer = encode_stun_binding_request(request, "tailpeer", resource_);
     StunProbe probe{};
     probe.server = server;
-    probe.timer = ring_.submit(dojio::Timer{options_.stun_timeout},
-                               [this, tx_id = request.tx_id](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
-                                 stun_pending_.erase(tx_id);
-                               });
+    probe.timer =
+        ring_.submit(dojio::Timer{options_.stun_timeout},
+                     [self = self_, tx_id = request.tx_id](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
+                       if (self->closed_) {
+                         return;
+                       }
+                       self->stun_pending_.erase(tx_id);
+                     });
     stun_pending_.emplace(request.tx_id, probe);
     stats_.stun_requests_sent += 1U;
     send_udp(std::move(buffer), server);
@@ -1083,14 +1093,14 @@ void Magicsock::stun_round() {
     stun_failure_streak_ = 0;
   }
   stun_timer_ = ring_.submit(dojio::Timer{stun_delay},
-                             [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+                             [self = self_](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
                                if (!result) {
                                  return; // cancelled
                                }
-                               if (!*alive) {
+                               if (self->closed_) {
                                  return;
                                }
-                               stun_round();
+                               self->stun_round();
                              });
 }
 

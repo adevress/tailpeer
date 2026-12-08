@@ -39,4 +39,7 @@
 - Avoid the usage of <iostream> and <fstream>
  - Prefer the usage of libfmt or std::format for formatting
  - Prefer dojio ( https://github.com/radiostreams/dojio ) if you can use asynchronous I/O
+ - Every dojio interaction (callbacks, `BoxPtr`, `SharedValue`, `Channel`, `RingEngine`) must
+   follow `misc/DOJIO_USAGE_GUIDELINE.md`. In particular never capture `this` in a dojio
+   completion callback: capture a `dojio::SharedValue` self-handle by value and call through it
 

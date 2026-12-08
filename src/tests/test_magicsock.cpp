@@ -779,7 +779,7 @@ TEST_CASE("heartbeat keeps a re-punched direct path alive") {
       [&] {
         // B goes away: silence must demote A, then re-punch.
         (*ms_b)->close();
-        *ms_b = nullptr;
+        ms_b->reset();
         const auto re_punch_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
         wait_until(
             run,

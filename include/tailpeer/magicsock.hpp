@@ -94,10 +94,12 @@ struct MagicsockStats {
 };
 
 class Magicsock;
-/// Shared handle to a magicsock instance: captured (16 bytes) by the io_uring
-/// completion callbacks, so a magicsock with operations in flight stays alive
-/// until they complete, exactly like the other tailpeer state machines.
-using MagicsockPtr = std::shared_ptr<Magicsock>;
+/// Shared handle to a magicsock instance. It is a dojio::SharedValue (never a
+/// std::shared_ptr, per misc/DOJIO_USAGE_GUIDELINE.md rule #2): the io_uring
+/// completion callbacks capture a copy of it by value, so a magicsock with
+/// operations in flight stays alive until they complete and no callback ever
+/// dereferences a dangling `this`.
+using MagicsockPtr = dojio::SharedValue<Magicsock>;
 
 /// Magicsock: the path selector. One unconnected UDP socket per address family
 /// carries STUN, Disco (TS💬) and data packets; DERP remains the control channel
@@ -123,7 +125,11 @@ public:
   [[nodiscard]] static MagicsockPtr create(dojio::RingEngine& ring, const NodePrivate& node_key,
                                            const MagicsockOptions& options = MagicsockOptions{},
                                            std::pmr::memory_resource* resource = default_resource()) {
-    return std::make_shared<Magicsock>(ring, node_key, options, resource);
+    auto self = MagicsockPtr::make(resource, ring, node_key, options, resource);
+    // Hold a self-reference so the completion callbacks can capture a strong
+    // handle by value (see self_); close() drops it to break the cycle.
+    self->self_ = self;
+    return self;
   }
 
   Magicsock(const Magicsock&) = delete;
@@ -164,11 +170,6 @@ public:
   [[nodiscard]] const MagicsockStats& stats() const noexcept { return stats_; }
   [[nodiscard]] std::optional<std::uint16_t> udp4_port() const noexcept;
   [[nodiscard]] std::optional<std::uint16_t> udp6_port() const noexcept;
-  /// Shared liveness flag captured (by value, via SharedValue — never a
-  /// std::shared_ptr) by the dojio completion callbacks, per
-  /// misc/DOJIO_USAGE_GUIDELINE.md rule #2. Cleared by close(); a callback that
-  /// fires after teardown reads the flag and never touches `this`.
-  [[nodiscard]] dojio::SharedValue<bool> alive_flag() const noexcept { return alive_; }
 
   [[nodiscard]] dojio::RingEngine& ring() noexcept { return ring_; }
   [[nodiscard]] NodePublic node_public() const noexcept { return node_key_.public_key(); }
@@ -278,7 +279,12 @@ private:
   std::uint32_t stun_round_responses_ = 0;
   bool started_ = false;
   bool closed_ = false;
-  dojio::SharedValue<bool> alive_;
+  /// Strong self-handle captured by value in every dojio completion callback
+  /// (misc/DOJIO_USAGE_GUIDELINE.md rules #1/#2): the callback keeps this
+  /// magicsock alive for its whole execution, so it never reads a freed
+  /// `this`. Cleared by close() (and therefore by the destructor) to break the
+  /// self-reference cycle.
+  dojio::SharedValue<Magicsock> self_;
 };
 
 /// True when the IPv6 endpoint is an IPv4-mapped address (::ffff:a.b.c.d).
