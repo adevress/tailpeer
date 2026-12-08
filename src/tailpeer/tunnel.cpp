@@ -182,7 +182,9 @@ void AsyncConnection::read_loop() {
   ring_.submit(
       dojio::recv(fd_, std::move(buffer)),
       [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::RecvResult<PmrVector<std::uint8_t>>> result) {
-        if (closed_ || !*alive) {
+        // Check the lifetime token first: `this` may already be gone when a
+        // queued completion runs after the session has been destroyed.
+        if (!*alive || closed_) {
           return;
         }
         if (!result) {
@@ -235,7 +237,9 @@ void AsyncConnection::write_loop() {
   ring_.submit(
       dojio::send(fd_, std::move(bytes)),
       [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::SendResult<PmrVector<std::uint8_t>>> result) {
-        if (closed_ || !*alive) {
+        // Check the lifetime token first: `this` may already be gone when a
+        // queued completion runs after the session has been destroyed.
+        if (!*alive || closed_) {
           return;
         }
         if (!result) {
@@ -1693,7 +1697,9 @@ void DerpServer::accept_loop() {
   }
   ring_.submit(dojio::accept(fd_), [this, alive = alive_](dojio::RingEngine&,
                                                           dojio::Result<dojio::AcceptResult> result) {
-    if (closed_ || !*alive) {
+    // Check the lifetime token before `this`: a queued accept completion may
+    // run after the server has been destroyed.
+    if (!*alive || closed_) {
       return;
     }
     if (!result) {
@@ -1794,7 +1800,9 @@ void DerpClient::connect(dojio::Ipv4Endpoint endpoint, ReadyHandler on_ready, Er
       dojio::connect(descriptor, endpoint),
       [this, alive = alive_, descriptor, endpoint, on_ready = std::move(on_ready),
        on_error = std::move(on_error)](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> result) mutable {
-        if (closed_ || !*alive) {
+        // Check the lifetime token first: `this` may already be gone when a
+        // queued completion runs after the session has been destroyed.
+        if (!*alive || closed_) {
           ::close(descriptor.value());
           return;
         }

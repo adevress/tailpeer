@@ -404,7 +404,9 @@ void Magicsock::recv_loop_v4() {
   recv_op4_ = ring_.submit(
       dojio::recv_from(fd4_, std::move(recv_buf4_)),
       [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
-        if (closed_ || !*alive) {
+        // Check the lifetime token first: `this` may already be gone when a
+        // queued completion runs after the Magicsock has been destroyed.
+        if (!*alive || closed_) {
           return;
         }
         if (!result) {
@@ -431,7 +433,8 @@ void Magicsock::recv_loop_v6() {
   recv_op6_ = ring_.submit(
       dojio::recv_from(fd6_, std::move(recv_buf6_)),
       [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
-        if (closed_ || !*alive) {
+        // See recv_loop_v4: the lifetime token must be checked before `this`.
+        if (!*alive || closed_) {
           return;
         }
         if (!result) {
@@ -894,7 +897,7 @@ void Magicsock::send_udp(PmrVector<std::uint8_t> packet, IpEndpoint target) {
       dojio::send_to(fd, std::move(packet), target),
       [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::SendToResult<PmrVector<std::uint8_t>>> result) {
         if (result) {
-          if (!closed_ && *alive) {
+          if (*alive && !closed_) {
             release_send_buffer(std::move(result->buffer));
           }
           return;

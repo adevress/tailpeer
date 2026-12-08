@@ -39,9 +39,10 @@ function(tailpeer_add_test target_name)
 
   add_executable(${target_name})
   target_sources(${target_name} PRIVATE ${TEST_SOURCES})
-  target_link_libraries(${target_name} PUBLIC doctest::doctest ${TEST_LIBS} ${TAILPEER_COMMON_LINK_FLAGS})
+  target_link_libraries(${target_name} PUBLIC doctest::doctest ${TEST_LIBS})
   target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tailpeer)
   target_compile_options(${target_name} PRIVATE ${TAILPEER_COMMON_FLAGS})
+  target_link_options(${target_name} PRIVATE ${TAILPEER_COMMON_LINK_FLAGS})
   target_compile_definitions(${target_name} PRIVATE ${TEST_DEFINITIONS})
   add_test(NAME ${target_name}_exe COMMAND ${target_name})
 endfunction()
@@ -54,8 +55,9 @@ function(tailpeer_add_bench target_name)
 
   add_executable(${target_name})
   target_sources(${target_name} PRIVATE ${BENCH_SOURCES})
-  target_link_libraries(${target_name} PRIVATE nanobench::nanobench ${BENCH_LIBS} ${TAILPEER_COMMON_LINK_FLAGS})
+  target_link_libraries(${target_name} PRIVATE nanobench::nanobench ${BENCH_LIBS})
   target_compile_options(${target_name} PRIVATE ${TAILPEER_COMMON_FLAGS})
+  target_link_options(${target_name} PRIVATE ${TAILPEER_COMMON_LINK_FLAGS})
 endfunction()
 
 function(tailpeer_add_demo target_name)
@@ -66,8 +68,9 @@ function(tailpeer_add_demo target_name)
 
   add_executable(${target_name})
   target_sources(${target_name} PRIVATE ${DEMO_SOURCES})
-  target_link_libraries(${target_name} PRIVATE ${DEMO_LIBS} ${TAILPEER_COMMON_LINK_FLAGS})
+  target_link_libraries(${target_name} PRIVATE ${DEMO_LIBS})
   target_compile_options(${target_name} PRIVATE ${TAILPEER_COMMON_FLAGS})
+  target_link_options(${target_name} PRIVATE ${TAILPEER_COMMON_LINK_FLAGS})
 endfunction()
 
 set(TAILPEER_SOURCES

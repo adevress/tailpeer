@@ -66,6 +66,30 @@ endif()
 if(TAILPEER_LTO AND NOT TAILPEER_SANITIZER_ADDRESS AND NOT TAILPEER_SANITIZER_UNDEFINED
    AND NOT TAILPEER_SANITIZER_MEMORY)
   list(APPEND TAILPEER_COMMON_FLAGS "-flto")
+  # -flto must also reach the link step: with GCC the linker plugin is only
+  # loaded when the driver sees -flto, and the tests/demos/benches link
+  # libtailpeer.a directly.
+  list(APPEND TAILPEER_COMMON_LINK_FLAGS "-flto")
+
+  # A static archive of LTO objects (libtailpeer.a) needs an LTO-aware ar/ranlib,
+  # otherwise its symbol index is written without the LTO symbols and every
+  # consumer fails to link with "undefined reference to tailpeer::...". GCC
+  # ships gcc-ar/gcc-ranlib for exactly that purpose, but CMake defaults to the
+  # bare binutils ar/ranlib. Pick the wrappers when GCC is the compiler so a
+  # plain `cmake -S . -B build` build works without extra flags (the Nix recipe
+  # already passes them explicitly).
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    find_program(TAILPEER_GCC_AR NAMES gcc-ar)
+    find_program(TAILPEER_GCC_RANLIB NAMES gcc-ranlib)
+    if(TAILPEER_GCC_AR AND TAILPEER_GCC_RANLIB)
+      set(CMAKE_AR "${TAILPEER_GCC_AR}" CACHE FILEPATH "" FORCE)
+      set(CMAKE_RANLIB "${TAILPEER_GCC_RANLIB}" CACHE FILEPATH "" FORCE)
+      # the compiler info file re-sets CMAKE_AR/CMAKE_RANLIB as plain variables
+      # after the cache is read, so shadow them here for rule generation too
+      set(CMAKE_AR "${TAILPEER_GCC_AR}")
+      set(CMAKE_RANLIB "${TAILPEER_GCC_RANLIB}")
+    endif()
+  endif()
 endif()
 
 if(TAILPEER_COVERAGE)

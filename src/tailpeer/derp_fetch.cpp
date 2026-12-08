@@ -222,6 +222,12 @@ private:
         map = std::move(*stale);
       }
     }
+    // Break the self-reference cycle: self_ holds a strong reference to this
+    // state, so a completed fetch would otherwise stay alive forever. The local
+    // keeps this alive through the callback and drops the last reference on
+    // scope exit (resetting the member directly would write to this object's
+    // own freed storage).
+    [[maybe_unused]] auto self = std::move(self_);
     auto callback = std::move(callback_);
     callback(std::move(map));
   }

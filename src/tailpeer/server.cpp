@@ -151,7 +151,9 @@ private:
         dojio::recv_from(fd_, std::move(recv_buf_)),
         [this, alive = alive_](dojio::RingEngine&,
                                dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
-          if (closed_ || !*alive) {
+          // Check the lifetime token first: `this` may already be gone when a
+          // queued completion runs after the server has been destroyed.
+          if (!*alive || closed_) {
             return;
           }
           if (!result) {
