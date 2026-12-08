@@ -7,6 +7,7 @@
 #include <string>
 #include <utility>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/timer.hpp>
 #include <fmt/format.h>
 
@@ -70,9 +71,14 @@ public:
              std::pmr::memory_resource* resource)
       : ring_(ring), options_(std::move(options)), callback_(std::move(callback)), resource_(resource) {}
 
-  ~FetchState() = default;
+  ~FetchState() { *alive_ = false; }
 
-  void start() {
+  /// The state is owned by a dojio::SharedValue (never a std::shared_ptr, per
+  /// misc/DOJIO_USAGE_GUIDELINE.md rule #2); the dojio completion callbacks below
+  /// capture a copy of it by value, which keeps the fetch state alive while
+  /// operations are in flight.
+  void start(dojio::SharedValue<FetchState> self) {
+    self_ = std::move(self);
     const auto cached = cache_get(cache_key(options_));
     if (cached && cache_fresh(*cached, options_.cache_max_age)) {
       auto map = parse_derp_map_json(cached->body, resource_);
@@ -96,11 +102,8 @@ public:
     }
     url_ = std::move(*parsed);
 
-    auto self = shared_from_this();
-    // Deliberate strong ownership: nothing else keeps the fetch state alive
-    // while kiwaii's HTTP callbacks (all weak) are in flight.
-    timer_ = ring_.submit(dojio::Timer{options_.timeout}, [self](dojio::RingEngine&,
-                                                                 dojio::Result<dojio::TimeoutResult> result) {
+    timer_ = ring_.submit(dojio::Timer{options_.timeout}, [self = self_](dojio::RingEngine&,
+                                                                         dojio::Result<dojio::TimeoutResult> result) {
       if (!result) {
         return; // cancelled: the fetch finished first
       }
@@ -111,13 +114,8 @@ public:
     const std::string host{url_.host};
     resolve_ipv4(
         ring_, host, url_.port,
-        [self = shared_from_this()](Result<dojio::Ipv4Endpoint> endpoint) { self->on_resolved(std::move(endpoint)); },
-        resource_);
+        [self = self_](Result<dojio::Ipv4Endpoint> endpoint) { self->on_resolved(std::move(endpoint)); }, resource_);
   }
-
-  [[nodiscard]] std::shared_ptr<FetchState> shared_from_this() { return self_.lock(); }
-
-  void set_self(const std::shared_ptr<FetchState>& self) { self_ = self; }
 
 private:
   void on_resolved(Result<dojio::Ipv4Endpoint> endpoint) {
@@ -138,10 +136,8 @@ private:
     http_ = std::make_unique<kiwaii::http::HttpClient>(ring_, options);
 
     const std::string target = endpoint_to_string(*endpoint);
-    const std::weak_ptr<FetchState> weak = self_;
-    http_->connect(*endpoint, [weak, target](dojio::Result<void> result) {
-      auto self = weak.lock();
-      if (!self || self->done_) {
+    http_->connect(*endpoint, [self = self_, alive = alive_, target](dojio::Result<void> result) {
+      if (!*alive || self->done_) {
         return;
       }
       if (!result) {
@@ -160,9 +156,8 @@ private:
     if (!stale_etag_.empty()) {
       request.headers.set("If-None-Match", stale_etag_);
     }
-    const std::weak_ptr<FetchState> weak = self_;
-    http_->request(std::move(request), [weak](dojio::Result<kiwaii::http::Response> result) {
-      if (auto self = weak.lock()) {
+    http_->request(std::move(request), [self = self_, alive = alive_](dojio::Result<kiwaii::http::Response> result) {
+      if (*alive && !self->done_) {
         self->on_response(std::move(result));
       }
     });
@@ -240,7 +235,8 @@ private:
   std::string stale_body_;
   std::string stale_etag_;
   dojio::OperationId timer_{};
-  std::weak_ptr<FetchState> self_;
+  dojio::SharedValue<FetchState> self_;
+  dojio::SharedValue<bool> alive_ = dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), true);
   bool done_ = false;
 };
 
@@ -248,9 +244,8 @@ private:
 
 void fetch_derp_map(dojio::RingEngine& ring, DerpMapFetchOptions options, DerpMapFetchCallback callback,
                     std::pmr::memory_resource* resource) {
-  auto state = std::make_shared<FetchState>(ring, std::move(options), std::move(callback), resource);
-  state->set_self(state);
-  state->start();
+  auto state = dojio::SharedValue<FetchState>::make(resource, ring, std::move(options), std::move(callback), resource);
+  state->start(state);
 }
 
 } // namespace tailpeer::detail

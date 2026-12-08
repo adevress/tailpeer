@@ -85,22 +85,7 @@ std::int32_t unlinkat_fd(std::int32_t dirfd, const char* path, std::uint32_t fla
   return 0;
 }
 
-std::int32_t pipe_fd(std::int32_t* fds, [[maybe_unused]] std::int32_t flags) {
-#if defined(__linux__)
-  if (::pipe2(fds, flags) != 0) {
-    return -errno;
-  }
-#else
-  // pipe2(2) is Linux-specific: fall back to pipe(2) and ignore the flags
-  if (::pipe(fds) != 0) {
-    return -errno;
-  }
-#endif
-  return 0;
-}
-
-std::int32_t sendmsg_fd(std::int32_t fd, MsgScratch& scratch, const void* buf, std::uint64_t len,
-                        std::uint32_t flags) {
+std::int32_t sendmsg_fd(std::int32_t fd, MsgScratch& scratch, const void* buf, std::uint64_t len, std::uint32_t flags) {
   // the inline path never went through Action::fill_sqe, so the msghdr is rebuilt here
   // from the scratch; the C msghdr / iovec types only appear at this syscall boundary
   msghdr msg{};
@@ -119,8 +104,7 @@ std::int32_t sendmsg_fd(std::int32_t fd, MsgScratch& scratch, const void* buf, s
   return static_cast<std::int32_t>(n);
 }
 
-std::int32_t recvmsg_fd(std::int32_t fd, MsgScratch& scratch, void* buf, std::uint64_t capacity,
-                        std::uint32_t flags) {
+std::int32_t recvmsg_fd(std::int32_t fd, MsgScratch& scratch, void* buf, std::uint64_t capacity, std::uint32_t flags) {
   msghdr msg{};
   msg.msg_name = scratch.addr.data();
   msg.msg_namelen = static_cast<socklen_t>(k_sockaddr_storage_size);
@@ -137,6 +121,20 @@ std::int32_t recvmsg_fd(std::int32_t fd, MsgScratch& scratch, void* buf, std::ui
   // decode the endpoint from scratch.addr
   scratch.msg.msg_namelen = static_cast<std::uint32_t>(msg.msg_namelen);
   return static_cast<std::int32_t>(n);
+}
+
+std::int32_t pipe_fd(std::int32_t* fds, [[maybe_unused]] std::int32_t flags) {
+#if defined(__linux__)
+  if (::pipe2(fds, flags) != 0) {
+    return -errno;
+  }
+#else
+  // pipe2(2) is Linux-specific: fall back to pipe(2) and ignore the flags
+  if (::pipe(fds) != 0) {
+    return -errno;
+  }
+#endif
+  return 0;
 }
 
 struct stat statx_to_stat([[maybe_unused]] const void* data, [[maybe_unused]] std::uint64_t size) {

@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/operations.hpp>
 #include <dojio/ring_engine.hpp>
@@ -83,6 +84,13 @@ public:
   /// Sends an application packet to dest through the relay.
   void send_packet(const NodePublic& dest, PmrVector<std::uint8_t> payload);
   void close();
+
+  /// Shared liveness flag captured (by value, via SharedValue — never a
+  /// std::shared_ptr) by the dojio completion callbacks, per
+  /// misc/DOJIO_USAGE_GUIDELINE.md rule #2. Cleared by close()/the destructor;
+  /// a callback that fires after teardown reads the flag and never touches
+  /// `this`.
+  [[nodiscard]] dojio::SharedValue<bool> alive_flag() const noexcept { return alive_; }
 
   [[nodiscard]] bool ready() const noexcept { return phase_ == Phase::Ready; }
   [[nodiscard]] bool closed() const noexcept { return phase_ == Phase::Closed; }
@@ -162,6 +170,7 @@ private:
   dojio::OperationId send_op_{};
   dojio::OperationId ping_timer_{};
   std::uint64_t ping_counter_ = 0;
+  dojio::SharedValue<bool> alive_;
   /// Set when a Ping is outstanding; cleared by the relay's Pong/KeepAlive. A
   /// second 30s tick with no reply means the TCP connection is half-open (a
   /// NATed idle connection can stay "connected" for ~15 min otherwise).

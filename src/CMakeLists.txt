@@ -19,11 +19,11 @@ function(tailpeer_add_library target_name)
   )
   target_link_libraries(${target_name}
     PUBLIC
-      $<BUILD_INTERFACE:tl::expected>
-      dojio
+      $<BUILD_INTERFACE:tailpeer_ext::tl_expected>
+      tailpeer_ext::dojio
       ${LIB_PUBLIC_LIBS}
     PRIVATE
-      $<BUILD_INTERFACE:fmt::fmt>
+      tailpeer_kiwaii
       tailpeer_crypto
       ${LIB_PRIVATE_LIBS}
   )
@@ -39,7 +39,7 @@ function(tailpeer_add_test target_name)
 
   add_executable(${target_name})
   target_sources(${target_name} PRIVATE ${TEST_SOURCES})
-  target_link_libraries(${target_name} PUBLIC doctest ${TEST_LIBS} ${TAILPEER_COMMON_LINK_FLAGS})
+  target_link_libraries(${target_name} PUBLIC doctest::doctest ${TEST_LIBS} ${TAILPEER_COMMON_LINK_FLAGS})
   target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tailpeer)
   target_compile_options(${target_name} PRIVATE ${TAILPEER_COMMON_FLAGS})
   target_compile_definitions(${target_name} PRIVATE ${TEST_DEFINITIONS})
@@ -113,7 +113,6 @@ set(TAILPEER_HEADERS
 tailpeer_add_library(tailpeer
   SOURCES ${TAILPEER_SOURCES}
   HEADERS ${TAILPEER_HEADERS}
-  PRIVATE_LIBS kiwaii
 )
 
 target_include_directories(tailpeer PRIVATE
@@ -138,7 +137,7 @@ if(TAILPEER_BUILD_TESTS)
       tests/test_magicsock.cpp
       tests/test_hole_punching.cpp
       tests/test_derp_fetch.cpp
-    LIBS tailpeer fmt::fmt kiwaii
+    LIBS tailpeer tailpeer_kiwaii
   )
 endif()
 
@@ -158,19 +157,19 @@ endif()
 if(TAILPEER_BUILD_DEMOS)
   tailpeer_add_demo(demo_loopback_derp_tunnel
     SOURCES demos/demo_loopback_derp_tunnel.cpp
-    LIBS tailpeer fmt::fmt kiwaii
+    LIBS tailpeer tailpeer_kiwaii
   )
   tailpeer_add_demo(tailpeer_cli
     SOURCES demos/tailpeer_cli.cpp
-    LIBS tailpeer fmt::fmt kiwaii
+    LIBS tailpeer tailpeer_kiwaii
   )
   tailpeer_add_demo(listen_connect_server
     SOURCES demos/listen_connect_server.cpp
-    LIBS tailpeer fmt::fmt kiwaii
+    LIBS tailpeer tailpeer_kiwaii
   )
   tailpeer_add_demo(listen_connect_client
     SOURCES demos/listen_connect_client.cpp
-    LIBS tailpeer fmt::fmt kiwaii
+    LIBS tailpeer tailpeer_kiwaii
   )
   set_target_properties(tailpeer_cli PROPERTIES OUTPUT_NAME tailpeer)
 endif()

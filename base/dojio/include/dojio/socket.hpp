@@ -90,15 +90,15 @@ struct Ipv4Endpoint {
   std::uint32_t address = 0;
   std::uint16_t port = 0;
 
-  /// Endpoints are value types: member-wise ordering, which also makes std::variant
-  /// of endpoints equality-comparable and usable as a std::map key.
-  constexpr auto operator<=>(const Ipv4Endpoint&) const = default;
-
   /// 127.0.0.1:port
   static constexpr Ipv4Endpoint loopback(std::uint16_t port) { return Ipv4Endpoint{0x7F000001u, port}; }
 
   /// Parses a dotted-quad IPv4 address (e.g. "127.0.0.1") with a port, both in host byte order.
   static Result<Ipv4Endpoint> parse(std::string_view ip, std::uint16_t port);
+
+  /// Endpoints are value types: member-wise ordering, which also makes std::variant
+  /// of endpoints equality-comparable and usable as a std::map key.
+  constexpr auto operator<=>(const Ipv4Endpoint&) const = default;
 };
 
 /// An IPv6 endpoint: the 16 address bytes (as produced by inet_pton, i.e. network
@@ -106,10 +106,6 @@ struct Ipv4Endpoint {
 struct Ipv6Endpoint {
   std::array<std::uint8_t, 16> address{};
   std::uint16_t port = 0;
-
-  /// Endpoints are value types: member-wise ordering, which also makes std::variant
-  /// of endpoints equality-comparable and usable as a std::map key.
-  constexpr auto operator<=>(const Ipv6Endpoint&) const = default;
 
   /// [::1]:port
   static constexpr Ipv6Endpoint loopback(std::uint16_t port) {
@@ -121,6 +117,10 @@ struct Ipv6Endpoint {
 
   /// Parses an IPv6 address (e.g. "::1") with a port in host byte order.
   static Result<Ipv6Endpoint> parse(std::string_view ip, std::uint16_t port);
+
+  /// Endpoints are value types: member-wise ordering, which also makes std::variant
+  /// of endpoints equality-comparable and usable as a std::map key.
+  constexpr auto operator<=>(const Ipv6Endpoint&) const = default;
 };
 
 /// An IP endpoint of either address family: the address type used by the datagram

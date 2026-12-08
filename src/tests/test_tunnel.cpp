@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/ring_engine.hpp>
 #include <tailpeer/client.hpp>
 #include <tailpeer/server.hpp>
@@ -339,10 +340,13 @@ struct LinkConfig {
 /// a different, currently unsupported retry path). Delivery is asynchronous (a
 /// zero-duration dojio timer), like the real dojio transports, so the two
 /// sessions never re-enter each other on the stack.
-class LossyLink : public PacketTransport, public std::enable_shared_from_this<LossyLink> {
+class LossyLink : public PacketTransport {
 public:
   LossyLink(dojio::RingEngine& ring, std::shared_ptr<std::weak_ptr<TunnelSession>> peer, LinkConfig config)
-      : ring_(ring), peer_(std::move(peer)), queue_(default_resource()), config_(config) {}
+      : ring_(ring), peer_(std::move(peer)), queue_(default_resource()), config_(config),
+        alive_(dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), true)) {}
+
+  ~LossyLink() { *alive_ = false; }
 
   void send_packet(PmrVector<std::uint8_t> payload) override {
     sent += 1U;
@@ -361,12 +365,12 @@ public:
     if (!flush_pending_) {
       flush_pending_ = true;
       ring_.submit(dojio::Timer{std::chrono::nanoseconds{0}},
-                   [self = shared_from_this()](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
-                     if (!result) {
+                   [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+                     if (!result || !*alive) {
                        return;
                      }
-                     self->flush_pending_ = false;
-                     self->flush();
+                     flush_pending_ = false;
+                     flush();
                    });
     }
   }
@@ -402,6 +406,7 @@ private:
   PmrDeque<PmrVector<std::uint8_t>> queue_;
   LinkConfig config_;
   bool flush_pending_ = false;
+  dojio::SharedValue<bool> alive_;
 };
 
 std::vector<std::byte> make_pattern(std::size_t size) {
@@ -423,6 +428,63 @@ struct TransferOutcome {
   std::string error;
 };
 
+/// State of one run_transfer iteration. Travels between the dojio completion
+/// callbacks as a dojio::SharedValue captured by value (DOJIO_USAGE_GUIDELINE.md
+/// rules #1/#2); the read/write loops resubmit through the free functions below
+/// directly (no std::function self-reference, rule #4).
+struct LossyTransferState {
+  std::shared_ptr<TunnelSession> a;
+  std::shared_ptr<TunnelSession> b;
+  std::shared_ptr<LossyLink> link_a;
+  std::shared_ptr<LossyLink> link_b;
+  std::vector<std::byte> received;
+  std::size_t written = 0;
+  bool done = false;
+  std::string error;
+  TcpStream sender;
+};
+
+void lossy_read_next(dojio::SharedValue<LossyTransferState> state, TcpStream stream) {
+  auto buffer = std::vector<std::byte>(k_transfer_chunk);
+  stream.read(std::move(buffer), [state, stream](dojio::RingEngine&,
+                                                 Result<dojio::ReadResult<std::vector<std::byte>>> result) mutable {
+    if (!result) {
+      state->error = result.error().message;
+      state->done = true;
+      return;
+    }
+    auto bytes = std::move(result->buffer);
+    const auto count = static_cast<std::size_t>(result->size);
+    if (count == 0U) {
+      state->done = true;
+      return;
+    }
+    state->received.insert(state->received.end(), bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(count));
+    lossy_read_next(state, stream);
+  });
+}
+
+void lossy_write_next(dojio::SharedValue<LossyTransferState> state, std::span<const std::byte> expected) {
+  if (state->written >= k_transfer_total) {
+    state->sender.close_write([state](dojio::RingEngine&, Result<void>) {});
+    return;
+  }
+  auto bytes =
+      std::vector<std::byte>(expected.begin() + static_cast<std::ptrdiff_t>(state->written),
+                             expected.begin() + static_cast<std::ptrdiff_t>(state->written + k_transfer_chunk));
+  state->written += k_transfer_chunk;
+  state->sender.write(
+      std::move(bytes),
+      [state, expected](dojio::RingEngine&, Result<dojio::WriteResult<std::vector<std::byte>>> result) mutable {
+        if (!result) {
+          state->error = result.error().message;
+          state->done = true;
+          return;
+        }
+        lossy_write_next(state, expected);
+      });
+}
+
 /// Transfers k_transfer_total bytes from session A to session B over a simulated
 /// direct path and verifies the received bytes. Loss/reorder/duplication must be
 /// recovered by the reliable stream transport, never by a lossless link.
@@ -440,18 +502,7 @@ TransferOutcome run_transfer(const LinkConfig& config) {
   const auto key_b = NodePrivate::generate();
   const auto psk = PresharedKey::generate();
 
-  struct State {
-    std::shared_ptr<TunnelSession> a;
-    std::shared_ptr<TunnelSession> b;
-    std::shared_ptr<LossyLink> link_a;
-    std::shared_ptr<LossyLink> link_b;
-    std::vector<std::byte> received;
-    std::size_t written = 0;
-    bool done = false;
-    std::string error;
-    TcpStream sender;
-  };
-  auto state = std::make_shared<State>();
+  auto state = dojio::SharedValue<LossyTransferState>::make(std::pmr::new_delete_resource());
   auto peer_a = std::make_shared<std::weak_ptr<TunnelSession>>();
   auto peer_b = std::make_shared<std::weak_ptr<TunnelSession>>();
 
@@ -462,35 +513,10 @@ TransferOutcome run_transfer(const LinkConfig& config) {
   *peer_a = state->a;
   *peer_b = state->b;
 
-  state->b->set_handlers(
-      [state](std::uint16_t, TcpStream stream) {
-        auto stream_ptr = std::make_shared<TcpStream>(stream);
-        auto read_next = std::make_shared<std::function<void()>>();
-        *read_next = [state, stream_ptr, read_next]() {
-          auto buffer = std::vector<std::byte>(k_transfer_chunk);
-          stream_ptr->read(
-              std::move(buffer),
-              [state, read_next](dojio::RingEngine&, Result<dojio::ReadResult<std::vector<std::byte>>> result) mutable {
-                if (!result) {
-                  state->error = result.error().message;
-                  state->done = true;
-                  return;
-                }
-                auto bytes = std::move(result->buffer);
-                const auto count = static_cast<std::size_t>(result->size);
-                if (count == 0U) {
-                  state->done = true;
-                  return;
-                }
-                state->received.insert(state->received.end(), bytes.begin(),
-                                       bytes.begin() + static_cast<std::ptrdiff_t>(count));
-                (*read_next)();
-              });
-        };
-        (*read_next)();
-      },
-      [](std::uint16_t, UdpFlow flow) { flow.close(); }, [](IpEndpoint, TcpStream stream) { stream.close(); },
-      [](IpEndpoint, UdpFlow flow) { flow.close(); });
+  state->b->set_handlers([state](std::uint16_t, TcpStream stream) { lossy_read_next(state, std::move(stream)); },
+                         [](std::uint16_t, UdpFlow flow) { flow.close(); },
+                         [](IpEndpoint, TcpStream stream) { stream.close(); },
+                         [](IpEndpoint, UdpFlow flow) { flow.close(); });
 
   auto open = state->a->open_tcp(1234);
   if (!open) {
@@ -499,39 +525,18 @@ TransferOutcome run_transfer(const LinkConfig& config) {
   }
   state->sender = std::move(*open);
 
-  auto write_next = std::make_shared<std::function<void()>>();
-  *write_next = [state, write_next, expected]() {
-    if (state->written >= k_transfer_total) {
-      state->sender.close_write([state](dojio::RingEngine&, Result<void>) {});
-      return;
-    }
-    auto bytes =
-        std::vector<std::byte>(expected.begin() + static_cast<std::ptrdiff_t>(state->written),
-                               expected.begin() + static_cast<std::ptrdiff_t>(state->written + k_transfer_chunk));
-    state->written += k_transfer_chunk;
-    state->sender.write(
-        std::move(bytes),
-        [state, write_next](dojio::RingEngine&, Result<dojio::WriteResult<std::vector<std::byte>>> result) mutable {
-          if (!result) {
-            state->error = result.error().message;
-            state->done = true;
-            return;
-          }
-          (*write_next)();
-        });
-  };
-  (*write_next)();
+  lossy_write_next(state, expected);
 
-  bool timed_out = false;
+  auto timed_out = dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), false);
   engine->submit(dojio::Timer{std::chrono::seconds(30)},
-                 [&timed_out](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { timed_out = true; });
+                 [timed_out](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { *timed_out = true; });
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(35);
-  while (!state->done && !timed_out && std::chrono::steady_clock::now() < deadline) {
+  while (!state->done && !*timed_out && std::chrono::steady_clock::now() < deadline) {
     engine->process(dojio::RingEngine::ProcessMode::WaitOnce);
   }
 
-  outcome.completed = state->done && !timed_out;
-  outcome.timed_out = timed_out || (!state->done && std::chrono::steady_clock::now() >= deadline);
+  outcome.completed = state->done && !*timed_out;
+  outcome.timed_out = *timed_out || (!state->done && std::chrono::steady_clock::now() >= deadline);
   outcome.received = state->received.size();
   outcome.data_ok = state->received == expected;
   outcome.error = state->error;
@@ -674,12 +679,12 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
       [](std::uint16_t, UdpFlow flow) { flow.close(); }, [](IpEndpoint, TcpStream stream) { stream.close(); },
       [](IpEndpoint, UdpFlow flow) { flow.close(); });
 
-  auto pump = [&engine](const std::function<bool()>& done) {
-    bool timed_out = false;
+  auto pump = [&engine](const auto& done) {
+    auto timed_out = dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), false);
     engine->submit(dojio::Timer{std::chrono::seconds(5)},
-                   [&timed_out](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { timed_out = true; });
+                   [timed_out](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { *timed_out = true; });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
-    while (!done() && !timed_out && std::chrono::steady_clock::now() < deadline) {
+    while (!done() && !*timed_out && std::chrono::steady_clock::now() < deadline) {
       engine->process(dojio::RingEngine::ProcessMode::WaitOnce);
     }
     return done();
@@ -715,6 +720,24 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
   server->close();
 }
 
+/// One datagram read iteration; resubmits through this free function directly
+/// (no std::function self-reference, DOJIO_USAGE_GUIDELINE.md rule #4).
+void udp_read_next(std::vector<std::string>* datagrams, UdpFlow flow) {
+  flow.recv_datagram(
+      std::vector<std::byte>(64),
+      [datagrams, flow](dojio::RingEngine&, Result<dojio::ReadResult<std::vector<std::byte>>> result) mutable {
+        if (!result) {
+          return;
+        }
+        std::string text;
+        for (std::size_t i = 0; i < static_cast<std::size_t>(result->size); i += 1U) {
+          text.push_back(static_cast<char>(result->buffer[i]));
+        }
+        datagrams->push_back(std::move(text));
+        udp_read_next(datagrams, std::move(flow));
+      });
+}
+
 TEST_CASE("a forged tunnel epoch cannot reset replay protection") {
   // The clear epoch||counter header is authenticated as AEAD associated data and
   // the receiver must not mutate its replay window before the tag verifies.
@@ -737,26 +760,10 @@ TEST_CASE("a forged tunnel epoch cannot reset replay protection") {
   *server_holder = server;
 
   std::vector<std::string> datagrams;
-  auto read_next = std::make_shared<std::function<void(UdpFlow)>>();
-  *read_next = [&datagrams, read_next](UdpFlow flow) {
-    flow.recv_datagram(std::vector<std::byte>(64),
-                       [&datagrams, read_next, flow](dojio::RingEngine&,
-                                                     Result<dojio::ReadResult<std::vector<std::byte>>> result) mutable {
-                         if (!result) {
-                           return;
-                         }
-                         std::string text;
-                         for (std::size_t i = 0; i < static_cast<std::size_t>(result->size); i += 1U) {
-                           text.push_back(static_cast<char>(result->buffer[i]));
-                         }
-                         datagrams.push_back(std::move(text));
-                         (*read_next)(std::move(flow));
-                       });
-  };
-  server->set_handlers([](std::uint16_t, TcpStream stream) { stream.close(); },
-                       [read_next](std::uint16_t, UdpFlow flow) { (*read_next)(std::move(flow)); },
-                       [](IpEndpoint, TcpStream stream) { stream.close(); },
-                       [](IpEndpoint, UdpFlow flow) { flow.close(); });
+  server->set_handlers(
+      [](std::uint16_t, TcpStream stream) { stream.close(); },
+      [datagrams = &datagrams](std::uint16_t, UdpFlow flow) { udp_read_next(datagrams, std::move(flow)); },
+      [](IpEndpoint, TcpStream stream) { stream.close(); }, [](IpEndpoint, UdpFlow flow) { flow.close(); });
 
   auto link_a = std::make_shared<DirectLink>();
   link_a->set_peer(server_holder);
@@ -772,12 +779,12 @@ TEST_CASE("a forged tunnel epoch cannot reset replay protection") {
     flow->send_datagram(std::move(bytes),
                         [](dojio::RingEngine&, Result<dojio::WriteResult<std::vector<std::byte>>>) {});
   };
-  auto pump = [&engine](const std::function<bool()>& done) {
-    bool timed_out = false;
+  auto pump = [&engine](const auto& done) {
+    auto timed_out = dojio::SharedValue<bool>::make(std::pmr::new_delete_resource(), false);
     engine->submit(dojio::Timer{std::chrono::seconds(5)},
-                   [&timed_out](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { timed_out = true; });
+                   [timed_out](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { *timed_out = true; });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
-    while (!done() && !timed_out && std::chrono::steady_clock::now() < deadline) {
+    while (!done() && !*timed_out && std::chrono::steady_clock::now() < deadline) {
       engine->process(dojio::RingEngine::ProcessMode::WaitOnce);
     }
     return done();
@@ -876,7 +883,7 @@ TEST_CASE("a relay PeerGone NotHere during bootstrap keeps a queued dial pending
   // The relay keeps answering "not here" until the server logs in.
   for (int i = 0; i < 20; i += 1) {
     engine->submit(dojio::Timer{std::chrono::milliseconds{10 * (i + 1)}},
-                   [&relay, &server_key](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
+                   [relay = relay.get(), server_key](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
                      relay->send_peer_gone(server_key.public_key(), 1U); // PeerGoneReasonNotHere
                    });
   }
@@ -891,7 +898,7 @@ TEST_CASE("a relay PeerGone NotHere during bootstrap keeps a queued dial pending
   server->set_on_tcp(echo_handler);
 
   engine->submit(dojio::Timer{std::chrono::milliseconds{150}},
-                 [&server](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
+                 [server = server.get()](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
                    server->start([](dojio::RingEngine&, Result<Addr>) {});
                  });
 

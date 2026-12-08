@@ -5,6 +5,7 @@
 #include <memory>
 #include <utility>
 
+#include <dojio/dojio_memory.hpp>
 #include <fmt/format.h>
 
 #include <kiwaii/dns/resolver.hpp>
@@ -34,13 +35,14 @@ void resolve_ipv4(dojio::RingEngine& ring, std::string_view host, std::uint16_t 
         make_error(ErrorOpcode::IoFailure, fmt::format("cannot create DNS resolver for '{}'", host_name))));
     return;
   }
-  auto shared = std::make_shared<kiwaii::dns::Resolver>(std::move(*resolver));
-  auto state = std::make_shared<ResolveIpv4Callback>(std::move(callback));
-  (void)resource;
+  // The resolver and the callback travel to the resolver's completion callback as
+  // dojio::SharedValue copies (value semantics), never as std::shared_ptr, per
+  // misc/DOJIO_USAGE_GUIDELINE.md rules #1/#2.
+  auto shared = dojio::SharedValue<kiwaii::dns::Resolver>::make(std::pmr::new_delete_resource(), std::move(*resolver));
+  auto state = dojio::SharedValue<ResolveIpv4Callback>::make(resource, std::move(callback));
   shared->resolve(
       host_name, kiwaii::dns::RecordType::A,
       [shared, state, port, host_name](dojio::Result<std::vector<kiwaii::dns::ResourceRecord>> result) {
-        (void)shared;
         if (!result) {
           (*state)(
               tl::unexpected(make_error(ErrorOpcode::IoFailure, fmt::format("DNS lookup of '{}' failed", host_name))));
@@ -75,7 +77,7 @@ struct StunResolveState {
   bool finished = false;
 };
 
-void resolve_stun_step(const std::shared_ptr<StunResolveState>& state) {
+void resolve_stun_step(dojio::SharedValue<StunResolveState> state) {
   if (state->finished) {
     return;
   }
@@ -116,7 +118,7 @@ void resolve_stun_step(const std::shared_ptr<StunResolveState>& state) {
 
 void resolve_stun_servers(dojio::RingEngine& ring, const DerpRegion& region, StunServersCallback callback,
                           std::pmr::memory_resource* resource) {
-  auto state = std::make_shared<StunResolveState>();
+  auto state = dojio::SharedValue<StunResolveState>::make(resource);
   state->ring = &ring;
   state->resource = resource;
   state->callback = std::move(callback);
