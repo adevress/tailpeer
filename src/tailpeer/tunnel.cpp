@@ -22,8 +22,17 @@
 #include "log.hpp"
 
 namespace {
-/// ChaCha20-Poly1305 authentication tag length.
-constexpr std::size_t k_aead_tag_size = 16U;
+/// First 4 bytes (little-endian) discriminator of a tunnel wire packet: the
+/// WireGuard/Noise message types plus one tailpeer control type. There is no
+/// plaintext tunnel message type (C-01).
+constexpr std::uint32_t k_wg_message_initiation = 1U;
+constexpr std::uint32_t k_wg_message_response = 2U;
+constexpr std::uint32_t k_wg_message_transport = 4U;
+/// Custom control: a responder that wants to send asks the initiator to start.
+constexpr std::uint32_t k_tunnel_handshake_request = 0x10U;
+/// Hard cap before the 64-bit transport counter could wrap: force a rekey
+/// (C-01).
+constexpr std::uint64_t k_max_transport_messages = 0xFFFFFFFFFFFF0000ULL;
 } // namespace
 
 namespace tailpeer::detail {
@@ -91,31 +100,25 @@ void put_u64(PmrVector<std::uint8_t>& out, std::uint64_t value) {
   }
 }
 
-std::array<std::uint8_t, 12> make_nonce(std::uint64_t epoch, std::uint64_t counter) {
-  std::array<std::uint8_t, 12> nonce{};
-  // Low 32 bits of the per-session epoch, then the 64-bit packet counter. The
-  // pair is unique per (session, packet): a recreated session restarts the
-  // counter at 0, so without the epoch the same AEAD nonce would be reused
-  // under the same static PSK.
-  nonce[0] = static_cast<std::uint8_t>((epoch >> 24U) & 0xFFU);
-  nonce[1] = static_cast<std::uint8_t>((epoch >> 16U) & 0xFFU);
-  nonce[2] = static_cast<std::uint8_t>((epoch >> 8U) & 0xFFU);
-  nonce[3] = static_cast<std::uint8_t>(epoch & 0xFFU);
-  for (std::size_t i = 0; i < 8U; i += 1U) {
-    nonce[11U - i] = static_cast<std::uint8_t>((counter >> (8U * i)) & 0xFFU);
-  }
-  return nonce;
+std::uint32_t read_u32_le(std::span<const std::uint8_t> data, std::size_t offset) {
+  return static_cast<std::uint32_t>(data[offset]) | (static_cast<std::uint32_t>(data[offset + 1U]) << 8U) |
+         (static_cast<std::uint32_t>(data[offset + 2U]) << 16U) |
+         (static_cast<std::uint32_t>(data[offset + 3U]) << 24U);
 }
 
-/// A fresh, non-zero per-session epoch.
-std::uint64_t random_epoch() {
-  std::array<std::uint8_t, 8> bytes{};
-  crypto::random_bytes(bytes);
+std::uint64_t read_u64_le(std::span<const std::uint8_t> data, std::size_t offset) {
   std::uint64_t value = 0;
-  for (const auto byte : bytes) {
-    value = (value << 8U) | static_cast<std::uint64_t>(byte);
+  for (std::uint32_t i = 0; i < 8U; i += 1U) {
+    value |= static_cast<std::uint64_t>(data[offset + i]) << (8U * i);
   }
-  return value == 0U ? 1U : value;
+  return value;
+}
+
+void put_u32_le(PmrVector<std::uint8_t>& out, std::uint32_t value) {
+  out.push_back(static_cast<std::uint8_t>(value & 0xFFU));
+  out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
+  out.push_back(static_cast<std::uint8_t>((value >> 16U) & 0xFFU));
+  out.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xFFU));
 }
 
 } // namespace
@@ -168,7 +171,16 @@ AsyncConnection::AsyncConnection(dojio::RingEngine& ring, dojio::FileDescriptor 
     : ring_(ring), fd_(fd), resource_(resource), on_frame_(std::move(on_frame)), on_close_(std::move(on_close)),
       parser_(resource), write_queue_(resource), alive_(dojio::SharedValue<bool>::make(resource, true)) {}
 
-AsyncConnection::~AsyncConnection() = default;
+AsyncConnection::~AsyncConnection() {
+  // Hand out the liveness token and close the owned descriptor: a queued
+  // completion that runs after destruction sees *alive_ == false and returns
+  // before touching `this` (C-03).
+  *alive_ = false;
+  if (fd_) {
+    ::close(fd_.value());
+    fd_ = dojio::FileDescriptor{};
+  }
+}
 
 void AsyncConnection::start() { read_loop(); }
 
@@ -179,39 +191,40 @@ void AsyncConnection::read_loop() {
   // std::uint8_t satisfies dojio::BufferLike, so the recv buffer feeds the
   // parser directly without a std::byte conversion.
   auto buffer = PmrVector<std::uint8_t>(64U * 1024U, resource_);
-  ring_.submit(
-      dojio::recv(fd_, std::move(buffer)),
-      [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::RecvResult<PmrVector<std::uint8_t>>> result) {
-        // Check the lifetime token first: `this` may already be gone when a
-        // queued completion runs after the session has been destroyed.
-        if (!*alive || closed_) {
-          return;
-        }
-        if (!result) {
-          fail();
-          return;
-        }
-        if (result->size == 0) {
-          close();
-          return;
-        }
-        const auto count = static_cast<std::size_t>(result->size);
-        const auto span = std::span<const std::uint8_t>(result->buffer.data(), count);
-        auto frames = parser_.feed(span);
-        if (!frames) {
-          fail();
-          return;
-        }
-        for (auto& frame : *frames) {
-          if (closed_) {
-            return;
-          }
-          on_frame_(shared_from_this(), std::move(frame));
-        }
-        if (!closed_) {
-          read_loop();
-        }
-      });
+  ring_.submit(dojio::recv(fd_, std::move(buffer)),
+               // Hold a strong self-reference for the whole callback: on_frame_ can
+               // drop the owner's last reference (C-03 #7), which would otherwise free
+               // `this` under the member accesses below.
+               [self = shared_from_this(),
+                alive = alive_](dojio::RingEngine&, dojio::Result<dojio::RecvResult<PmrVector<std::uint8_t>>> result) {
+                 if (!*alive || self->closed_) {
+                   return;
+                 }
+                 if (!result) {
+                   self->fail();
+                   return;
+                 }
+                 if (result->size == 0) {
+                   self->close();
+                   return;
+                 }
+                 const auto count = static_cast<std::size_t>(result->size);
+                 const auto span = std::span<const std::uint8_t>(result->buffer.data(), count);
+                 auto frames = self->parser_.feed(span);
+                 if (!frames) {
+                   self->fail();
+                   return;
+                 }
+                 for (auto& frame : *frames) {
+                   if (self->closed_) {
+                     return;
+                   }
+                   self->on_frame_(self, std::move(frame));
+                 }
+                 if (!self->closed_) {
+                   self->read_loop();
+                 }
+               });
 }
 
 void AsyncConnection::send_frame(DerpFrameType type, PmrVector<std::uint8_t> payload) {
@@ -234,31 +247,30 @@ void AsyncConnection::write_loop() {
   // std::byte copy, no extra allocation.
   auto bytes = std::move(write_queue_.front());
   write_queue_.pop_front();
-  ring_.submit(
-      dojio::send(fd_, std::move(bytes)),
-      [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::SendResult<PmrVector<std::uint8_t>>> result) {
-        // Check the lifetime token first: `this` may already be gone when a
-        // queued completion runs after the session has been destroyed.
-        if (!*alive || closed_) {
-          return;
-        }
-        if (!result) {
-          fail();
-          return;
-        }
-        const auto sent = static_cast<std::size_t>(result->size);
-        if (sent < result->buffer.size()) {
-          // Partial write: drop the sent prefix in place (memmove, no
-          // allocation) and requeue the remainder.
-          result->buffer.erase(result->buffer.begin(), result->buffer.begin() + static_cast<std::ptrdiff_t>(sent));
-          write_queue_.push_front(std::move(result->buffer));
-        }
-        if (!write_queue_.empty()) {
-          write_loop();
-        } else {
-          writing_ = false;
-        }
-      });
+  ring_.submit(dojio::send(fd_, std::move(bytes)),
+               [self = shared_from_this(),
+                alive = alive_](dojio::RingEngine&, dojio::Result<dojio::SendResult<PmrVector<std::uint8_t>>> result) {
+                 if (!*alive || self->closed_) {
+                   return;
+                 }
+                 if (!result) {
+                   self->fail();
+                   return;
+                 }
+                 const auto sent = static_cast<std::size_t>(result->size);
+                 if (sent < result->buffer.size()) {
+                   // Partial write: drop the sent prefix in place (memmove, no
+                   // allocation) and requeue the remainder.
+                   result->buffer.erase(result->buffer.begin(),
+                                        result->buffer.begin() + static_cast<std::ptrdiff_t>(sent));
+                   self->write_queue_.push_front(std::move(result->buffer));
+                 }
+                 if (!self->write_queue_.empty()) {
+                   self->write_loop();
+                 } else {
+                   self->writing_ = false;
+                 }
+               });
 }
 
 void AsyncConnection::close() {
@@ -269,6 +281,7 @@ void AsyncConnection::close() {
   *alive_ = false;
   if (fd_) {
     ::close(fd_.value());
+    fd_ = dojio::FileDescriptor{};
   }
   if (on_close_) {
     on_close_(shared_from_this());
@@ -288,7 +301,11 @@ DerpConnection::DerpConnection(dojio::RingEngine& ring, std::shared_ptr<AsyncCon
       local_key_(local_key), expected_remote_(expected_remote), psk_(psk), remote_key_(expected_remote),
       alive_(dojio::SharedValue<bool>::make(resource, true)) {}
 
-DerpConnection::~DerpConnection() = default;
+DerpConnection::~DerpConnection() {
+  // A queued AsyncConnection completion may still hold a copy of the flag: make
+  // it observe the destruction and return before touching `this` (C-03 #7).
+  *alive_ = false;
+}
 
 void DerpConnection::start() {
   connection_->on_frame_ = [this, alive = alive_](std::shared_ptr<AsyncConnection>, DerpFrame frame) {
@@ -493,18 +510,34 @@ void DerpConnection::close() {
 // TunnelSession
 // ---------------------------------------------------------------------------
 
-TunnelSession::TunnelSession(dojio::RingEngine& ring, std::shared_ptr<DerpConnection> connection, NodePublic local_key,
-                             NodePublic remote_key, PresharedKey psk, std::pmr::memory_resource* resource)
-    : TunnelSession(ring, std::make_shared<DerpTransport>(std::move(connection)), local_key, remote_key, psk,
+TunnelSession::TunnelSession(dojio::RingEngine& ring, std::shared_ptr<DerpConnection> connection,
+                             NodePrivate local_private, NodePublic remote_key, PresharedKey psk,
+                             std::pmr::memory_resource* resource)
+    : TunnelSession(ring, std::make_shared<DerpTransport>(std::move(connection)), local_private, remote_key, psk,
                     resource) {}
 
-TunnelSession::TunnelSession(dojio::RingEngine& ring, std::shared_ptr<PacketTransport> transport, NodePublic local_key,
-                             NodePublic remote_key, PresharedKey psk, std::pmr::memory_resource* resource)
-    : ring_(ring), resource_(resource), transport_(std::move(transport)), local_key_(local_key),
-      remote_key_(remote_key), psk_(psk), send_epoch_(random_epoch()), streams_(resource), flows_(resource),
-      listeners_(resource), alive_(dojio::SharedValue<bool>::make(resource, true)) {}
+TunnelSession::TunnelSession(dojio::RingEngine& ring, std::shared_ptr<PacketTransport> transport,
+                             NodePrivate local_private, NodePublic remote_key, PresharedKey psk,
+                             std::pmr::memory_resource* resource)
+    : ring_(ring), resource_(resource), transport_(std::move(transport)), local_private_(local_private),
+      local_key_(local_private.public_key()), remote_key_(remote_key), psk_(psk), pending_frames_(resource),
+      streams_(resource), flows_(resource), listeners_(resource),
+      alive_(dojio::SharedValue<bool>::make(resource, true)) {
+  // Deterministic role split so the two ends never glare: the lexicographically
+  // smaller node key initiates, the other answers (and may ask for an
+  // initiation via the handshake-request control message).
+  is_initiator_ = local_key_ < remote_key_;
+}
 
-TunnelSession::~TunnelSession() = default;
+TunnelSession::~TunnelSession() {
+  // See AsyncConnection: invalidate queued completions before the object dies.
+  *alive_ = false;
+}
+
+TunnelStream::~TunnelStream() {
+  // See AsyncConnection: invalidate queued completions before the object dies.
+  *alive_ = false;
+}
 
 void TunnelSession::set_handlers(TcpHandler on_tcp, UdpHandler on_udp, TcpForwardHandler on_tcp_forward,
                                  UdpForwardHandler on_udp_forward) {
@@ -623,61 +656,36 @@ Result<UdpFlow> TunnelSession::open_udp_forward(IpEndpoint endpoint) {
 }
 
 void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
-  if (closed_) {
+  if (closed_ || payload.size() < 4U) {
     return;
   }
-  PmrVector<std::uint8_t> plaintext = std::move(payload);
-  if (!psk_.is_zero()) {
-    // Wire format: u64 session epoch, u64 counter in the clear, then the AEAD
-    // ciphertext. The nonce is derived from (epoch, counter), so a recreated
-    // session cannot reuse a nonce, while a lost or reordered datagram cannot
-    // desynchronise the two ends (an implicit counter would).
-    if (plaintext.size() < 16U + k_aead_tag_size) {
-      return;
+  switch (read_u32_le(payload, 0)) {
+  case k_wg_message_initiation:
+    handle_handshake_initiation(payload);
+    return;
+  case k_wg_message_response:
+    handle_handshake_response(payload);
+    return;
+  case k_wg_message_transport:
+    handle_transport(std::move(payload));
+    return;
+  case k_tunnel_handshake_request:
+    // The peer (re)created its session and is the responder: force a fresh
+    // handshake even if the old keys are still valid, otherwise its new keys
+    // can never be established.
+    if (is_initiator_) {
+      established_ = false;
+      handshake_.reset();
+      handshake_requested_ = false;
+      start_handshake();
     }
-    const std::uint64_t epoch = read_u64(plaintext, 0);
-    const std::uint64_t counter = read_u64(plaintext, 8);
-    const bool same_epoch = recv_epoch_valid_ && epoch == recv_epoch_;
-    // Replay protection only applies within the current epoch. A forged header
-    // must not be able to reset the window: nothing is mutated before the AEAD
-    // tag over the clear header verifies below.
-    if (same_epoch) {
-      if (counter <= recv_highest_counter_ && recv_highest_counter_ - counter >= 64U) {
-        return; // older than the replay window
-      }
-      if (counter <= recv_highest_counter_ &&
-          ((recv_counter_bitmap_ >> (recv_highest_counter_ - counter)) & 1U) != 0U) {
-        return; // duplicate
-      }
-    }
-    const auto key = psk_.raw();
-    const auto nonce = make_nonce(epoch, counter);
-    const auto header = std::span<const std::uint8_t>(plaintext).subspan(0, 16);
-    // The 16-byte epoch||counter header is bound as associated data: flipping
-    // any of its bits (including the epoch high bits, which are not part of the
-    // nonce) makes the tag verification fail.
-    auto decrypted = crypto::chacha20poly1305_decrypt(key, nonce, std::span<const std::uint8_t>(plaintext).subspan(16),
-                                                      header, resource_);
-    if (!decrypted) {
-      return;
-    }
-    if (!same_epoch) {
-      // Authenticated new session epoch: the peer recreated its session and its
-      // counter space restarted, so the old replay window is replaced.
-      recv_epoch_ = epoch;
-      recv_epoch_valid_ = true;
-      recv_highest_counter_ = counter;
-      recv_counter_bitmap_ = 1U;
-    } else if (counter > recv_highest_counter_) {
-      const auto shift = counter - recv_highest_counter_;
-      recv_counter_bitmap_ = shift >= 64U ? 0U : (recv_counter_bitmap_ << shift);
-      recv_counter_bitmap_ |= 1U;
-      recv_highest_counter_ = counter;
-    } else {
-      recv_counter_bitmap_ |= std::uint64_t{1} << (recv_highest_counter_ - counter);
-    }
-    plaintext = std::move(*decrypted);
+    return;
+  default:
+    return; // unknown or unauthenticated: never process it as tunnel data
   }
+}
+
+void TunnelSession::process_frame(PmrVector<std::uint8_t> plaintext) {
   const auto frame = decode_tunnel_frame(plaintext, resource_);
   if (!frame) {
     return;
@@ -834,6 +842,172 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
   }
 }
 
+std::uint32_t TunnelSession::random_handshake_index() {
+  std::array<std::uint8_t, 4> bytes{};
+  crypto::random_bytes(bytes);
+  return static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8U) |
+         (static_cast<std::uint32_t>(bytes[2]) << 16U) | (static_cast<std::uint32_t>(bytes[3]) << 24U);
+}
+
+void TunnelSession::start_handshake() {
+  if (closed_ || established_) {
+    return;
+  }
+  if (!is_initiator_) {
+    // Only the designated initiator initiates; ask it to start, once, so a lost
+    // request is retried by the next outbound frame instead of flooding.
+    if (!handshake_requested_) {
+      handshake_requested_ = true;
+      PmrVector<std::uint8_t> request(resource_);
+      put_u32_le(request, k_tunnel_handshake_request);
+      transport_->send_packet(std::move(request));
+    }
+    return;
+  }
+  if (handshake_) {
+    return; // an initiation is already in flight
+  }
+  auto initiator = WireGuardHandshake::create_initiator(local_private_, remote_key_, psk_, random_handshake_index());
+  if (!initiator) {
+    return;
+  }
+  auto initiation = initiator->create_initiation(resource_);
+  if (!initiation) {
+    return;
+  }
+  handshake_ = std::move(*initiator);
+  transport_->send_packet(std::move(*initiation));
+}
+
+void TunnelSession::handle_handshake_initiation(std::span<const std::uint8_t> message) {
+  // Always answer with a fresh responder handshake: any previous attempt is
+  // discarded, so a corrupted/unauthenticated message cannot leave lasting
+  // state behind (M-02).
+  auto responder = WireGuardHandshake::create_responder(local_private_, remote_key_, psk_, random_handshake_index());
+  if (!responder) {
+    return;
+  }
+  responder->set_last_timestamp(peer_last_timestamp_);
+  if (!responder->consume_initiation(message)) {
+    return;
+  }
+  auto response = responder->create_response(resource_);
+  if (!response) {
+    return;
+  }
+  auto keys = responder->transport_keys();
+  if (!keys) {
+    return;
+  }
+  peer_last_timestamp_ = responder->last_timestamp();
+  apply_transport_keys(*keys);
+  transport_->send_packet(std::move(*response));
+  // Do not send any data yet: the initiator has not necessarily received the
+  // response, and a reordered datagram would be dropped with no retransmit. Its
+  // post-handshake keepalive (or first data frame) releases the queue below.
+}
+
+void TunnelSession::handle_handshake_response(std::span<const std::uint8_t> message) {
+  if (!is_initiator_ || established_ || !handshake_) {
+    return;
+  }
+  if (!handshake_->consume_response(message)) {
+    handshake_.reset();
+    return;
+  }
+  auto keys = handshake_->transport_keys();
+  if (!keys) {
+    handshake_.reset();
+    return;
+  }
+  apply_transport_keys(*keys);
+  flush_pending_frames();
+  // Tell the responder we hold the keys, so it can release its queued frames
+  // even when we had nothing to send ourselves.
+  send_keepalive();
+}
+
+void TunnelSession::apply_transport_keys(const WireGuardTransportKeys& keys) {
+  send_key_ = keys.sending;
+  recv_key_ = keys.receiving;
+  local_wg_index_ = keys.local_index;
+  remote_wg_index_ = keys.remote_index;
+  transport_send_counter_ = 0;
+  transport_recv_highest_ = 0;
+  transport_recv_bitmap_ = 0;
+  transport_recv_valid_ = false;
+  established_ = true;
+  responder_flushed_ = false;
+  handshake_.reset();
+  handshake_requested_ = false;
+}
+
+void TunnelSession::send_keepalive() {
+  if (!established_ || transport_send_counter_ >= k_max_transport_messages) {
+    return;
+  }
+  const std::uint64_t counter = transport_send_counter_;
+  transport_send_counter_ += 1U;
+  auto packet = wireguard_encrypt(send_key_, remote_wg_index_, counter, {}, resource_);
+  if (packet) {
+    transport_->send_packet(std::move(*packet));
+  }
+}
+
+void TunnelSession::flush_pending_frames() {
+  while (!pending_frames_.empty()) {
+    auto frame = std::move(pending_frames_.front());
+    pending_frames_.pop_front();
+    send_wire(std::move(frame));
+  }
+}
+
+void TunnelSession::handle_transport(PmrVector<std::uint8_t> packet) {
+  if (!established_ || packet.size() < k_wg_transport_header_size + k_wg_tag_size) {
+    return;
+  }
+  // The receiver index selects this session's transport key and rejects frames
+  // reflected from our own send direction (C-01).
+  if (read_u32_le(packet, 4) != local_wg_index_) {
+    return;
+  }
+  const std::uint64_t counter = read_u64_le(packet, 8);
+  if (transport_recv_valid_) {
+    if (counter <= transport_recv_highest_ && transport_recv_highest_ - counter >= 64U) {
+      return; // outside the replay window
+    }
+    if (counter <= transport_recv_highest_ &&
+        ((transport_recv_bitmap_ >> (transport_recv_highest_ - counter)) & 1U) != 0U) {
+      return; // duplicate
+    }
+  }
+  auto decrypted = wireguard_decrypt(recv_key_, counter, packet, resource_);
+  if (!decrypted) {
+    return;
+  }
+  // Advance the replay window only after authentication succeeds.
+  if (!transport_recv_valid_) {
+    transport_recv_valid_ = true;
+    transport_recv_highest_ = counter;
+    transport_recv_bitmap_ = 1U;
+  } else if (counter > transport_recv_highest_) {
+    const auto shift = counter - transport_recv_highest_;
+    transport_recv_bitmap_ = shift >= 64U ? 0U : (transport_recv_bitmap_ << shift);
+    transport_recv_bitmap_ |= 1U;
+    transport_recv_highest_ = counter;
+  } else {
+    transport_recv_bitmap_ |= std::uint64_t{1} << (transport_recv_highest_ - counter);
+  }
+  if (!is_initiator_ && !responder_flushed_) {
+    // First authenticated frame from the initiator: it now holds the keys, so
+    // the responder's queued frames can be sent (they cannot overtake the
+    // handshake response, which was the only packet in flight before this).
+    responder_flushed_ = true;
+    flush_pending_frames();
+  }
+  process_frame(std::move(*decrypted));
+}
+
 void TunnelSession::send_frame(const TunnelFrame& frame) {
   if (closed_) {
     return;
@@ -845,30 +1019,33 @@ void TunnelSession::send_wire(PmrVector<std::uint8_t> bytes) {
   if (closed_) {
     return;
   }
-  if (!psk_.is_zero()) {
-    const auto key = psk_.raw();
-    const std::uint64_t epoch = send_epoch_;
-    const std::uint64_t counter = send_counter_;
-    send_counter_ += 1U;
-    const auto nonce = make_nonce(epoch, counter);
-    // The clear epoch||counter header is authenticated as associated data.
-    std::array<std::uint8_t, 16> header{};
-    for (std::size_t i = 0; i < 8U; i += 1U) {
-      const auto shift = static_cast<unsigned>(8U * (7U - i));
-      header[i] = static_cast<std::uint8_t>((epoch >> shift) & 0xFFU);
-      header[8U + i] = static_cast<std::uint8_t>((counter >> shift) & 0xFFU);
-    }
-    auto encrypted = crypto::chacha20poly1305_encrypt(key, nonce, bytes, header, resource_);
-    // Prepend the session epoch and counter in the clear.
-    PmrVector<std::uint8_t> framed(resource_);
-    framed.reserve(header.size() + encrypted.size());
-    framed.insert(framed.end(), header.begin(), header.end());
-    framed.insert(framed.end(), encrypted.begin(), encrypted.end());
-    bytes = std::move(framed);
+  if (!established_) {
+    // Never emit plaintext: queue the frame until the Noise handshake derived a
+    // fresh, directional transport key (C-01).
+    pending_frames_.push_back(std::move(bytes));
+    start_handshake();
+    return;
+  }
+  if (transport_send_counter_ >= k_max_transport_messages) {
+    // Rekey before the counter can wrap (C-01): drop the old keys, restart a
+    // handshake and queue this frame for the new session.
+    established_ = false;
+    handshake_.reset();
+    handshake_requested_ = false;
+    transport_send_counter_ = 0;
+    pending_frames_.push_back(std::move(bytes));
+    start_handshake();
+    return;
+  }
+  const std::uint64_t counter = transport_send_counter_;
+  transport_send_counter_ += 1U;
+  auto packet = wireguard_encrypt(send_key_, remote_wg_index_, counter, bytes, resource_);
+  if (!packet) {
+    return;
   }
   // The path-selection rule lives in the transport: magicsock sends direct over
   // UDP when the hole-punched path is active and falls back to DERP otherwise.
-  transport_->send_packet(std::move(bytes));
+  transport_->send_packet(std::move(*packet));
 }
 
 void TunnelSession::send_data(std::uint32_t id, std::span<const std::uint8_t> bytes) {
@@ -1786,7 +1963,10 @@ DerpClient::DerpClient(dojio::RingEngine& ring, NodePrivate key, NodePublic serv
     : ring_(ring), resource_(resource), key_(key), server_key_(server_key), psk_(psk),
       alive_(dojio::SharedValue<bool>::make(resource, true)) {}
 
-DerpClient::~DerpClient() = default;
+DerpClient::~DerpClient() {
+  // See AsyncConnection: invalidate queued completions before the object dies.
+  *alive_ = false;
+}
 
 void DerpClient::connect(dojio::Ipv4Endpoint endpoint, ReadyHandler on_ready, ErrorHandler on_error) {
   log(LogLevel::Debug, "derp: connecting control channel to relay {}", endpoint_to_string(endpoint));

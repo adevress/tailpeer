@@ -123,6 +123,19 @@ TailpeerError wg_error(std::string_view message) {
   return make_error(ErrorOpcode::WireGuardHandshake, std::string(message));
 }
 
+/// X25519 Diffie-Hellman that refuses the all-zero output libsodium returns for a
+/// low-order/invalid peer point, instead of silently mixing a zero shared secret
+/// into the KDF (M-02).
+Result<crypto::Digest32> x25519_checked(std::span<const std::uint8_t> private_key,
+                                        std::span<const std::uint8_t> public_key) {
+  const auto shared = crypto::x25519_shared(private_key, public_key);
+  const crypto::Digest32 zero{};
+  if (crypto::constant_time_equal(shared, zero)) {
+    return tl::unexpected(wg_error("x25519 shared secret is all-zero (low-order point)"));
+  }
+  return shared;
+}
+
 } // namespace
 
 std::array<std::uint8_t, 16> wireguard_mac1(const NodePublic& peer_static,
@@ -184,8 +197,11 @@ Result<PmrVector<std::uint8_t>> WireGuardHandshake::create_initiation(std::pmr::
   chain_key_ = next_chain;
   hash_ = hash_concat(hash_, ephemeral_public_);
 
-  const auto es = crypto::x25519_shared(ephemeral_private_, peer_static_.raw());
-  auto [chain_after_es, key_after_es] = kdf2(chain_key_, es, resource);
+  const auto es = x25519_checked(ephemeral_private_, peer_static_.raw());
+  if (!es) {
+    return tl::unexpected(es.error());
+  }
+  auto [chain_after_es, key_after_es] = kdf2(chain_key_, *es, resource);
   chain_key_ = chain_after_es;
   key = key_after_es;
 
@@ -194,8 +210,11 @@ Result<PmrVector<std::uint8_t>> WireGuardHandshake::create_initiation(std::pmr::
   const auto encrypted_static = crypto::chacha20poly1305_encrypt(key, make_nonce(0), static_public, hash_, resource);
   hash_ = hash_concat(hash_, encrypted_static);
 
-  const auto ss = crypto::x25519_shared(local_private_.bytes(), peer_static_.raw());
-  auto [chain_after_ss, key_after_ss] = kdf2(chain_key_, ss, resource);
+  const auto ss = x25519_checked(local_private_.bytes(), peer_static_.raw());
+  if (!ss) {
+    return tl::unexpected(ss.error());
+  }
+  auto [chain_after_ss, key_after_ss] = kdf2(chain_key_, *ss, resource);
   chain_key_ = chain_after_ss;
   key = key_after_ss;
 
@@ -227,7 +246,7 @@ Result<void> WireGuardHandshake::consume_initiation(std::span<const std::uint8_t
     return tl::unexpected(wg_error("invalid initiation type"));
   }
   const auto mac1 = mac1_for(local_public_, message.first(116));
-  if (!std::equal(mac1.begin(), mac1.end(), message.begin() + 116)) {
+  if (!crypto::constant_time_equal(mac1, std::span<const std::uint8_t>(message).subspan(116, 16))) {
     return tl::unexpected(wg_error("invalid initiation mac1"));
   }
 
@@ -239,8 +258,11 @@ Result<void> WireGuardHandshake::consume_initiation(std::span<const std::uint8_t
   auto [next_chain, key] = kdf2(chain_key_, remote_ephemeral_);
   chain_key_ = next_chain;
 
-  const auto es = crypto::x25519_shared(local_private_.bytes(), remote_ephemeral_);
-  auto [chain_after_es, key_after_es] = kdf2(chain_key_, es);
+  const auto es = x25519_checked(local_private_.bytes(), remote_ephemeral_);
+  if (!es) {
+    return tl::unexpected(es.error());
+  }
+  auto [chain_after_es, key_after_es] = kdf2(chain_key_, *es);
   chain_key_ = chain_after_es;
   key = key_after_es;
 
@@ -257,8 +279,11 @@ Result<void> WireGuardHandshake::consume_initiation(std::span<const std::uint8_t
   }
   hash_ = hash_concat(hash_, encrypted_static);
 
-  const auto ss = crypto::x25519_shared(local_private_.bytes(), peer_static.raw());
-  auto [chain_after_ss, key_after_ss] = kdf2(chain_key_, ss);
+  const auto ss = x25519_checked(local_private_.bytes(), peer_static.raw());
+  if (!ss) {
+    return tl::unexpected(ss.error());
+  }
+  auto [chain_after_ss, key_after_ss] = kdf2(chain_key_, *ss);
   chain_key_ = chain_after_ss;
   key = key_after_ss;
 
@@ -267,8 +292,10 @@ Result<void> WireGuardHandshake::consume_initiation(std::span<const std::uint8_t
   if (!timestamp) {
     return tl::unexpected(wg_error("failed to decrypt timestamp"));
   }
-  if (std::lexicographical_compare(timestamp->begin(), timestamp->end(), last_timestamp_.begin(),
-                                   last_timestamp_.end())) {
+  // Reject equal as well as older timestamps: an exact replay must not be
+  // accepted (M-02).
+  if (!std::lexicographical_compare(last_timestamp_.begin(), last_timestamp_.end(), timestamp->begin(),
+                                    timestamp->end())) {
     return tl::unexpected(wg_error("replayed handshake timestamp"));
   }
   std::copy(timestamp->begin(), timestamp->end(), last_timestamp_.begin());
@@ -288,13 +315,19 @@ Result<PmrVector<std::uint8_t>> WireGuardHandshake::create_response(std::pmr::me
   auto [next_chain, key] = kdf2(chain_key_, ephemeral_public_, resource);
   chain_key_ = next_chain;
 
-  const auto ee = crypto::x25519_shared(ephemeral_private_, remote_ephemeral_);
-  auto [chain_after_ee, key_after_ee] = kdf2(chain_key_, ee, resource);
+  const auto ee = x25519_checked(ephemeral_private_, remote_ephemeral_);
+  if (!ee) {
+    return tl::unexpected(ee.error());
+  }
+  auto [chain_after_ee, key_after_ee] = kdf2(chain_key_, *ee, resource);
   chain_key_ = chain_after_ee;
   key = key_after_ee;
 
-  const auto se = crypto::x25519_shared(ephemeral_private_, peer_static_.raw());
-  auto [chain_after_se, key_after_se] = kdf2(chain_key_, se, resource);
+  const auto se = x25519_checked(ephemeral_private_, peer_static_.raw());
+  if (!se) {
+    return tl::unexpected(se.error());
+  }
+  auto [chain_after_se, key_after_se] = kdf2(chain_key_, *se, resource);
   chain_key_ = chain_after_se;
   key = key_after_se;
 
@@ -330,9 +363,14 @@ Result<void> WireGuardHandshake::consume_response(std::span<const std::uint8_t> 
   if (read_u32_le(message, 0) != 2U) {
     return tl::unexpected(wg_error("invalid response type"));
   }
-  const auto mac1 = mac1_for(peer_static_, message.first(60));
-  if (!std::equal(mac1.begin(), mac1.end(), message.begin() + 60)) {
+  // MAC1 of a handshake message is keyed by the *receiver's* static key: for a
+  // response the receiver is us, so verify with local_public_ (M-02).
+  const auto mac1 = mac1_for(local_public_, message.first(60));
+  if (!crypto::constant_time_equal(mac1, std::span<const std::uint8_t>(message).subspan(60, 16))) {
     return tl::unexpected(wg_error("invalid response mac1"));
+  }
+  if (read_u32_le(message, 8) != local_index_) {
+    return tl::unexpected(wg_error("response has an unexpected receiver index"));
   }
 
   const auto ephemeral = message.subspan(12, 32);
@@ -342,13 +380,19 @@ Result<void> WireGuardHandshake::consume_response(std::span<const std::uint8_t> 
   auto [next_chain, key] = kdf2(chain_key_, remote_ephemeral_);
   chain_key_ = next_chain;
 
-  const auto ee = crypto::x25519_shared(ephemeral_private_, remote_ephemeral_);
-  auto [chain_after_ee, key_after_ee] = kdf2(chain_key_, ee);
+  const auto ee = x25519_checked(ephemeral_private_, remote_ephemeral_);
+  if (!ee) {
+    return tl::unexpected(ee.error());
+  }
+  auto [chain_after_ee, key_after_ee] = kdf2(chain_key_, *ee);
   chain_key_ = chain_after_ee;
   key = key_after_ee;
 
-  const auto se = crypto::x25519_shared(local_private_.bytes(), remote_ephemeral_);
-  auto [chain_after_se, key_after_se] = kdf2(chain_key_, se);
+  const auto se = x25519_checked(local_private_.bytes(), remote_ephemeral_);
+  if (!se) {
+    return tl::unexpected(se.error());
+  }
+  auto [chain_after_se, key_after_se] = kdf2(chain_key_, *se);
   chain_key_ = chain_after_se;
   key = key_after_se;
 

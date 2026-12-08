@@ -80,13 +80,15 @@ PmrVector<std::uint8_t> hkdf_blake2s(std::span<const std::uint8_t> chain_key, st
   out.reserve(output_size);
   // Reused across iterations so the HKDF loop allocates only `out`.
   PmrVector<std::uint8_t> block(resource);
-  block.reserve(32U + input.size() + 1U);
+  block.reserve(32U + 1U);
   Digest32 previous{};
   std::uint8_t counter = 1;
   while (out.size() < output_size) {
+    // Standard (Noise/WireGuard, RFC 5869) HKDF-expand: T(i) = HMAC(PRK,
+    // T(i-1) || i), with T(0) empty. `input` is only mixed by the extract step
+    // above (PRK); re-appending it every round is not HKDF (M-02).
     block.clear();
     block.insert(block.end(), previous.begin(), previous.end());
-    block.insert(block.end(), input.begin(), input.end());
     block.push_back(counter);
     previous = hmac_blake2s(prk, block);
     const std::size_t remaining = output_size - out.size();

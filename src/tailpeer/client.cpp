@@ -381,7 +381,7 @@ public:
       return;
     }
     auto session = std::make_shared<TunnelSession>(ring_, std::make_shared<MagicsockTransport>(magicsock_, server_key_),
-                                                   key_.public_key(), server_key_, psk_, resource_);
+                                                   key_, server_key_, psk_, resource_);
     session->set_handlers(
         [](std::uint16_t, TcpStream stream) { stream.close(); }, [](std::uint16_t, UdpFlow flow) { flow.close(); },
         [](IpEndpoint, TcpStream stream) { stream.close(); }, [](IpEndpoint, UdpFlow flow) { flow.close(); });

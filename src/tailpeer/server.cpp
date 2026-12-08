@@ -262,7 +262,13 @@ public:
 
   Result<Listener> listen_tcp(std::uint16_t port) {
     auto listener = dojio::SharedValue<TunnelListener>::make(resource_, ring_, port, resource_);
-    listener->set_close_handler([this, port]() { listeners_.erase(port); });
+    listener->set_close_handler([this, port, alive = alive_]() {
+      // A listener handle may outlive the server: never touch listeners_ once
+      // the server is gone (C-03 #6).
+      if (*alive) {
+        listeners_.erase(port);
+      }
+    });
     listeners_[port] = listener;
     log(LogLevel::Debug, "server: listening on tunnel TCP port {}", port);
     for (auto& [key, session] : sessions_) {
@@ -274,7 +280,12 @@ public:
 
   Result<Listener> listen_udp(std::uint16_t port) {
     auto listener = dojio::SharedValue<TunnelListener>::make(resource_, ring_, port, resource_);
-    listener->set_close_handler([this, port]() { listeners_.erase(port); });
+    listener->set_close_handler([this, port, alive = alive_]() {
+      // See listen_tcp: guard against a listener outliving the server (C-03 #6).
+      if (*alive) {
+        listeners_.erase(port);
+      }
+    });
     listeners_[port] = listener;
     log(LogLevel::Debug, "server: listening on tunnel UDP port {}", port);
     for (auto& [key, session] : sessions_) {
@@ -728,7 +739,7 @@ private:
     log(LogLevel::Debug, "server: MeowPing from client {} (disco {}), registering for hole punching",
         source.to_string(), meow->disco_public.to_string());
     auto session = std::make_shared<TunnelSession>(ring_, std::make_shared<MagicsockTransport>(magicsock_, source),
-                                                   key_.public_key(), source, psk_, resource_);
+                                                   key_, source, psk_, resource_);
     session->set_handlers(
         [this](std::uint16_t port, TcpStream stream) {
           if (on_tcp_) {

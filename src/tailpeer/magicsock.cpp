@@ -501,7 +501,9 @@ void Magicsock::handle_disco_udp(std::span<const std::uint8_t> packet, IpEndpoin
 }
 
 void Magicsock::handle_derp_packet(const NodePublic& peer, PmrVector<std::uint8_t> payload) {
-  if (closed_ || !starts_with_disco_magic(payload)) {
+  // Minimum Disco envelope length (magic 6 + sender key 32 + nonce 24): a
+  // shorter DERP payload must never reach the sender-key read below (C-04).
+  if (closed_ || payload.size() < 62U || !starts_with_disco_magic(payload)) {
     return;
   }
   const auto* state = find_peer(peer);

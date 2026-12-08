@@ -164,6 +164,9 @@ Result<PmrVector<std::uint8_t>> encode_derp_server_info(const NodePrivate& serve
   const auto box = crypto::crypto_box_encrypt(
       std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(json.data()), json.size()), nonce,
       client_public.raw(), server_private.raw(), resource);
+  if (box.empty()) {
+    return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "server info encryption failed"));
+  }
   PmrVector<std::uint8_t> payload(resource);
   payload.reserve(24U + box.size());
   payload.insert(payload.end(), nonce.begin(), nonce.end());

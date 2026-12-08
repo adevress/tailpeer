@@ -25,6 +25,7 @@
 #include <tailpeer/netstack.hpp>
 #include <tailpeer/pmr.hpp>
 #include <tailpeer/stream.hpp>
+#include <tailpeer/wireguard.hpp>
 
 namespace tailpeer::detail {
 
@@ -298,9 +299,9 @@ public:
   using TcpForwardHandler = std::function<void(IpEndpoint, class TcpStream)>;
   using UdpForwardHandler = std::function<void(IpEndpoint, class UdpFlow)>;
 
-  TunnelSession(dojio::RingEngine& ring, std::shared_ptr<DerpConnection> connection, NodePublic local_key,
+  TunnelSession(dojio::RingEngine& ring, std::shared_ptr<DerpConnection> connection, NodePrivate local_private,
                 NodePublic remote_key, PresharedKey psk, std::pmr::memory_resource* resource = default_resource());
-  TunnelSession(dojio::RingEngine& ring, std::shared_ptr<PacketTransport> transport, NodePublic local_key,
+  TunnelSession(dojio::RingEngine& ring, std::shared_ptr<PacketTransport> transport, NodePrivate local_private,
                 NodePublic remote_key, PresharedKey psk, std::pmr::memory_resource* resource = default_resource());
   ~TunnelSession();
 
@@ -331,10 +332,6 @@ public:
   /// std::shared_ptr) by the dojio completion callbacks (DOJIO_USAGE_GUIDELINE.md
   /// rule #2); cleared by close().
   [[nodiscard]] dojio::SharedValue<bool> alive_flag() const noexcept { return alive_; }
-  /// Random per-instance session epoch. It is mixed into the AEAD nonce (so a
-  /// recreated session never reuses a nonce under the same static PSK) and lets
-  /// the peer detect a recreated session and reset its replay window.
-  [[nodiscard]] std::uint64_t send_epoch() const noexcept { return send_epoch_; }
 
 private:
   friend class TunnelStream;
@@ -352,27 +349,52 @@ private:
   void send_wire(PmrVector<std::uint8_t> bytes);
   std::uint32_t next_id();
 
+  // Noise_IKpsk2 (WireGuard) handshake driving the tunnel keys.
+  void start_handshake();
+  void handle_handshake_initiation(std::span<const std::uint8_t> message);
+  void handle_handshake_response(std::span<const std::uint8_t> message);
+  void handle_transport(PmrVector<std::uint8_t> packet);
+  void process_frame(PmrVector<std::uint8_t> plaintext);
+  void apply_transport_keys(const WireGuardTransportKeys& keys);
+  void flush_pending_frames();
+  void send_keepalive();
+  [[nodiscard]] std::uint32_t random_handshake_index();
+
   dojio::RingEngine& ring_;
   std::pmr::memory_resource* resource_;
   std::shared_ptr<PacketTransport> transport_;
+  NodePrivate local_private_;
   NodePublic local_key_;
   NodePublic remote_key_;
   PresharedKey psk_;
   bool closed_ = false;
   std::uint32_t next_id_ = 1;
-  std::uint64_t send_counter_ = 0;
-  std::uint64_t send_epoch_ = 1;
-  /// Replay window over the AEAD counters carried in the clear in front of each
-  /// encrypted frame (WireGuard transport-header equivalent): the direct UDP
-  /// path may lose or reorder packets, so the receiver must not rely on an
-  /// implicit counter that would desynchronise on the first loss.
-  std::uint64_t recv_highest_counter_ = 0;
-  std::uint64_t recv_counter_bitmap_ = 0;
-  /// Epoch of the session whose frames the replay window tracks. A frame with a
-  /// different epoch means the peer recreated its session (e.g. after a DERP
-  /// flap), so the window is reset instead of silently dropping every frame.
-  std::uint64_t recv_epoch_ = 0;
-  bool recv_epoch_valid_ = false;
+
+  // Noise_IKpsk2 handshake and transport state. Frames are never sent or
+  // accepted in the clear: until the handshake completes they are queued, and
+  // the directional transport keys are bound to both static keys plus a fresh
+  // ephemeral X25519 exchange (C-01).
+  bool is_initiator_ = false;
+  bool handshake_requested_ = false;
+  bool established_ = false;
+  bool responder_flushed_ = false;
+  bool transport_recv_valid_ = false;
+  std::optional<WireGuardHandshake> handshake_;
+  WgKey send_key_{};
+  WgKey recv_key_{};
+  std::uint32_t local_wg_index_ = 0;
+  std::uint32_t remote_wg_index_ = 0;
+  std::uint64_t transport_send_counter_ = 0;
+  /// Replay window over the WireGuard transport counter: the direct UDP path
+  /// may lose or reorder packets, so the receiver must not rely on an implicit
+  /// counter. The window is never reset by a clear header field.
+  std::uint64_t transport_recv_highest_ = 0;
+  std::uint64_t transport_recv_bitmap_ = 0;
+  /// Last initiator timestamp accepted from this peer, persisted across
+  /// handshakes so an initiation replay cannot restart a session (M-02).
+  std::array<std::uint8_t, 12> peer_last_timestamp_{};
+  /// Frames emitted before the handshake completed, flushed in order.
+  PmrDeque<PmrVector<std::uint8_t>> pending_frames_;
   PmrMap<std::uint32_t, dojio::SharedValue<TunnelStream>> streams_;
   PmrMap<std::uint32_t, dojio::SharedValue<TunnelUdpFlow>> flows_;
   PmrMap<std::uint16_t, dojio::SharedValue<TunnelListener>> listeners_;
@@ -388,7 +410,7 @@ public:
   TunnelStream(dojio::RingEngine& ring, std::shared_ptr<TunnelSession> session, std::uint32_t id,
                dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote, NodePublic peer,
                std::pmr::memory_resource* resource = default_resource());
-  ~TunnelStream() override = default;
+  ~TunnelStream() override;
 
   dojio::OperationId read_bytes(PmrVector<std::byte> buffer, ReadCallback callback) override;
   dojio::OperationId write_bytes(PmrVector<std::byte> bytes, WriteCallback callback) override;

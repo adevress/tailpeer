@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -44,23 +45,128 @@ std::string trim(std::string_view text) {
   return std::string(text.substr(begin, end - begin));
 }
 
-std::string safe_join(const std::string& root, std::string_view relative) {
-  std::filesystem::path base(root);
-  std::filesystem::path path(relative);
-  if (path.is_absolute()) {
-    path = path.relative_path();
+/// Default mode for created files (PUT): rw-r--r--.
+constexpr mode_t k_created_file_mode = 0644;
+
+/// Resolves request paths strictly beneath the configured root directory.
+///
+/// The root is opened once at session start; every request component is walked
+/// with openat(O_NOFOLLOW | O_DIRECTORY), so absolute paths, "..", NUL bytes and
+/// symlinks can never escape the root (C-02). All failures (invalid path or
+/// open error) return an owned fd of -1 and leave errno set.
+class SecureRoot {
+public:
+  SecureRoot() = default;
+
+  explicit SecureRoot(std::string_view directory) {
+    const std::string path = directory.empty() ? std::string(".") : std::string(directory);
+    fd_ = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   }
-  auto joined = (base / path).lexically_normal();
-  auto base_normal = base.lexically_normal();
-  auto base_text = base_normal.string();
-  auto joined_text = joined.string();
-  if (base_text == "." || base_text.empty()) {
-    return joined.lexically_normal().string();
+
+  ~SecureRoot() {
+    if (fd_ >= 0) {
+      ::close(fd_);
+    }
   }
-  if (joined_text.size() < base_text.size() || joined_text.compare(0, base_text.size(), base_text) != 0) {
-    return base_text;
+
+  SecureRoot(const SecureRoot&) = delete;
+  SecureRoot& operator=(const SecureRoot&) = delete;
+  SecureRoot(SecureRoot&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
+  SecureRoot& operator=(SecureRoot&& other) noexcept {
+    if (this != &other) {
+      if (fd_ >= 0) {
+        ::close(fd_);
+      }
+      fd_ = std::exchange(other.fd_, -1);
+    }
+    return *this;
   }
-  return joined_text;
+
+  [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
+
+  /// Opens `relative` below the root with `flags` and `mode` (O_NOFOLLOW and
+  /// O_CLOEXEC are always added). An empty/reduced path resolves to the root
+  /// directory itself. Returns an owned fd, or -1 on an invalid or escaping path.
+  [[nodiscard]] int open(std::string_view relative, int flags, mode_t mode = 0) const {
+    if (fd_ < 0) {
+      errno = ENOENT;
+      return -1;
+    }
+    // Strip any leading slashes: absolute requests are interpreted relative to
+    // the root rather than rejected, matching the previous CLI behaviour.
+    std::size_t start = 0;
+    while (start < relative.size() && relative[start] == '/') {
+      start += 1U;
+    }
+
+    int current = ::dup(fd_);
+    if (current < 0) {
+      return -1;
+    }
+
+    // Walk every component but the last; each must be a real directory and a
+    // symlink at any level is refused (O_NOFOLLOW fails with ELOOP).
+    std::size_t pos = start;
+    for (;;) {
+      const std::size_t slash = relative.find('/', pos);
+      if (slash == std::string_view::npos) {
+        break;
+      }
+      const std::string_view component = relative.substr(pos, slash - pos);
+      pos = slash + 1U;
+      if (component.empty() || component == ".") {
+        continue;
+      }
+      if (component == ".." || component.find('\0') != std::string_view::npos) {
+        ::close(current);
+        errno = ELOOP;
+        return -1;
+      }
+      const std::string name(component);
+      const int next = ::openat(current, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      ::close(current);
+      if (next < 0) {
+        return -1;
+      }
+      current = next;
+    }
+
+    const std::string_view last = relative.substr(pos);
+    if (last.empty() || last == ".") {
+      // The root (or an all-"."/slash path): only read/listing is meaningful.
+      if ((flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0) {
+        ::close(current);
+        errno = EISDIR;
+        return -1;
+      }
+      return current;
+    }
+    if (last == ".." || last.find('\0') != std::string_view::npos) {
+      ::close(current);
+      errno = ELOOP;
+      return -1;
+    }
+    const std::string name(last);
+    const int fd = ::openat(current, name.c_str(), flags | O_NOFOLLOW | O_CLOEXEC, mode);
+    ::close(current);
+    return fd;
+  }
+
+private:
+  int fd_ = -1;
+};
+
+std::string base_name(std::string_view path) {
+  while (!path.empty() && path.back() == '/') {
+    path.remove_suffix(1U);
+  }
+  const auto slash = path.find_last_of('/');
+  return std::string(slash == std::string_view::npos ? path : path.substr(slash + 1U));
+}
+
+/// True when errno denotes an escaping/symlinked path rather than a plain miss.
+bool is_access_denied(int error) noexcept {
+  return error == ELOOP || error == EACCES || error == EPERM || error == EINVAL || error == ENOTDIR;
 }
 
 bool has_read_access(FileServeMode mode) { return mode == FileServeMode::ReadOnly || mode == FileServeMode::ReadWrite; }
@@ -124,7 +230,8 @@ public:
   friend void receive_file_step(dojio::SharedValue<FileSession> self, dojio::SharedValue<int> fd);
 
   FileSession(dojio::RingEngine& ring, TcpStream stream, FileServiceConfig config, std::pmr::memory_resource* resource)
-      : ring_(ring), resource_(resource), stream_(std::move(stream)), config_(std::move(config)) {}
+      : ring_(ring), resource_(resource), stream_(std::move(stream)), config_(std::move(config)),
+        root_(config_.directory) {}
 
   /// The session is owned by a dojio::SharedValue (never a std::shared_ptr, per
   /// misc/DOJIO_USAGE_GUIDELINE.md rule #2); the stream read/write callbacks
@@ -181,36 +288,61 @@ private:
       write_text("ERROR read disabled\n");
       return;
     }
-    const auto full = safe_join(config_.directory, path);
+    const int fd = root_.open(path, O_RDONLY);
+    if (fd < 0) {
+      write_text(is_access_denied(errno) ? "ERROR access denied\n" : "ERROR not found\n");
+      return;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+      ::close(fd);
+      write_text("ERROR stat failed\n");
+      return;
+    }
     std::string response;
     response.reserve(256U);
     std::size_t entries = 0;
-    std::error_code error;
-    if (std::filesystem::is_directory(full, error)) {
-      for (const auto& entry : std::filesystem::directory_iterator(full, error)) {
-        entries += 1U;
-        if (error) {
+    if (S_ISDIR(st.st_mode)) {
+      DIR* dir = ::fdopendir(fd); // takes ownership of fd
+      if (dir == nullptr) {
+        ::close(fd);
+        write_text("ERROR not found\n");
+        return;
+      }
+      for (;;) {
+        errno = 0;
+        dirent* entry = ::readdir(dir);
+        if (entry == nullptr) {
           break;
         }
-        const auto name = entry.path().filename().string();
-        std::uint64_t size = 0;
-        bool is_dir = entry.is_directory(error);
-        if (!is_dir) {
-          size = static_cast<std::uint64_t>(entry.file_size(error));
+        const std::string_view name{entry->d_name};
+        if (name == "." || name == "..") {
+          continue;
         }
-        // format_to appends directly: no per-entry temporary string.
+        struct stat entry_stat{};
+        const bool have_stat = ::fstatat(::dirfd(dir), entry->d_name, &entry_stat, AT_SYMLINK_NOFOLLOW) == 0;
+        const bool is_dir = have_stat && S_ISDIR(entry_stat.st_mode);
+        const std::uint64_t size =
+            have_stat && S_ISREG(entry_stat.st_mode) ? static_cast<std::uint64_t>(entry_stat.st_size) : 0U;
+        // format_to appends directly: no per-entry temporary string. A symlink
+        // is reported as a plain file and is never followed (C-02).
         fmt::format_to(std::back_inserter(response), "{}\t{}\t{}\t{}\n", name, size, is_dir ? "d" : "f",
                        is_dir ? 1 : 0);
+        entries += 1U;
       }
-    } else if (std::filesystem::exists(full, error)) {
-      const auto name = std::filesystem::path(full).filename().string();
-      const auto size = static_cast<std::uint64_t>(std::filesystem::file_size(full, error));
-      fmt::format_to(std::back_inserter(response), "{}\t{}\tf\t0\n", name, size);
+      ::closedir(dir);
+    } else if (S_ISREG(st.st_mode)) {
+      const std::uint64_t size = static_cast<std::uint64_t>(st.st_size);
+      fmt::format_to(std::back_inserter(response), "{}\t{}\tf\t0\n", base_name(path), size);
+      entries = 1U;
+      ::close(fd);
     } else {
-      response = "ERROR not found\n";
+      ::close(fd);
+      write_text("ERROR not found\n");
+      return;
     }
     response += "END\n";
-    tailpeer::detail::log(LogLevel::Debug, "files: server listing \"{}\" -> {} entries", full, entries);
+    tailpeer::detail::log(LogLevel::Debug, "files: server listing \"{}\" -> {} entries", path, entries);
     write_text(std::move(response));
   }
 
@@ -219,32 +351,38 @@ private:
       write_text("ERROR read disabled\n");
       return;
     }
-    const auto full = safe_join(config_.directory, path);
-    std::error_code error;
-    if (!std::filesystem::is_regular_file(full, error)) {
+    const int fd = root_.open(path, O_RDONLY);
+    if (fd < 0) {
+      write_text(is_access_denied(errno) ? "ERROR access denied\n" : "ERROR not found\n");
+      return;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+      ::close(fd);
       write_text("ERROR not found\n");
       return;
     }
-    const auto size = static_cast<std::uint64_t>(std::filesystem::file_size(full, error));
-    if (error) {
-      write_text("ERROR stat failed\n");
-      return;
-    }
-    tailpeer::detail::log(LogLevel::Debug, "files: server sending \"{}\" ({} bytes)", full, size);
+    const auto size = static_cast<std::uint64_t>(st.st_size);
+    tailpeer::detail::log(LogLevel::Debug, "files: server sending \"{}\" ({} bytes)", path, size);
     auto header = fmt::format("SIZE {}\n", size);
     stream_.write(to_bytes(header, resource_),
-                  [self = self_, full](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>>) {
-                    self->send_file(full);
+                  [self = self_, fd](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>> written) {
+                    if (!written) {
+                      ::close(fd);
+                      self->stream_.close();
+                      return;
+                    }
+                    self->send_file_fd(fd);
                   });
   }
 
-  void send_file(const std::string& path) {
-    auto fd = dojio::SharedValue<int>::make(resource_, ::open(path.c_str(), O_RDONLY));
-    if (*fd < 0) {
+  void send_file_fd(int fd) {
+    if (fd < 0) {
       stream_.close();
       return;
     }
-    send_file_step(self_, fd);
+    auto holder = dojio::SharedValue<int>::make(resource_, fd);
+    send_file_step(self_, holder);
   }
 
   void handle_put(const std::string& path) {
@@ -252,21 +390,30 @@ private:
       write_text("ERROR write disabled\n");
       return;
     }
-    const auto full = safe_join(config_.directory, path);
-    tailpeer::detail::log(LogLevel::Debug, "files: server receiving \"{}\"", full);
+    const int fd = root_.open(path, O_WRONLY | O_CREAT | O_TRUNC, k_created_file_mode);
+    if (fd < 0) {
+      write_text(is_access_denied(errno) ? "ERROR access denied\n" : "ERROR cannot create\n");
+      return;
+    }
+    tailpeer::detail::log(LogLevel::Debug, "files: server receiving \"{}\"", path);
     stream_.write(to_bytes("READY\n", resource_),
-                  [self = self_, full](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>>) {
-                    self->receive_file(full);
+                  [self = self_, fd](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>> written) {
+                    if (!written) {
+                      ::close(fd);
+                      self->stream_.close();
+                      return;
+                    }
+                    self->receive_file_fd(fd);
                   });
   }
 
-  void receive_file(const std::string& path) {
-    auto fd = dojio::SharedValue<int>::make(resource_, ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644));
-    if (*fd < 0) {
+  void receive_file_fd(int fd) {
+    if (fd < 0) {
       stream_.close();
       return;
     }
-    receive_file_step(self_, fd);
+    auto holder = dojio::SharedValue<int>::make(resource_, fd);
+    receive_file_step(self_, holder);
   }
 
   void acknowledge_write() {
@@ -280,6 +427,7 @@ private:
   std::pmr::memory_resource* resource_;
   TcpStream stream_;
   FileServiceConfig config_;
+  SecureRoot root_;
   std::string line_buffer_;
   dojio::SharedValue<FileSession> self_;
 };

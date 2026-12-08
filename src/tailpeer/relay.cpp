@@ -79,10 +79,13 @@ void DerpRelayClient::connect(ReadyHandler on_ready, ErrorHandler on_error) {
   resolve_ipv4(
       ring_, node_.host, node_.port,
       [this, alive = alive_](Result<dojio::Ipv4Endpoint> endpoint) {
+        // Pin the relay for the whole handler: on_resolved can fail and drive
+        // on_error_, which lets the owner drop its last reference (C-03 #5).
+        auto self = shared_from_this();
         if (!*alive) {
           return;
         }
-        on_resolved(std::move(endpoint));
+        self->on_resolved(std::move(endpoint));
       },
       resource_);
 }
@@ -109,12 +112,15 @@ void DerpRelayClient::on_resolved(Result<dojio::Ipv4Endpoint> endpoint) {
   connect_op_ =
       ring_.submit(dojio::connect(dojio::FileDescriptor{fd}, *endpoint),
                    [this, alive = alive_, fd, target](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> result) {
+                     // `self` keeps the relay alive across the callbacks below
+                     // (C-03 #5).
+                     auto self = shared_from_this();
                      if (!*alive) {
                        ::close(fd);
                        return;
                      }
-                     connect_op_ = dojio::k_invalid_operation_id;
-                     if (phase_ == Phase::Closed) {
+                     self->connect_op_ = dojio::k_invalid_operation_id;
+                     if (self->phase_ == Phase::Closed) {
                        ::close(fd);
                        return;
                      }
@@ -184,11 +190,15 @@ void DerpRelayClient::start_read() {
   recv_op_ = ring_.submit(
       dojio::recv(fd_, std::move(recv_buffer_)),
       [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::RecvResult<PmrVector<std::uint8_t>>> result) {
+        // Pin the relay across on_raw_read: a relay error drives fail() ->
+        // on_close_/on_error_, which frees the last owner reference while this
+        // callback is still on the stack (C-03 #5).
+        auto self = shared_from_this();
         if (!*alive) {
           return;
         }
-        recv_op_ = dojio::k_invalid_operation_id;
-        on_raw_read(std::move(result));
+        self->recv_op_ = dojio::k_invalid_operation_id;
+        self->on_raw_read(std::move(result));
       });
 }
 
@@ -332,10 +342,13 @@ void DerpRelayClient::process_http_upgrade(std::span<const std::uint8_t> bytes) 
   phase_ = Phase::DerpHandshake;
   log(LogLevel::Debug, "derp: HTTP Upgrade accepted, starting DERP handshake");
   if (!http_buffer_.empty()) {
-    const auto remainder =
-        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(http_buffer_.data()), http_buffer_.size());
-    process_frames(remainder);
+    // Take the trailing bytes out first: process_frames can drive fail() and a
+    // re-entrant close that clears http_buffer_, leaving the span below
+    // dangling (C-03 #5).
+    std::string remainder = std::move(http_buffer_);
     http_buffer_.clear();
+    process_frames(
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(remainder.data()), remainder.size()));
   }
 }
 
@@ -538,37 +551,39 @@ void DerpRelayClient::flush_raw() {
   send_op_ = ring_.submit(
       dojio::send(fd_, std::move(bytes)),
       [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::SendResult<PmrVector<std::uint8_t>>> result) {
+        // Pin the relay across the whole handler (C-03 #5).
+        auto self = shared_from_this();
         if (!*alive) {
           return;
         }
-        send_op_ = dojio::k_invalid_operation_id;
-        if (closed()) {
+        self->send_op_ = dojio::k_invalid_operation_id;
+        if (self->closed()) {
           return;
         }
         if (!result) {
-          fail(relay_failure("write DERP relay", result.error(), node_.host));
+          self->fail(relay_failure("write DERP relay", result.error(), self->node_.host));
           return;
         }
         const auto sent = static_cast<std::size_t>(result->size);
         if (sent == 0U && !result->buffer.empty()) {
           // A zero-length write with data pending would spin the
           // ring forever; treat it as a dead connection.
-          writing_raw_ = false;
-          fail(make_error(ErrorOpcode::IoFailure, "DERP relay write made no progress"));
+          self->writing_raw_ = false;
+          self->fail(make_error(ErrorOpcode::IoFailure, "DERP relay write made no progress"));
           return;
         }
         if (sent < result->buffer.size()) {
           auto remainder = std::move(result->buffer);
           remainder.erase(remainder.begin(), remainder.begin() + static_cast<std::ptrdiff_t>(sent));
-          raw_queued_bytes_ += remainder.size();
-          raw_queue_.push_front(std::move(remainder));
+          self->raw_queued_bytes_ += remainder.size();
+          self->raw_queue_.push_front(std::move(remainder));
         }
-        writing_raw_ = false;
-        if (!raw_queue_.empty()) {
-          flush_raw();
+        self->writing_raw_ = false;
+        if (!self->raw_queue_.empty()) {
+          self->flush_raw();
           return;
         }
-        on_raw_drained();
+        self->on_raw_drained();
       });
 }
 
@@ -608,14 +623,15 @@ void DerpRelayClient::start_ping_timer() {
   }
   ping_timer_ = ring_.submit(dojio::Timer{std::chrono::seconds{30}},
                              [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+                               auto self = shared_from_this();
                                if (!result) {
                                  return; // cancelled by close()
                                }
                                if (!*alive) {
                                  return;
                                }
-                               ping_timer_ = dojio::k_invalid_operation_id;
-                               ping_tick();
+                               self->ping_timer_ = dojio::k_invalid_operation_id;
+                               self->ping_tick();
                              });
 }
 

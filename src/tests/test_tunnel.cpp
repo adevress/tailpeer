@@ -350,6 +350,9 @@ public:
 
   void send_packet(PmrVector<std::uint8_t> payload) override {
     sent += 1U;
+    if (sizes) {
+      sizes->push_back(payload.size());
+    }
     const bool is_data = payload.size() > 256U;
     if (is_data) {
       if (config_.drop_every != 0U && (sent % config_.drop_every) == 0U) {
@@ -380,6 +383,8 @@ public:
   std::uint64_t sent = 0;
   std::uint64_t dropped = 0;
   std::uint64_t duplicated = 0;
+  /// Optional on-the-wire size capture (MTU regression test).
+  std::shared_ptr<std::vector<std::size_t>> sizes;
 
 private:
   void flush() {
@@ -508,8 +513,8 @@ TransferOutcome run_transfer(const LinkConfig& config) {
 
   state->link_a = std::make_shared<LossyLink>(*engine, peer_b, config);
   state->link_b = std::make_shared<LossyLink>(*engine, peer_a, LinkConfig{});
-  state->a = std::make_shared<TunnelSession>(*engine, state->link_a, key_a.public_key(), key_b.public_key(), psk);
-  state->b = std::make_shared<TunnelSession>(*engine, state->link_b, key_b.public_key(), key_a.public_key(), psk);
+  state->a = std::make_shared<TunnelSession>(*engine, state->link_a, key_a, key_b.public_key(), psk);
+  state->b = std::make_shared<TunnelSession>(*engine, state->link_b, key_b, key_a.public_key(), psk);
   *peer_a = state->a;
   *peer_b = state->b;
 
@@ -544,16 +549,6 @@ TransferOutcome run_transfer(const LinkConfig& config) {
   state->b->close();
   return outcome;
 }
-
-/// Records the on-the-wire size of every tunnel packet (used to check that a
-/// full-size write never exceeds the tunnel MTU).
-class CaptureLink : public PacketTransport {
-public:
-  void send_packet(PmrVector<std::uint8_t> payload) override { sizes.push_back(payload.size()); }
-  void close() override {}
-
-  std::vector<std::size_t> sizes;
-};
 
 } // namespace
 
@@ -591,24 +586,56 @@ TEST_CASE("tunnel frames fit the tunnel MTU") {
   const auto key_b = NodePrivate::generate();
   const auto psk = PresharedKey::generate();
 
-  auto capture = std::make_shared<CaptureLink>();
-  auto session = std::make_shared<TunnelSession>(*engine, capture, key_a.public_key(), key_b.public_key(), psk);
-  auto stream = session->open_tcp(1234);
+  // Drive the Noise handshake and the measured write through the same
+  // asynchronous LossyLink used by the reliable-stream tests (its delivery is
+  // deferred to a zero timer, so the two sessions never re-enter each other on
+  // the stack).
+  auto peer_a = std::make_shared<std::weak_ptr<TunnelSession>>();
+  auto peer_b = std::make_shared<std::weak_ptr<TunnelSession>>();
+  auto link_a = std::make_shared<LossyLink>(*engine, peer_b, LinkConfig{});
+  auto link_b = std::make_shared<LossyLink>(*engine, peer_a, LinkConfig{});
+  auto sizes = std::make_shared<std::vector<std::size_t>>();
+  link_a->sizes = sizes;
+  auto session_a = std::make_shared<TunnelSession>(*engine, link_a, key_a, key_b.public_key(), psk);
+  auto session_b = std::make_shared<TunnelSession>(*engine, link_b, key_b, key_a.public_key(), psk);
+  *peer_a = session_a;
+  *peer_b = session_b;
+  // Keep the accepted stream alive on the peer side: otherwise it is reset and
+  // A never sends the measured data frames.
+  auto accepted = std::make_shared<std::vector<TcpStream>>();
+  session_b->set_handlers([accepted](std::uint16_t, TcpStream stream) { accepted->push_back(std::move(stream)); },
+                          [](std::uint16_t, UdpFlow flow) { flow.close(); },
+                          [](IpEndpoint, TcpStream stream) { stream.close(); },
+                          [](IpEndpoint, UdpFlow flow) { flow.close(); });
+
+  auto stream = session_a->open_tcp(1234);
   REQUIRE(stream.has_value());
 
   auto payload = std::vector<std::byte>(k_transfer_chunk, std::byte{0x42});
   stream->write(std::move(payload), [](dojio::RingEngine&, Result<dojio::WriteResult<std::vector<std::byte>>>) {});
 
-  REQUIRE(capture->sizes.size() >= 2U); // the 64 KiB write was segmented
+  // Pump until full-size data frames have been emitted (the handshake and the
+  // initial congestion window both need ring turns).
   std::size_t largest = 0;
-  for (const auto size : capture->sizes) {
-    largest = std::max(largest, size);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (std::chrono::steady_clock::now() < deadline) {
+    engine->process(dojio::RingEngine::ProcessMode::WaitOnce);
+    largest = 0;
+    for (const auto size : *sizes) {
+      largest = std::max(largest, size);
+    }
+    if (largest > k_max_udp_datagram / 2U) {
+      break;
+    }
   }
+
+  REQUIRE(sizes->size() >= 2U); // the 64 KiB write was segmented
   CHECK(largest <= k_max_udp_datagram);
   // Full-size frames, not a degenerate tiny segmentation.
   CHECK(largest > k_max_udp_datagram / 2U);
 
-  session->close();
+  session_a->close();
+  session_b->close();
 }
 
 namespace {
@@ -656,7 +683,7 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
   auto peer_a = std::make_shared<std::weak_ptr<TunnelSession>>();
   auto link_b = std::make_shared<DirectLink>();
   link_b->set_peer(peer_a);
-  auto server = std::make_shared<TunnelSession>(*engine, link_b, key_b.public_key(), key_a.public_key(), psk);
+  auto server = std::make_shared<TunnelSession>(*engine, link_b, key_b, key_a.public_key(), psk);
   *server_holder = server;
 
   std::string received;
@@ -693,7 +720,7 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
   // First session: one round trip advances the server's replay window.
   auto link_a1 = std::make_shared<DirectLink>();
   link_a1->set_peer(server_holder);
-  auto client1 = std::make_shared<TunnelSession>(*engine, link_a1, key_a.public_key(), key_b.public_key(), psk);
+  auto client1 = std::make_shared<TunnelSession>(*engine, link_a1, key_a, key_b.public_key(), psk);
   *peer_a = client1;
   auto stream1 = client1->open_tcp(1234);
   REQUIRE(stream1.has_value());
@@ -707,7 +734,7 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
   client1->close();
   auto link_a2 = std::make_shared<DirectLink>();
   link_a2->set_peer(server_holder);
-  auto client2 = std::make_shared<TunnelSession>(*engine, link_a2, key_a.public_key(), key_b.public_key(), psk);
+  auto client2 = std::make_shared<TunnelSession>(*engine, link_a2, key_a, key_b.public_key(), psk);
   *peer_a = client2;
   auto stream2 = client2->open_tcp(1234);
   REQUIRE(stream2.has_value());
@@ -756,7 +783,7 @@ TEST_CASE("a forged tunnel epoch cannot reset replay protection") {
   auto peer_a = std::make_shared<std::weak_ptr<TunnelSession>>();
   auto link_b = std::make_shared<DirectLink>();
   link_b->set_peer(peer_a);
-  auto server = std::make_shared<TunnelSession>(*engine, link_b, key_b.public_key(), key_a.public_key(), psk);
+  auto server = std::make_shared<TunnelSession>(*engine, link_b, key_b, key_a.public_key(), psk);
   *server_holder = server;
 
   std::vector<std::string> datagrams;
@@ -768,7 +795,7 @@ TEST_CASE("a forged tunnel epoch cannot reset replay protection") {
   auto link_a = std::make_shared<DirectLink>();
   link_a->set_peer(server_holder);
   link_a->set_capture(captured);
-  auto client = std::make_shared<TunnelSession>(*engine, link_a, key_a.public_key(), key_b.public_key(), psk);
+  auto client = std::make_shared<TunnelSession>(*engine, link_a, key_a, key_b.public_key(), psk);
   *peer_a = client;
 
   auto flow = client->open_udp(1234);
