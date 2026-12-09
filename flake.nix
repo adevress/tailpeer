@@ -48,22 +48,27 @@
           kiwaii = kiwaii.packages.${system}.kiwaii;
         };
 
-      # The same dependency resolution as default.nix, exposed so the flake can
+      # Dependency resolution mirroring default.nix, exposed so the flake can
       # re-call package.nix with extra build knobs (toolchain, sanitizers, ...).
-      dependenciesFor =
+      #
+      # The sanitizer builds use clang, and clang's linker cannot read the LTO
+      # objects of dojio's default package (GCC + LTO): it fails with "plugin
+      # needed to handle lto object" and every dojio symbol ends up undefined.
+      # Disable LTO on dojio while keeping its GCC toolchain (the clang dojio
+      # variants would also rebuild fmt with clang, whose C++20 module scan
+      # clang-scan-deps cannot resolve inside the sandbox). kiwaii already
+      # builds without LTO, so the default package is used as-is.
+      sanitizerDependenciesFor =
         system:
         import ./dependencies.nix {
           inherit nixpkgs system;
-          dojio = dojio.packages.${system}.dojio;
+          dojio = dojio.packages.${system}.dojio.override { dojio_lto = false; };
           kiwaii = kiwaii.packages.${system}.kiwaii;
         };
 
       # Re-call package.nix with knobs overriding its lambda defaults.
-      targetsFor =
-        system: extra:
-        let
-          dependencies = dependenciesFor system;
-        in
+      targetsWith =
+        dependencies: extra:
         dependencies.pkgs.callPackage ./package.nix (dependencies.extra_deps // extra);
     in
     {
@@ -74,14 +79,16 @@
         system:
         let
           p = packagesFor system;
-          clang = (dependenciesFor system).pkgs.llvmPackages.stdenv;
+          # LTO-free dojio/kiwaii for the sanitizer builds
+          dependencies = sanitizerDependenciesFor system;
           # The sanitizer variants build the test suite (its check phase runs
           # ctest) under the sanitizer runtime. The runtimes need clang, as in
-          # the dojio flake; LTO is off.
+          # the dojio flake; LTO is off for tailpeer and for its dependencies
+          # (dojio's default package is GCC + LTO, which clang cannot link).
           sanitizerTests =
             knob:
-            (targetsFor system {
-              stdenv = clang;
+            (targetsWith dependencies {
+              stdenv = dependencies.pkgs.llvmPackages.stdenv;
               tailpeer_lto = false;
               ${knob} = true;
             }).tests;
