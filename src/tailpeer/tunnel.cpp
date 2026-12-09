@@ -33,6 +33,18 @@ constexpr std::uint32_t k_tunnel_handshake_request = 0x10U;
 /// Hard cap before the 64-bit transport counter could wrap: force a rekey
 /// (C-01).
 constexpr std::uint64_t k_max_transport_messages = 0xFFFFFFFFFFFF0000ULL;
+/// Caps on per-session multiplexed state (H-07): a remote peer must not be able
+/// to grow a session's maps or the receive-reassembly map without bound.
+constexpr std::size_t k_max_session_streams = 4096U;
+constexpr std::size_t k_max_session_flows = 4096U;
+constexpr std::size_t k_max_ooo_segments = 1024U;
+/// A FIN can legitimately be buffered behind a slow, lossy data transfer, so its
+/// retransmit bound is larger than the data-segment bound (still finite) (H-07).
+constexpr std::uint32_t k_max_fin_retransmits = 64U;
+/// Hard memory bound on reassembly: twice the advertised window covers the
+/// in-flight overrun a compliant sender may have under stale ACKs, while still
+/// bounding a peer that ignores the window entirely (H-07).
+constexpr std::size_t k_max_recv_buffered = 2U * tailpeer::detail::k_stream_recv_window;
 } // namespace
 
 namespace tailpeer::detail {
@@ -527,6 +539,7 @@ TunnelSession::TunnelSession(dojio::RingEngine& ring, std::shared_ptr<PacketTran
   // smaller node key initiates, the other answers (and may ask for an
   // initiation via the handshake-request control message).
   is_initiator_ = local_key_ < remote_key_;
+  next_id_ = is_initiator_ ? 1U : 2U;
 }
 
 TunnelSession::~TunnelSession() {
@@ -538,6 +551,8 @@ TunnelStream::~TunnelStream() {
   // See AsyncConnection: invalidate queued completions before the object dies.
   *alive_ = false;
 }
+
+void TunnelSession::start() { start_handshake(); }
 
 void TunnelSession::set_handlers(TcpHandler on_tcp, UdpHandler on_udp, TcpForwardHandler on_tcp_forward,
                                  UdpForwardHandler on_udp_forward) {
@@ -554,10 +569,12 @@ void TunnelSession::register_listener(std::uint16_t port, dojio::SharedValue<Tun
 void TunnelSession::unregister_listener(std::uint16_t port) { listeners_.erase(port); }
 
 std::uint32_t TunnelSession::next_id() {
+  // Local stream ids keep one parity, the peer's the other, so a peer id can
+  // never collide with a locally opened stream (H-07).
   const std::uint32_t id = next_id_;
-  next_id_ += 1U;
+  next_id_ += 2U;
   if (next_id_ == 0U) {
-    next_id_ = 1U;
+    next_id_ = is_initiator_ ? 1U : 2U;
   }
   return id;
 }
@@ -696,22 +713,36 @@ void TunnelSession::process_frame(PmrVector<std::uint8_t> plaintext) {
       return;
     }
     const std::uint16_t port = read_u16(frame->payload, 0);
+    const auto listener = listeners_.find(port);
+    if (listener == listeners_.end() && !on_tcp_) {
+      log(LogLevel::Warn, "tunnel: no listener or handler on remote port {}: resetting stream id={}", port, frame->id);
+      send_reset(frame->id);
+      return;
+    }
+    // Bound the number of concurrent streams, then replace a same-id stream:
+    // local ids all have one parity and peer ids the other, so an id already in
+    // streams_ can only be a previous stream from this same peer (a reconnect);
+    // a locally opened stream can never be overwritten (H-07).
+    if (streams_.size() >= k_max_session_streams) {
+      send_reset(frame->id);
+      return;
+    }
+    if (const auto stale = streams_.find(frame->id); stale != streams_.end()) {
+      stale->second->on_reset();
+      streams_.erase(stale);
+    }
     auto stream = dojio::SharedValue<TunnelStream>::make(resource_, ring_, shared_from_this(), frame->id,
                                                          tc_addr_for_key(local_key_, port),
                                                          tc_addr_for_key(remote_key_, 0), remote_key_);
     streams_[frame->id] = stream;
     log(LogLevel::Debug, "tunnel: incoming TCP stream id={} for port {}{}", frame->id, port,
-        listeners_.find(port) != listeners_.end() ? " (listener)" : " (handler)");
-    const auto listener = listeners_.find(port);
+        listener != listeners_.end() ? " (listener)" : " (handler)");
     if (listener != listeners_.end()) {
       auto stream_copy = stream; // SharedValue copy shares the stream
       listener->second->deliver_tcp(std::move(stream_copy));
-    } else if (on_tcp_) {
+    } else {
       auto stream_copy = stream;
       on_tcp_(port, TcpStream{std::move(stream_copy)});
-    } else {
-      log(LogLevel::Warn, "tunnel: no listener or handler on remote port {}: resetting stream id={}", port, frame->id);
-      send_reset(frame->id);
     }
     return;
   }
@@ -722,15 +753,19 @@ void TunnelSession::process_frame(PmrVector<std::uint8_t> plaintext) {
     dojio::Ipv6Endpoint endpoint{};
     std::copy(frame->payload.begin(), frame->payload.begin() + 16, endpoint.address.begin());
     endpoint.port = read_u16(frame->payload, 16);
+    if (!on_tcp_forward_ || streams_.size() >= k_max_session_streams) {
+      send_reset(frame->id);
+      return;
+    }
+    if (const auto stale = streams_.find(frame->id); stale != streams_.end()) {
+      stale->second->on_reset();
+      streams_.erase(stale);
+    }
     auto stream = dojio::SharedValue<TunnelStream>::make(resource_, ring_, shared_from_this(), frame->id,
                                                          tc_addr_for_key(local_key_, 0), endpoint, remote_key_);
     streams_[frame->id] = stream;
-    if (on_tcp_forward_) {
-      auto stream_copy = stream;
-      on_tcp_forward_(endpoint, TcpStream{std::move(stream_copy)});
-    } else {
-      send_reset(frame->id);
-    }
+    auto stream_copy = stream;
+    on_tcp_forward_(endpoint, TcpStream{std::move(stream_copy)});
     return;
   }
   case TunnelFrameType::OpenUdp: {
@@ -738,19 +773,29 @@ void TunnelSession::process_frame(PmrVector<std::uint8_t> plaintext) {
       return;
     }
     const std::uint16_t port = read_u16(frame->payload, 0);
+    const auto listener = listeners_.find(port);
+    if (listener == listeners_.end() && !on_udp_) {
+      send_close_udp(frame->id);
+      return;
+    }
+    if (flows_.size() >= k_max_session_flows) {
+      send_close_udp(frame->id);
+      return;
+    }
+    if (const auto stale = flows_.find(frame->id); stale != flows_.end()) {
+      stale->second->on_reset();
+      flows_.erase(stale);
+    }
     auto flow = dojio::SharedValue<TunnelUdpFlow>::make(resource_, ring_, shared_from_this(), frame->id,
                                                         tc_addr_for_key(local_key_, port),
                                                         tc_addr_for_key(remote_key_, 0), remote_key_);
     flows_[frame->id] = flow;
-    const auto listener = listeners_.find(port);
     if (listener != listeners_.end()) {
       auto flow_copy = flow; // SharedValue copy shares the flow
       listener->second->deliver_udp(std::move(flow_copy));
-    } else if (on_udp_) {
+    } else {
       auto flow_copy = flow;
       on_udp_(port, UdpFlow{std::move(flow_copy)});
-    } else {
-      send_close_udp(frame->id);
     }
     return;
   }
@@ -761,15 +806,19 @@ void TunnelSession::process_frame(PmrVector<std::uint8_t> plaintext) {
     dojio::Ipv6Endpoint endpoint{};
     std::copy(frame->payload.begin(), frame->payload.begin() + 16, endpoint.address.begin());
     endpoint.port = read_u16(frame->payload, 16);
+    if (!on_udp_forward_ || flows_.size() >= k_max_session_flows) {
+      send_close_udp(frame->id);
+      return;
+    }
+    if (const auto stale = flows_.find(frame->id); stale != flows_.end()) {
+      stale->second->on_reset();
+      flows_.erase(stale);
+    }
     auto flow = dojio::SharedValue<TunnelUdpFlow>::make(resource_, ring_, shared_from_this(), frame->id,
                                                         tc_addr_for_key(local_key_, 0), endpoint, remote_key_);
     flows_[frame->id] = flow;
-    if (on_udp_forward_) {
-      auto flow_copy = flow;
-      on_udp_forward_(endpoint, UdpFlow{std::move(flow_copy)});
-    } else {
-      send_close_udp(frame->id);
-    }
+    auto flow_copy = flow;
+    on_udp_forward_(endpoint, UdpFlow{std::move(flow_copy)});
     return;
   }
   case TunnelFrameType::Data: {
@@ -860,7 +909,7 @@ void TunnelSession::start_handshake() {
       handshake_requested_ = true;
       PmrVector<std::uint8_t> request(resource_);
       put_u32_le(request, k_tunnel_handshake_request);
-      transport_->send_packet(std::move(request));
+      transport_->send_control(std::move(request));
     }
     return;
   }
@@ -876,7 +925,7 @@ void TunnelSession::start_handshake() {
     return;
   }
   handshake_ = std::move(*initiator);
-  transport_->send_packet(std::move(*initiation));
+  transport_->send_control(std::move(*initiation));
 }
 
 void TunnelSession::handle_handshake_initiation(std::span<const std::uint8_t> message) {
@@ -901,7 +950,7 @@ void TunnelSession::handle_handshake_initiation(std::span<const std::uint8_t> me
   }
   peer_last_timestamp_ = responder->last_timestamp();
   apply_transport_keys(*keys);
-  transport_->send_packet(std::move(*response));
+  transport_->send_control(std::move(*response));
   // Do not send any data yet: the initiator has not necessarily received the
   // response, and a reordered datagram would be dropped with no retransmit. Its
   // post-handshake keepalive (or first data frame) releases the queue below.
@@ -940,6 +989,11 @@ void TunnelSession::apply_transport_keys(const WireGuardTransportKeys& keys) {
   responder_flushed_ = false;
   handshake_.reset();
   handshake_requested_ = false;
+  // The peer has now proven knowledge of the static keys (+PSK): safe to let
+  // the owner register it and advertise endpoints (H-04).
+  if (on_established_) {
+    on_established_();
+  }
 }
 
 void TunnelSession::send_keepalive() {
@@ -950,7 +1004,9 @@ void TunnelSession::send_keepalive() {
   transport_send_counter_ += 1U;
   auto packet = wireguard_encrypt(send_key_, remote_wg_index_, counter, {}, resource_);
   if (packet) {
-    transport_->send_packet(std::move(*packet));
+    // The keepalive only signals readiness; it may travel as control so the
+    // responder releases its queue before a direct path exists.
+    transport_->send_control(std::move(*packet));
   }
 }
 
@@ -1251,18 +1307,37 @@ void TunnelStream::on_data(std::span<const std::uint8_t> bytes) {
 }
 
 void TunnelStream::on_data_seq(std::uint64_t seq, std::span<const std::uint8_t> bytes) {
-  if (closed_) {
+  if (closed_ || bytes.empty()) {
     return;
   }
   bool out_of_order = false;
   if (seq == recv_next_seq_) {
+    // In-order data is always deliverable; the advertised window is a sequence
+    // space (a peer that respects it stays inside the span). A peer that ignores
+    // window = 0 entirely is caught by the hard memory cap, which resets the
+    // stream instead of growing read_queue_ without bound (H-07).
+    if (recv_buffered_ + bytes.size() > k_max_recv_buffered) {
+      detail::log(LogLevel::Warn, "tunnel: stream id={} peer ignored the receive window, resetting", id_);
+      if (const auto session = session_.lock()) {
+        session->send_reset(id_);
+      }
+      closed_ = true;
+      eof_ = true;
+      fail_pending(ErrorOpcode::Timeout);
+      return;
+    }
     read_queue_.push_back(PmrVector<std::uint8_t>(bytes.begin(), bytes.end(), resource_));
     recv_buffered_ += bytes.size();
     recv_next_seq_ += bytes.size();
+    reclaim_out_of_order();
     deliver_in_order();
-  } else if (seq > recv_next_seq_ && seq + bytes.size() <= recv_next_seq_ + k_stream_recv_window &&
+  } else if (seq > recv_next_seq_ && bytes.size() <= k_stream_recv_window &&
+             seq - recv_next_seq_ <= k_stream_recv_window - bytes.size() &&
+             recv_buffered_ + bytes.size() <= k_max_recv_buffered && recv_out_of_order_.size() < k_max_ooo_segments &&
              recv_out_of_order_.find(seq) == recv_out_of_order_.end()) {
-    // Out of order but inside the receive window: buffer it for reassembly.
+    // Out of order but inside the sequence window: buffer it for reassembly. The
+    // subtraction form avoids uint64 overflow near UINT64_MAX, and the memory cap
+    // (not the segment count) bounds overlapping segments (H-07).
     recv_buffered_ += bytes.size();
     recv_out_of_order_.emplace(seq, PmrVector<std::uint8_t>(bytes.begin(), bytes.end(), resource_));
     out_of_order = true;
@@ -1495,6 +1570,20 @@ void TunnelStream::cancel_retransmit_timer() {
   }
 }
 
+void TunnelStream::reclaim_out_of_order() {
+  for (auto it = recv_out_of_order_.begin(); it != recv_out_of_order_.end();) {
+    if (it->first < recv_next_seq_) {
+      // Fully or partially below recv_next_seq_: it can never be delivered, and
+      // leaving it would wedge receive_window() forever. Drop it and release the
+      // accounted bytes; the sender retransmits the unacked remainder.
+      recv_buffered_ -= it->second.size();
+      it = recv_out_of_order_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 void TunnelStream::on_retransmit_timeout() {
   if (closed_) {
     return;
@@ -1533,6 +1622,18 @@ void TunnelStream::on_retransmit_timeout() {
   }
   if (fin_in_flight_ && now - fin_sent_at_ >= expired) {
     fin_retransmits_ += 1;
+    if (fin_retransmits_ > k_max_fin_retransmits) {
+      // The peer never acknowledged our FIN: give up instead of keeping the
+      // stream and its timer alive forever (H-07).
+      detail::log(LogLevel::Warn, "tunnel: stream id={} FIN unacked after {} retransmits, resetting", id_,
+                  fin_retransmits_);
+      session->send_reset(id_);
+      closed_ = true;
+      eof_ = true;
+      send_segments_.clear();
+      fail_pending(ErrorOpcode::Timeout);
+      return;
+    }
     fin_in_flight_ = false;
     session->send_fin_seq(id_, fin_seq_);
     fin_in_flight_ = true;
@@ -1580,6 +1681,9 @@ void TunnelStream::deliver_in_order() {
       recv_next_seq_ += 1; // the FIN consumes one sequence number
       eof_ = true;
       peer_fin_seq_.reset();
+      // Acknowledge the FIN: without this the sender keeps retransmitting it
+      // until it gives up, because the ACK that consumed it is never sent (H-07).
+      transmit_ack();
       continue;
     }
     const auto it = recv_out_of_order_.find(recv_next_seq_);

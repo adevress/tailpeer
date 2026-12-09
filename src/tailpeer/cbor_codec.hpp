@@ -58,6 +58,7 @@ private:
   Result<std::uint8_t> take();
   Result<std::uint64_t> head(std::uint8_t& major);
   Result<std::uint64_t> read_uint_value(std::uint8_t additional);
+  Result<void> skip_depth(std::size_t depth);
 
   std::span<const std::uint8_t> data_{};
   std::size_t pos_ = 0;

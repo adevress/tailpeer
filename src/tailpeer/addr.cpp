@@ -76,9 +76,6 @@ void encode_node(cbor::Writer& writer, const DerpNode& node) {
   if (node.derp_port != 0) {
     count += 1;
   }
-  if (node.insecure_for_tests) {
-    count += 1;
-  }
   writer.map(count);
   if (!node.name.empty()) {
     writer.text("n");
@@ -112,10 +109,8 @@ void encode_node(cbor::Writer& writer, const DerpNode& node) {
     writer.text("d");
     writer.integer(node.derp_port);
   }
-  if (node.insecure_for_tests) {
-    writer.text("x");
-    writer.boolean(true);
-  }
+  // "x" (InsecureForTests) is deliberately not part of the wire format: a
+  // plaintext-relay downgrade must never be attacker-controlled (H-01).
 }
 
 void encode_region(cbor::Writer& writer, const DerpRegion& region) {
@@ -211,12 +206,6 @@ Result<DerpNode> decode_node(cbor::Reader& reader) {
         return tl::unexpected(value.error());
       }
       node.derp_port = static_cast<std::int32_t>(*value);
-    } else if (*key == "x") {
-      const auto value = reader.boolean();
-      if (!value) {
-        return tl::unexpected(value.error());
-      }
-      node.insecure_for_tests = *value;
     } else {
       const auto skipped = reader.skip();
       if (!skipped) {
@@ -434,10 +423,9 @@ std::string to_json(const ConnInfo& info) {
         first_node = false;
         regions += fmt::format(
             "{{\"Name\":\"{}\",\"RegionID\":{},\"HostName\":\"{}\",\"CertName\":\"{}\",\"IPv4\":\"{}\",\"IPv6\":\"{}\","
-            "\"STUNPort\":{},\"DERPPort\":{},\"InsecureForTests\":{}}}",
+            "\"STUNPort\":{},\"DERPPort\":{}}}",
             json_escape(node.name), node.region_id, json_escape(node.host_name), json_escape(node.cert_name),
-            json_escape(node.ipv4), json_escape(node.ipv6), node.stun_port, node.derp_port,
-            node.insecure_for_tests ? "true" : "false");
+            json_escape(node.ipv4), json_escape(node.ipv6), node.stun_port, node.derp_port);
       }
       regions += "]}";
     }

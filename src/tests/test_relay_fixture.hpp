@@ -46,7 +46,6 @@ public:
     node.host_name = "127.0.0.1";
     node.ipv4 = "127.0.0.1";
     node.derp_port = static_cast<std::int32_t>(relay->server_->port());
-    node.insecure_for_tests = true;
     if (with_stun) {
       auto stun = StunServer::create(ring, 0);
       if (!stun) {

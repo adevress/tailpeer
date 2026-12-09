@@ -19,6 +19,85 @@ bool port_in_ranges(std::uint16_t port, std::span<const PortRange> ranges) {
   return false;
 }
 
+/// True for IPv4 addresses that must never be an exit-node destination:
+/// unspecified, private, loopback, link-local/metadata, CGNAT, benchmarking or
+/// reserved/multicast space (H-08).
+bool is_blocked_v4(std::uint32_t v4) noexcept {
+  const auto a = static_cast<std::uint8_t>((v4 >> 24U) & 0xFFU);
+  const auto b = static_cast<std::uint8_t>((v4 >> 16U) & 0xFFU);
+  if (a == 0U || a == 10U || a == 127U || a >= 224U) {
+    return true;
+  }
+  if (a == 100U && b >= 64U && b <= 127U) {
+    return true; // 100.64.0.0/10 CGNAT
+  }
+  if (a == 169U && b == 254U) {
+    return true; // 169.254.0.0/16 link-local (incl. 169.254.169.254 metadata)
+  }
+  if (a == 172U && b >= 16U && b <= 31U) {
+    return true; // 172.16.0.0/12
+  }
+  if (a == 192U && (b == 168U || b == 0U)) {
+    return true; // 192.168.0.0/16, 192.0.0.0/24, 192.0.2.0/24
+  }
+  if (a == 198U && (b == 18U || b == 19U)) {
+    return true; // benchmarking
+  }
+  return false;
+}
+
+/// True when an exit-node destination must be denied: loopback, unspecified,
+/// link-local, ULA, multicast, or a NAT64 / IPv4-mapped private address (H-08).
+bool is_blocked_exit_destination(std::span<const std::uint8_t, 16> addr) noexcept {
+  bool all_zero = true;
+  for (const auto byte : addr) {
+    if (byte != 0U) {
+      all_zero = false;
+      break;
+    }
+  }
+  if (all_zero) {
+    return true; // ::
+  }
+  if (addr[0] == 0xFEU && (addr[1] & 0xC0U) == 0x80U) {
+    return true; // fe80::/10 link-local
+  }
+  if ((addr[0] & 0xFEU) == 0xFCU) {
+    return true; // fc00::/7 ULA
+  }
+  if (addr[0] == 0xFFU) {
+    return true; // ff00::/8 multicast
+  }
+  bool loopback6 = true;
+  for (std::size_t i = 0; i < 15U; i += 1U) {
+    if (addr[i] != 0U) {
+      loopback6 = false;
+      break;
+    }
+  }
+  if (loopback6 && addr[15] == 1U) {
+    return true; // ::1
+  }
+  const auto v4_of = [&addr](std::size_t offset) noexcept -> std::uint32_t {
+    return (static_cast<std::uint32_t>(addr[offset]) << 24U) | (static_cast<std::uint32_t>(addr[offset + 1U]) << 16U) |
+           (static_cast<std::uint32_t>(addr[offset + 2U]) << 8U) | static_cast<std::uint32_t>(addr[offset + 3U]);
+  };
+  bool mapped = true;
+  for (std::size_t i = 0; i < 10U; i += 1U) {
+    if (addr[i] != 0U) {
+      mapped = false;
+      break;
+    }
+  }
+  if (mapped && addr[10] == 0xFFU && addr[11] == 0xFFU) {
+    return is_blocked_v4(v4_of(12U)); // ::ffff:a.b.c.d
+  }
+  if (PacketFilter::is_nat64(addr)) {
+    return is_blocked_v4(v4_of(12U)); // 64:ff9b::/96
+  }
+  return false;
+}
+
 } // namespace
 
 Result<Ipv6Packet> parse_ipv6_packet(std::span<const std::uint8_t> data) {
@@ -62,10 +141,14 @@ bool PacketFilter::admits(std::span<const std::uint8_t> packet) const {
   if (!port) {
     return false;
   }
+  const bool is_tcp = parsed->next_header == k_ipv6_next_tcp;
+  const bool is_udp = parsed->next_header == k_ipv6_next_udp;
   const bool to_server =
       std::equal(parsed->destination.address.begin(), parsed->destination.address.end(), server_ula_.address.begin());
   if (to_server) {
-    if (port_in_ranges(*port, served_tcp_ranges) || port_in_ranges(*port, served_udp_ranges)) {
+    // Port ranges are protocol-specific: a TCP-only port must not admit UDP and
+    // vice versa (H-08).
+    if ((is_tcp && port_in_ranges(*port, served_tcp_ranges)) || (is_udp && port_in_ranges(*port, served_udp_ranges))) {
       return true;
     }
     for (const auto listener_port : listener_ports) {
@@ -76,7 +159,9 @@ bool PacketFilter::admits(std::span<const std::uint8_t> packet) const {
     return false;
   }
   if (exit_node_enabled) {
-    return true;
+    // Never forward to loopback, link-local/metadata, private or ULA space
+    // (H-08).
+    return !is_blocked_exit_destination(parsed->destination.address);
   }
   return false;
 }

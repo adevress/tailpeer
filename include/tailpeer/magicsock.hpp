@@ -160,6 +160,10 @@ public:
   /// Sends a data packet following the path-selection rule: direct UDP when the
   /// path is DirectActive and fresh, DERP otherwise (unless fallback disabled).
   void send_packet(const NodePublic& peer, PmrVector<std::uint8_t> payload);
+  /// Sends a control/handshake packet. Unlike data, it may always use DERP even
+  /// when the data-plane fallback is disabled: the handshake is what bootstraps
+  /// the direct path (H-04).
+  void send_control(const NodePublic& peer, PmrVector<std::uint8_t> payload);
 
   /// Current advertised endpoints (local interface + STUN reflexive), IPv4
   /// addresses as IPv4-mapped IPv6, each with the bound UDP port.
@@ -191,6 +195,9 @@ private:
     std::uint32_t probe_rounds_left = 0;
     dojio::OperationId probe_timer{};
     dojio::OperationId heartbeat_timer{};
+    /// A CallMeMaybe has already been answered once for this peer, so the
+    /// endpoint exchange cannot loop (H-04/H-05).
+    bool call_me_maybe_replied = false;
   };
 
   struct ProbeEntry {
@@ -242,6 +249,10 @@ private:
   [[nodiscard]] dojio::FileDescriptor socket_for(const IpEndpoint& target) const;
   /// True when we hold a UDP socket for the endpoint's address family.
   [[nodiscard]] bool can_reach(const IpEndpoint& target) const noexcept;
+  /// Records `endpoint` as a live endpoint of `node`, bounded by
+  /// k_max_endpoint_index so a replayed Disco packet with a spoofed source
+  /// cannot grow the index without limit (H-05).
+  void index_endpoint(dojio::Ipv6Endpoint endpoint, const NodePublic& node);
 
   dojio::RingEngine& ring_;
   std::pmr::memory_resource* resource_;
@@ -261,6 +272,8 @@ private:
   PmrMap<KeyBytes, NodePublic> disco_index_;
   PmrMap<dojio::Ipv6Endpoint, NodePublic> endpoint_index_;
   PmrMap<DiscoTxId, ProbeEntry> outstanding_;
+  /// Recently seen Disco Ping transaction ids, to drop exact replays (H-05).
+  PmrDeque<DiscoTxId> recent_ping_ids_;
   PmrMap<StunTxId, StunProbe> stun_pending_;
   PmrVector<dojio::Ipv6Endpoint> endpoints_;
   PmrVector<dojio::Ipv6Endpoint> advertised_;

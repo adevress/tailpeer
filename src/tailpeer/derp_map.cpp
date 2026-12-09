@@ -8,6 +8,10 @@
 namespace tailpeer {
 namespace {
 
+/// Maximum JSON container nesting depth accepted from an untrusted DERP map
+/// response (H-06).
+constexpr std::size_t k_max_json_depth = 32U;
+
 struct JsonValue;
 using JsonObject = PmrMap<std::string, JsonValue>;
 using JsonArray = PmrVector<JsonValue>;
@@ -76,12 +80,21 @@ private:
     if (pos_ >= text_.size()) {
       return tl::unexpected(fail("unexpected end of JSON"));
     }
+    if (depth_ > k_max_json_depth) {
+      return tl::unexpected(fail("JSON nesting too deep"));
+    }
     const char c = text_[pos_];
     if (c == '{') {
-      return parse_object();
+      depth_ += 1U;
+      auto result = parse_object();
+      depth_ -= 1U;
+      return result;
     }
     if (c == '[') {
-      return parse_array();
+      depth_ += 1U;
+      auto result = parse_array();
+      depth_ -= 1U;
+      return result;
     }
     if (c == '"') {
       auto s = parse_string();
@@ -332,6 +345,8 @@ private:
   std::string_view text_;
   std::pmr::memory_resource* resource_;
   std::size_t pos_ = 0;
+  /// Current container nesting depth; bounded to k_max_json_depth (H-06).
+  std::size_t depth_ = 0;
 };
 
 std::int64_t json_int(const JsonValue& value, std::int64_t fallback = 0) {
@@ -387,9 +402,8 @@ Result<DerpNode> parse_node(const JsonValue& value) {
   if (const auto* v = value.get("STUNOnly")) {
     node.stun_only = json_bool(*v);
   }
-  if (const auto* v = value.get("InsecureForTests")) {
-    node.insecure_for_tests = json_bool(*v);
-  }
+  // "InsecureForTests" from an untrusted DERP map is ignored (H-01): plaintext
+  // test relays can only be enabled by the local API option.
   return node;
 }
 

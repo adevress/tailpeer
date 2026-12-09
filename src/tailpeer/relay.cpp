@@ -27,6 +27,25 @@ constexpr std::size_t k_max_http_header = 16U * 1024U;
 // the same for data packets while always queueing control/handshake frames.
 constexpr std::size_t k_max_outbound_queue_bytes = 4U * 1024U * 1024U;
 
+/// True when a DERP host / TLS name is a plain DNS name, IPv4 literal or
+/// bracketed IPv6 literal with only RFC 1123/3986 characters. Rejects CR, LF,
+/// spaces, NUL and every control byte, so an untrusted tc... address or DERP map
+/// cannot inject HTTP headers via the upgrade request (H-02).
+bool is_valid_relay_host(std::string_view host) noexcept {
+  if (host.empty() || host.size() > 255U) {
+    return false;
+  }
+  for (const char c : host) {
+    const auto u = static_cast<unsigned char>(c);
+    const bool alnum = (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z');
+    if (alnum || c == '-' || c == '.' || c == '_' || c == ':' || c == '[' || c == ']') {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 std::string describe_dojio_error(const dojio::ErrorCode& error) {
   if (const auto* io_error = std::get_if<dojio::IoError>(&error)) {
     std::string message = dojio::detail::describe(error);
@@ -96,6 +115,13 @@ void DerpRelayClient::on_resolved(Result<dojio::Ipv4Endpoint> endpoint) {
   }
   if (!endpoint) {
     fail(std::move(endpoint.error()));
+    return;
+  }
+  // Defense in depth (H-01): even when the local test option enabled plaintext,
+  // only a loopback relay may be dialled without TLS.
+  if (node_.insecure_for_tests && (endpoint->address >> 24U) != 127U) {
+    fail(make_error(ErrorOpcode::IoFailure,
+                    fmt::format("plaintext DERP relay {} is not a loopback address", node_.host)));
     return;
   }
   phase_ = Phase::Connecting;
@@ -170,7 +196,12 @@ void DerpRelayClient::start_plaintext() {
 }
 
 void DerpRelayClient::queue_http_upgrade() {
-  std::string host = node_.tls_name.empty() ? node_.host : node_.tls_name;
+  const std::string& tls_name = node_.tls_name.empty() ? node_.host : node_.tls_name;
+  if (!is_valid_relay_host(tls_name)) {
+    fail(make_error(ErrorOpcode::DerpProtocol, fmt::format("invalid DERP relay host name '{}'", tls_name)));
+    return;
+  }
+  std::string host = tls_name;
   if (node_.port != 443U) {
     host += fmt::format(":{}", node_.port);
   }
@@ -390,7 +421,11 @@ void DerpRelayClient::on_frame(DerpFrame frame) {
     return;
   }
   case DerpFrameType::Ping:
-    queue_plain(encode_derp_frame(DerpFrameType::Pong, frame.payload, resource_));
+    // A DERP Ping carries exactly 8 opaque bytes; echo only that, so a peer
+    // cannot make us queue an arbitrarily large Pong (H-07).
+    if (frame.payload.size() == 8U) {
+      queue_plain(encode_derp_frame(DerpFrameType::Pong, frame.payload, resource_));
+    }
     return;
   case DerpFrameType::ServerKey: {
     if (phase_ != Phase::DerpHandshake) {
@@ -468,6 +503,12 @@ void DerpRelayClient::send_packet(const NodePublic& dest, PmrVector<std::uint8_t
 
 void DerpRelayClient::queue_plain(PmrVector<std::uint8_t> bytes) {
   if (closed()) {
+    return;
+  }
+  // Bound the outbound queue for control/handshake frames too: a peer flooding
+  // Pings (or any frame that triggers a reply) must not grow it without bound
+  // (H-07).
+  if (queued_bytes() + bytes.size() > k_max_outbound_queue_bytes) {
     return;
   }
   if (tls_) {

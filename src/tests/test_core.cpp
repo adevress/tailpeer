@@ -112,7 +112,6 @@ TEST_CASE("ConnInfo round-trips through a tc address") {
   node.region_id = 1;
   node.host_name = "127.0.0.1";
   node.derp_port = 4242;
-  node.insecure_for_tests = true;
   region.nodes.push_back(node);
   info.region.push_back(region);
 

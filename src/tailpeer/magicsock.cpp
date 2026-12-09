@@ -31,6 +31,17 @@ bool same_ipv6_endpoint(const dojio::Ipv6Endpoint& a, const dojio::Ipv6Endpoint&
 /// Bound on the per-peer candidate endpoint list kept from CallMeMaybe.
 constexpr std::size_t k_max_candidates = 32;
 
+/// Upper bound on registered peers. A peer is only registered after an
+/// authenticated handshake, but a cap still bounds memory against many valid
+/// (or reconnecting) peers (H-04).
+constexpr std::size_t k_max_peers = 4096;
+
+/// Upper bounds for Disco path-discovery state (H-05): a replayed authentic
+/// Disco packet with a spoofed source must not grow these without limit.
+constexpr std::size_t k_max_endpoint_index = 4096;
+constexpr std::size_t k_max_outstanding_probes = 4096;
+constexpr std::size_t k_max_recent_pings = 128;
+
 template <typename Container> bool contains_endpoint(const Container& container, const dojio::Ipv6Endpoint& endpoint) {
   return std::any_of(container.begin(), container.end(), [&endpoint](const dojio::Ipv6Endpoint& candidate) {
     return same_ipv6_endpoint(candidate, endpoint);
@@ -179,7 +190,8 @@ Magicsock::Magicsock(dojio::RingEngine& ring, NodePrivate node_key, MagicsockOpt
     : ring_(ring), resource_(resource), node_key_(node_key), disco_private_(disco_private_for_node(node_key)),
       options_(std::move(options)), stun_servers_(resource), recv_buf4_(resource), recv_buf6_(resource),
       peers_(resource), disco_index_(resource), endpoint_index_(resource), outstanding_(resource),
-      stun_pending_(resource), endpoints_(resource), advertised_(resource), send_free_(resource) {
+      recent_ping_ids_(resource), stun_pending_(resource), endpoints_(resource), advertised_(resource),
+      send_free_(resource) {
   stun_servers_.reserve(options_.stun_servers.size());
   for (const auto& server : options_.stun_servers) {
     stun_servers_.push_back(server);
@@ -317,6 +329,10 @@ void Magicsock::add_peer(NodePublic node, DiscoPublic disco) {
   if (it != peers_.end()) {
     it->second.disco = disco;
     disco_index_[disco.bytes()] = node;
+    return;
+  }
+  if (peers_.size() >= k_max_peers) {
+    detail::log(LogLevel::Warn, "magicsock: peer table full ({}), rejecting {}", k_max_peers, node.to_string());
     return;
   }
   PeerState state(resource_);
@@ -496,7 +512,7 @@ void Magicsock::handle_disco_udp(std::span<const std::uint8_t> packet, IpEndpoin
     return;
   }
   // The packet's source is a live endpoint of the sender.
-  endpoint_index_[to_v6(source)] = node_it->second;
+  index_endpoint(to_v6(source), node_it->second);
   handle_disco_message(node_it->second, envelope->plaintext, source);
 }
 
@@ -562,11 +578,22 @@ void Magicsock::on_disco_ping(const NodePublic& peer, const DiscoPing& ping, std
   if (state == nullptr) {
     return;
   }
+  // Drop exact replays of a Ping (bounded recent-id ring): an attacker can only
+  // replay authentic Pings, and each one otherwise triggers a Pong + a Ping and
+  // a probe timer (H-05).
+  const auto seen = std::find(recent_ping_ids_.begin(), recent_ping_ids_.end(), ping.tx_id);
+  if (seen != recent_ping_ids_.end()) {
+    return;
+  }
+  recent_ping_ids_.push_back(ping.tx_id);
+  if (recent_ping_ids_.size() > k_max_recent_pings) {
+    recent_ping_ids_.pop_front();
+  }
   // A ping proves the sender's source endpoint reaches us: record it as a
   // candidate and punch back if we have no direct path yet.
   if (udp_source) {
     const dojio::Ipv6Endpoint source6 = to_v6(*udp_source);
-    endpoint_index_[source6] = peer;
+    index_endpoint(source6, peer);
     // The observed source is a proven-live mapping: keep it at the front so the
     // next probe round reaches it, and bound the candidate list (an unauthenticated
     // peer could otherwise make it grow without limit).
@@ -615,12 +642,22 @@ void Magicsock::on_disco_pong(const NodePublic& peer, const DiscoPong& pong, std
     return;
   }
   const auto probe_it = outstanding_.find(pong.tx_id);
-  if (probe_it != outstanding_.end()) {
+  if (probe_it == outstanding_.end()) {
+    // No matching outstanding probe: never touch the active path. A Pong's
+    // tx_id is the only value bound to a challenge we sent, so an unsolicited
+    // or replayed Pong (with a spoofed source) must not redirect traffic
+    // (H-05).
+    return;
+  }
+  {
     ring_.cancel(probe_it->second.timer);
     outstanding_.erase(probe_it);
-    // Promote on the observed source: that is the endpoint the NAT let through.
-    // A Pong relayed over DERP carries no usable source, so never promote to it.
-    const IpEndpoint observed = udp_source ? *udp_source : to_ip_endpoint(pong.source);
+    // Promote only on the observed UDP source: a Pong relayed over DERP carries
+    // a peer-reported source that must never select the direct path (H-05).
+    if (!udp_source) {
+      return;
+    }
+    const IpEndpoint observed = *udp_source;
     if (!can_reach(observed) || is_unspecified(observed)) {
       return;
     }
@@ -635,18 +672,6 @@ void Magicsock::on_disco_pong(const NodePublic& peer, const DiscoPong& pong, std
       return;
     }
     promote(*state, observed);
-    return;
-  }
-  // A late pong (e.g. heartbeat) still refreshes the active path, but a Pong
-  // relayed over DERP carries no usable source and must not refresh it.
-  if (state->state == PeerPathState::DirectActive && udp_source) {
-    state->last_pong = std::chrono::steady_clock::now();
-    if (can_reach(*udp_source)) {
-      endpoint_index_[to_v6(*udp_source)] = peer;
-      if (state->active != *udp_source) {
-        state->active = *udp_source; // NAT rebinding / endpoint roaming
-      }
-    }
   }
 }
 
@@ -686,6 +711,14 @@ void Magicsock::on_disco_call_me_maybe(const NodePublic& peer, const DiscoCallMe
     }
     state->candidates = std::move(next);
     start_probing(peer);
+  }
+  // Answer the first CallMeMaybe from this peer with our own endpoint set: it
+  // lets the initiator (whose early CallMeMaybe may have arrived before we
+  // registered the peer) complete the endpoint exchange after authentication.
+  // A single reply per peer bounds the exchange (H-04).
+  if (!state->call_me_maybe_replied && state->state != PeerPathState::DirectActive) {
+    state->call_me_maybe_replied = true;
+    send_call_me_maybe(peer);
   }
 }
 
@@ -781,6 +814,9 @@ void Magicsock::probe_round(const NodePublic& peer) {
 }
 
 void Magicsock::send_ping(PeerState& state, dojio::Ipv6Endpoint target) {
+  if (outstanding_.size() >= k_max_outstanding_probes) {
+    return; // bounded in-flight probe timers (H-05)
+  }
   const DiscoTxId tx_id = random_tx_id();
   auto buffer = acquire_send_buffer();
   const auto encoded = encode_disco_ping_into(buffer, disco_private_, state.disco, node_public(), tx_id);
@@ -819,7 +855,7 @@ void Magicsock::promote(PeerState& state, IpEndpoint observed) {
     ring_.cancel(state.probe_timer);
     state.probe_timer = dojio::k_invalid_operation_id;
   }
-  endpoint_index_[to_v6(observed)] = state.node;
+  index_endpoint(to_v6(observed), state.node);
   if (state.heartbeat_timer == dojio::k_invalid_operation_id) {
     state.heartbeat_timer =
         ring_.submit(dojio::Timer{options_.heartbeat_interval},
@@ -894,6 +930,18 @@ dojio::FileDescriptor Magicsock::socket_for(const IpEndpoint& target) const {
 
 bool Magicsock::can_reach(const IpEndpoint& target) const noexcept { return static_cast<bool>(socket_for(target)); }
 
+void Magicsock::index_endpoint(dojio::Ipv6Endpoint endpoint, const NodePublic& node) {
+  const auto it = endpoint_index_.find(endpoint);
+  if (it != endpoint_index_.end()) {
+    it->second = node;
+    return;
+  }
+  if (endpoint_index_.size() >= k_max_endpoint_index) {
+    return; // bounded: a spoofed source cannot grow the index without limit
+  }
+  endpoint_index_.emplace(endpoint, node);
+}
+
 void Magicsock::send_udp(PmrVector<std::uint8_t> packet, IpEndpoint target) {
   const dojio::FileDescriptor fd = socket_for(target);
   if (!fd) {
@@ -941,6 +989,23 @@ void Magicsock::send_packet(const NodePublic& peer, PmrVector<std::uint8_t> payl
     detail::log(LogLevel::Debug, "magicsock: no direct path yet to peer {}, tunnel data goes over the DERP relay",
                 peer.to_string());
   }
+  if (derp_send_) {
+    derp_send_(peer, std::move(payload));
+  }
+}
+
+void Magicsock::send_control(const NodePublic& peer, PmrVector<std::uint8_t> payload) {
+  if (closed_) {
+    return;
+  }
+  auto* state = find_peer(peer);
+  if (state != nullptr && state->state == PeerPathState::DirectActive && fresh(*state) && state->active) {
+    send_udp(std::move(payload), *state->active);
+    return;
+  }
+  // Control/handshake frames may always use DERP, even when the data-plane
+  // fallback is disabled: they bootstrap the direct path (H-04). The fallback
+  // counters deliberately stay untouched so they still describe data traffic.
   if (derp_send_) {
     derp_send_(peer, std::move(payload));
   }

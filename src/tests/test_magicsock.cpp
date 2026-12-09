@@ -495,6 +495,7 @@ void run_punch_then_tcp_echo(bool disable_derp_fallback) {
   REQUIRE(relay != nullptr);
   ServerOptions server_options;
   server_options.region = relay->region();
+  server_options.allow_plaintext_relay = true;
   server_options.disable_derp_fallback = disable_derp_fallback;
   auto server_result = Server::create(*engine, server_options);
   REQUIRE(server_result.has_value());
@@ -525,6 +526,7 @@ void run_punch_then_tcp_echo(bool disable_derp_fallback) {
     REQUIRE(addr.has_value());
     ClientOptions client_options;
     client_options.server = *addr;
+    client_options.allow_plaintext_relay = true;
     client_options.disable_derp_fallback = disable_derp_fallback;
     auto client_result = Client::create(ring, client_options);
     REQUIRE(client_result.has_value());

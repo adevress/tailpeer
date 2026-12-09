@@ -6,6 +6,9 @@
 namespace tailpeer::cbor {
 namespace {
 
+/// Maximum CBOR nesting depth accepted while skipping unknown values (H-06).
+constexpr std::size_t k_max_cbor_depth = 32U;
+
 TailpeerError cbor_error(std::string_view message) {
   return make_error(ErrorOpcode::InvalidAddress, std::string(message));
 }
@@ -224,7 +227,14 @@ Result<bool> Reader::is_null() {
 
 bool Reader::next_is_null() const noexcept { return pos_ < data_.size() && data_[pos_] == 0xF6U; }
 
-Result<void> Reader::skip() {
+Result<void> Reader::skip() { return skip_depth(0); }
+
+Result<void> Reader::skip_depth(std::size_t depth) {
+  // Bound recursion: an untrusted tc... address can carry deeply nested 1-byte
+  // CBOR arrays that would otherwise overflow the thread stack (H-06).
+  if (depth > k_max_cbor_depth) {
+    return tl::unexpected(cbor_error("CBOR nesting too deep"));
+  }
   const auto value = peek();
   if (!value) {
     return tl::unexpected(value.error());
@@ -247,16 +257,31 @@ Result<void> Reader::skip() {
     pos_ += static_cast<std::size_t>(*length);
     return {};
   case 4U:
-    for (std::uint64_t i = 0; i < *length; i += 1) {
-      const auto result = skip();
+    // Every element needs at least one byte; reject an impossible length before
+    // iterating (also avoids any length arithmetic overflow) (H-06).
+    if (*length > data_.size() - pos_) {
+      return tl::unexpected(cbor_error("CBOR array length exceeds input"));
+    }
+    for (std::uint64_t i = 0; i < *length; i += 1U) {
+      const auto result = skip_depth(depth + 1U);
       if (!result) {
         return result;
       }
     }
     return {};
   case 5U:
-    for (std::uint64_t i = 0; i < *length * 2U; i += 1) {
-      const auto result = skip();
+    // A map needs two one-byte tokens per entry; `*length * 2` would overflow
+    // uint64 for a crafted length, so bound it by the remaining input and loop
+    // over entries instead (H-06).
+    if (*length > (data_.size() - pos_) / 2U) {
+      return tl::unexpected(cbor_error("CBOR map length exceeds input"));
+    }
+    for (std::uint64_t i = 0; i < *length; i += 1U) {
+      auto result = skip_depth(depth + 1U);
+      if (!result) {
+        return result;
+      }
+      result = skip_depth(depth + 1U);
       if (!result) {
         return result;
       }

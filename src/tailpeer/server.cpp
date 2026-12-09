@@ -47,14 +47,31 @@ std::uint32_t read_be32(std::span<const std::uint8_t> data, std::size_t offset) 
 /// DERP node port used by the Tailscale map when DERPPort is absent.
 constexpr std::uint16_t k_default_derp_port = 443;
 
-RelayNode relay_node_for(const DerpNode& node) {
+/// Upper bound on concurrently registered client sessions (H-04): a stranger
+/// that can reach the relay must not be able to grow the session table without
+/// bound.
+constexpr std::size_t k_max_sessions = 1024U;
+
+/// True when a destination port falls in one of the configured ranges.
+bool port_in_ranges(std::uint16_t port, std::span<const PortRange> ranges) noexcept {
+  for (const auto& range : ranges) {
+    if (port >= range.first && port <= range.last) {
+      return true;
+    }
+  }
+  return false;
+}
+
+RelayNode relay_node_for(const DerpNode& node, bool allow_plaintext_relay) {
   RelayNode out;
   out.host = node_transport_host(node);
   out.port = node.derp_port > 0 ? static_cast<std::uint16_t>(node.derp_port) : k_default_derp_port;
   // Tailcat uses HostName as the TLS SNI / certificate server name; CertName
   // is a separate optional certificate pin, not the SNI.
   out.tls_name = node.host_name.empty() ? out.host : node.host_name;
-  out.insecure_for_tests = node.insecure_for_tests;
+  // Plaintext mode is only reachable through the explicit local option, never
+  // through an attacker-controlled address or DERP map (H-01).
+  out.insecure_for_tests = allow_plaintext_relay;
   return out;
 }
 
@@ -475,7 +492,7 @@ private:
       if (node.stun_only) {
         continue;
       }
-      const auto relay = relay_node_for(node);
+      const auto relay = relay_node_for(node, options_.allow_plaintext_relay);
       if (relay.host.empty()) {
         continue;
       }
@@ -736,12 +753,23 @@ private:
       send_meowed(source);
       return;
     }
+    if (sessions_.size() >= k_max_sessions) {
+      log(LogLevel::Warn, "server: refusing MeowPing from {}: session table full ({})", source.to_string(),
+          k_max_sessions);
+      return;
+    }
     log(LogLevel::Debug, "server: MeowPing from client {} (disco {}), registering for hole punching",
         source.to_string(), meow->disco_public.to_string());
     auto session = std::make_shared<TunnelSession>(ring_, std::make_shared<MagicsockTransport>(magicsock_, source),
                                                    key_, source, psk_, resource_);
     session->set_handlers(
         [this](std::uint16_t port, TcpStream stream) {
+          // Enforce the configured TCP port ranges before dispatching (H-08).
+          if (!options_.served_tcp_ports.empty() && !port_in_ranges(port, options_.served_tcp_ports)) {
+            log(LogLevel::Warn, "server: rejecting TCP stream on unserved port {}", port);
+            stream.close();
+            return;
+          }
           if (on_tcp_) {
             on_tcp_(ring_, port, std::move(stream));
           } else {
@@ -749,6 +777,12 @@ private:
           }
         },
         [this](std::uint16_t port, UdpFlow flow) {
+          // Enforce the configured UDP port ranges before dispatching (H-08).
+          if (!options_.served_udp_ports.empty() && !port_in_ranges(port, options_.served_udp_ports)) {
+            log(LogLevel::Warn, "server: rejecting UDP flow on unserved port {}", port);
+            flow.close();
+            return;
+          }
           if (on_udp_) {
             on_udp_(ring_, port, std::move(flow));
           } else {
@@ -772,12 +806,24 @@ private:
     for (auto& [port, listener] : listeners_) {
       session->register_listener(port, listener);
     }
+    // Defer peer registration and CallMeMaybe until the peer has completed the
+    // authenticated Noise handshake: an unauthenticated MeowPing must not make
+    // magicsock allocate peer state or disclose our endpoints (H-04).
+    const auto disco = meow->disco_public;
+    auto alive = alive_;
+    session->set_on_established([this, source, disco, alive]() {
+      if (!*alive || closed_) {
+        return;
+      }
+      if (magicsock_) {
+        magicsock_->add_peer(source, disco);
+        magicsock_->send_call_me_maybe(source);
+      }
+    });
     sessions_[source] = session;
-    if (magicsock_) {
-      magicsock_->add_peer(source, meow->disco_public);
-      magicsock_->send_call_me_maybe(source);
-    }
     send_meowed(source);
+    // Authenticate proactively over DERP before touching magicsock (H-04).
+    session->start();
   }
 
   void send_meowed(const NodePublic& client) {

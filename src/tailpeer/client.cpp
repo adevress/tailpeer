@@ -35,14 +35,16 @@ bool is_disco_packet(const PmrVector<std::uint8_t>& payload) noexcept {
 constexpr std::uint16_t k_default_derp_port = 443;
 constexpr auto k_setup_timeout = std::chrono::seconds{20};
 
-RelayNode relay_node_for(const DerpNode& node) {
+RelayNode relay_node_for(const DerpNode& node, bool allow_plaintext_relay) {
   RelayNode out;
   out.host = node_transport_host(node);
   out.port = node.derp_port > 0 ? static_cast<std::uint16_t>(node.derp_port) : k_default_derp_port;
   // Tailcat uses HostName as the TLS SNI / certificate server name; CertName
   // is a separate optional certificate pin, not the SNI.
   out.tls_name = node.host_name.empty() ? out.host : node.host_name;
-  out.insecure_for_tests = node.insecure_for_tests;
+  // Plaintext mode is only reachable through the explicit local option, never
+  // through an attacker-controlled address or DERP map (H-01).
+  out.insecure_for_tests = allow_plaintext_relay;
   return out;
 }
 
@@ -226,7 +228,7 @@ public:
       if (node.stun_only) {
         continue;
       }
-      const auto relay = relay_node_for(node);
+      const auto relay = relay_node_for(node, options_.allow_plaintext_relay);
       if (relay.host.empty()) {
         continue;
       }
@@ -386,6 +388,8 @@ public:
         [](std::uint16_t, TcpStream stream) { stream.close(); }, [](std::uint16_t, UdpFlow flow) { flow.close(); },
         [](IpEndpoint, TcpStream stream) { stream.close(); }, [](IpEndpoint, UdpFlow flow) { flow.close(); });
     session_ = session;
+    // Authenticate proactively over DERP before the first data frame (H-04).
+    session->start();
   }
 
   /// Drops the tunnel session unless a healthy direct UDP path makes the data

@@ -45,6 +45,10 @@ struct ServerOptions {
   /// Test hook: never relay tunnel data via DERP; the direct UDP path (hole
   /// punching) is the only data path. Control traffic still uses DERP.
   bool disable_derp_fallback = false;
+  /// Test-only: allow a plaintext (no TLS) DERP relay. Disabled by default and
+  /// further restricted to loopback endpoints; it can never be enabled from a
+  /// `tc...` address or a remote DERP map (H-01).
+  bool allow_plaintext_relay = false;
 };
 
 namespace detail {

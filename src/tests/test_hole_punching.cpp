@@ -104,6 +104,7 @@ TEST_CASE("explicit DERP region is embedded in the tailcat address") {
 
   ServerOptions options;
   options.region = relay->region();
+  options.allow_plaintext_relay = true;
   auto server = Server::create(*engine, options);
   REQUIRE(server.has_value());
 
@@ -134,6 +135,7 @@ TEST_CASE("client bootstraps and pings through the advertised DERP relay") {
 
   ServerOptions options;
   options.region = relay->region();
+  options.allow_plaintext_relay = true;
   auto server = Server::create(*engine, options);
   REQUIRE(server.has_value());
   std::string address_text;
@@ -144,7 +146,8 @@ TEST_CASE("client bootstraps and pings through the advertised DERP relay") {
   });
   REQUIRE(wait_for(*engine, [&address_text] { return !address_text.empty(); }, std::chrono::seconds{10}));
 
-  auto client_result = Client::create(*engine, ClientOptions{.server = Addr{address_text}});
+  auto client_result =
+      Client::create(*engine, ClientOptions{.server = Addr{address_text}, .allow_plaintext_relay = true});
   REQUIRE(client_result.has_value());
   auto client = std::shared_ptr<Client>(std::move(*client_result));
   bool done = false;
@@ -177,7 +180,6 @@ TEST_CASE("unknown explicit DERP region is rejected") {
   node.region_id = 1;
   node.host_name = "127.0.0.1";
   node.derp_port = 443;
-  node.insecure_for_tests = true;
   region.nodes.push_back(node);
   map.regions.emplace(1, region);
 

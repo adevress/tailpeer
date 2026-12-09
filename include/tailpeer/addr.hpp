@@ -30,7 +30,6 @@ struct DerpNode {
   std::int32_t stun_port = 0;
   std::int32_t derp_port = 0;
   bool stun_only = false;
-  bool insecure_for_tests = false;
 };
 
 /// One DERP region, mirroring tailcfg.DERPRegion.

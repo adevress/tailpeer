@@ -104,6 +104,7 @@ TEST_CASE("loopback DERP tunnel supports ping and TCP echo") {
 
   ServerOptions server_options;
   server_options.region = relay->region();
+  server_options.allow_plaintext_relay = true;
   auto server_result = Server::create(*engine, server_options);
   REQUIRE(server_result.has_value());
   auto server = std::move(*server_result);
@@ -143,6 +144,7 @@ TEST_CASE("loopback DERP tunnel supports ping and TCP echo") {
     }
     ClientOptions client_options;
     client_options.server = *addr;
+    client_options.allow_plaintext_relay = true;
     auto client_result = Client::create(ring, client_options);
     if (!client_result) {
       run->ping = tl::unexpected(client_result.error());
@@ -225,6 +227,7 @@ TEST_CASE("client recovers from a relay PeerGone without a stale session") {
   REQUIRE(relay != nullptr);
   ServerOptions server_options;
   server_options.region = relay->region();
+  server_options.allow_plaintext_relay = true;
   auto server_result = Server::create(*engine, server_options);
   REQUIRE(server_result.has_value());
   auto server = std::move(*server_result);
@@ -238,6 +241,7 @@ TEST_CASE("client recovers from a relay PeerGone without a stale session") {
     }
     ClientOptions client_options;
     client_options.server = *addr;
+    client_options.allow_plaintext_relay = true;
     auto client_result = Client::create(ring, client_options);
     if (!client_result) {
       run->ping = tl::unexpected(client_result.error());
@@ -871,6 +875,7 @@ TEST_CASE("a relay PeerGone NotHere during bootstrap keeps a queued dial pending
 
   ClientOptions client_options;
   client_options.server = Addr{info.to_addr()};
+  client_options.allow_plaintext_relay = true;
   auto client_result = Client::create(*engine, client_options);
   REQUIRE(client_result.has_value());
   auto client = std::move(*client_result);
@@ -919,6 +924,7 @@ TEST_CASE("a relay PeerGone NotHere during bootstrap keeps a queued dial pending
   server_options.key = server_key;
   server_options.preshared_key = psk;
   server_options.region = relay->region();
+  server_options.allow_plaintext_relay = true;
   auto server_result = Server::create(*engine, server_options);
   REQUIRE(server_result.has_value());
   auto server = std::move(*server_result);

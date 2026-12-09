@@ -57,11 +57,11 @@ int main() {
   node.host_name = "127.0.0.1";
   node.ipv4 = "127.0.0.1";
   node.derp_port = static_cast<std::int32_t>(relay->port());
-  node.insecure_for_tests = true;
   region.nodes.push_back(node);
 
   tailpeer::ServerOptions server_options;
   server_options.region = region;
+  server_options.allow_plaintext_relay = true;
   auto server_result = tailpeer::Server::create(*engine, server_options);
   if (!server_result) {
     fmt::print(stderr, "server create failed: {}\n", server_result.error().message);
@@ -101,6 +101,7 @@ int main() {
     fmt::print("server address: {}\n", addr->str());
     tailpeer::ClientOptions client_options;
     client_options.server = *addr;
+    client_options.allow_plaintext_relay = true;
     auto client_result = tailpeer::Client::create(ring, client_options);
     if (!client_result) {
       fail(ring, client_result.error());

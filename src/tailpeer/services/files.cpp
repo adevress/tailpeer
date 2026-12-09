@@ -20,8 +20,10 @@
 
 #include <dojio/dojio_memory.hpp>
 #include <dojio/operations.hpp>
+#include <dojio/timer.hpp>
 #include <fmt/format.h>
 
+#include "crypto.hpp"
 #include "log.hpp"
 
 namespace tailpeer::services {
@@ -32,6 +34,25 @@ using CopyCallback = std::function<void(dojio::RingEngine&, Result<CopyStats>)>;
 using HeaderCallback = std::function<void(dojio::RingEngine&, Result<std::pair<std::string, std::string>>)>;
 
 constexpr std::size_t k_transfer_chunk = 64U * 1024U;
+
+/// Caps on request/response buffers so a peer that never sends a delimiter
+/// cannot grow them without bound (H-07).
+constexpr std::size_t k_max_request_line = 8U * 1024U;
+constexpr std::size_t k_max_response_header = 8U * 1024U;
+constexpr std::size_t k_max_ls_response = 8U * 1024U * 1024U;
+
+/// Drops a self-handle only after the current stack unwinds. Destroying the
+/// owned state directly from a stream callback can free an object that is still
+/// on the stack (H-07); the handle rides a zero-duration ring timer and is
+/// released when the ring destroys that callback.
+template <typename T> void retire_self(dojio::RingEngine& ring, dojio::SharedValue<T>& self) {
+  if (!self) {
+    return;
+  }
+  auto handle = std::move(self);
+  ring.submit(dojio::Timer{std::chrono::nanoseconds{0}},
+              [handle](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {});
+}
 
 std::string trim(std::string_view text) {
   std::size_t begin = 0;
@@ -173,6 +194,12 @@ bool has_read_access(FileServeMode mode) { return mode == FileServeMode::ReadOnl
 
 bool has_write_access(FileServeMode mode) { return mode != FileServeMode::ReadOnly; }
 
+/// True for the drop-box modes (`:wo`, `:wo+`): uploads are stored under a
+/// server-chosen name and can never overwrite or probe an existing path (H-03).
+bool is_drop_box(FileServeMode mode) {
+  return mode == FileServeMode::WriteOnly || mode == FileServeMode::WriteOnlyPlus;
+}
+
 PmrVector<std::byte> to_bytes(std::string_view text, std::pmr::memory_resource* resource) {
   auto bytes = PmrVector<std::byte>(text.size(), resource);
   if (!text.empty()) {
@@ -240,18 +267,27 @@ public:
 
   void start() { read_line(); }
 
+  /// Breaks the self-reference cycle when the session terminates, without
+  /// destroying the session inside a stream callback (H-07).
+  void release_self() { retire_self(ring_, self_); }
+
 private:
   void read_line() {
     auto buffer = PmrVector<std::byte>(4096, resource_);
     stream_.read(std::move(buffer),
                  [self = self_](dojio::RingEngine&, Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
                    if (!result || result->size == 0) {
+                     self->release_self();
                      return;
                    }
                    auto bytes = std::move(result->buffer);
                    const auto count = static_cast<std::size_t>(result->size);
                    bytes.resize(count);
                    append_bytes(self->line_buffer_, bytes, count);
+                   if (self->line_buffer_.size() > k_max_request_line) {
+                     self->release_self();
+                     return;
+                   }
                    auto newline = self->line_buffer_.find('\n');
                    if (newline == std::string::npos) {
                      self->read_line();
@@ -385,17 +421,48 @@ private:
     send_file_step(self_, holder);
   }
 
+  /// Creates a fresh, server-chosen upload name in the root. `O_EXCL` guarantees
+  /// that an existing file is never truncated, and a name collision is retried,
+  /// so uploaders cannot infer filesystem state (H-03).
+  int open_dropped_file() {
+    for (int attempt = 0; attempt < 16; attempt += 1) {
+      std::array<std::uint8_t, 16> token{};
+      crypto::random_bytes(token);
+      std::string name = "upload-";
+      for (const auto byte : token) {
+        fmt::format_to(std::back_inserter(name), "{:02x}", byte);
+      }
+      const int fd = root_.open(name, O_WRONLY | O_CREAT | O_EXCL, k_created_file_mode);
+      if (fd >= 0) {
+        return fd;
+      }
+      if (errno != EEXIST) {
+        return -1;
+      }
+    }
+    errno = EEXIST;
+    return -1;
+  }
+
   void handle_put(const std::string& path) {
     if (!has_write_access(config_.mode)) {
       write_text("ERROR write disabled\n");
       return;
     }
-    const int fd = root_.open(path, O_WRONLY | O_CREAT | O_TRUNC, k_created_file_mode);
+    int fd = -1;
+    if (is_drop_box(config_.mode)) {
+      // Drop box: the client-supplied path is ignored entirely; the server
+      // chooses the name, so no overwrite and no existence oracle is possible.
+      fd = open_dropped_file();
+    } else {
+      fd = root_.open(path, O_WRONLY | O_CREAT | O_TRUNC, k_created_file_mode);
+    }
     if (fd < 0) {
       write_text(is_access_denied(errno) ? "ERROR access denied\n" : "ERROR cannot create\n");
       return;
     }
-    tailpeer::detail::log(LogLevel::Debug, "files: server receiving \"{}\"", path);
+    tailpeer::detail::log(LogLevel::Debug, "files: server receiving upload (mode drop box: {})",
+                          is_drop_box(config_.mode));
     stream_.write(to_bytes("READY\n", resource_),
                   [self = self_, fd](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>> written) {
                     if (!written) {
@@ -496,8 +563,8 @@ void receive_file_step(dojio::SharedValue<FileSession> self, dojio::SharedValue<
 /// The callback receives the header line and any bytes already read past it.
 class HeaderReader {
 public:
-  HeaderReader(TcpStream stream, HeaderCallback callback, std::pmr::memory_resource* resource)
-      : stream_(std::move(stream)), resource_(resource), callback_(std::move(callback)) {}
+  HeaderReader(dojio::RingEngine& ring, TcpStream stream, HeaderCallback callback, std::pmr::memory_resource* resource)
+      : ring_(ring), stream_(std::move(stream)), resource_(resource), callback_(std::move(callback)) {}
 
   /// Owned by a dojio::SharedValue captured by value in the stream callbacks
   /// (DOJIO_USAGE_GUIDELINE.md rule #2).
@@ -505,23 +572,37 @@ public:
 
   void start() { read_more(); }
 
+  /// Breaks the self-reference cycle when the read terminates, without
+  /// destroying the reader inside a stream callback (H-07).
+  void release_self() { retire_self(ring_, self_); }
+
 private:
   void read_more() {
     auto buffer = PmrVector<std::byte>(4096, resource_);
     stream_.read(std::move(buffer), [self = self_](dojio::RingEngine& ring,
                                                    Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
       if (!result) {
-        self->callback_(ring, tl::unexpected(result.error()));
+        auto callback = std::move(self->callback_);
+        self->release_self();
+        callback(ring, tl::unexpected(result.error()));
         return;
       }
       if (result->size == 0) {
-        self->callback_(ring, tl::unexpected(make_error(ErrorOpcode::Closed, "connection closed before response")));
+        auto callback = std::move(self->callback_);
+        self->release_self();
+        callback(ring, tl::unexpected(make_error(ErrorOpcode::Closed, "connection closed before response")));
         return;
       }
       auto bytes = std::move(result->buffer);
       const auto count = static_cast<std::size_t>(result->size);
       bytes.resize(count);
       append_bytes(self->buffer_, bytes, count);
+      if (self->buffer_.size() > k_max_response_header) {
+        auto callback = std::move(self->callback_);
+        self->release_self();
+        callback(ring, tl::unexpected(make_error(ErrorOpcode::IoFailure, "response header too large")));
+        return;
+      }
       auto newline = self->buffer_.find('\n');
       if (newline == std::string::npos) {
         self->read_more();
@@ -530,10 +611,12 @@ private:
       auto header = self->buffer_.substr(0, newline);
       auto rest = self->buffer_.substr(newline + 1);
       auto callback = std::move(self->callback_);
+      self->release_self();
       callback(ring, std::make_pair(std::move(header), std::move(rest)));
     });
   }
 
+  dojio::RingEngine& ring_;
   TcpStream stream_;
   std::pmr::memory_resource* resource_;
   HeaderCallback callback_;
@@ -564,12 +647,18 @@ public:
   /// (DOJIO_USAGE_GUIDELINE.md rule #2).
   void set_self(dojio::SharedValue<LsOperation> self) { self_ = std::move(self); }
 
+  /// Breaks the self-reference cycle when the operation terminates, without
+  /// destroying it inside a stream callback (H-07).
+  void release_self() { retire_self(ring_, self_); }
+
   void start() {
     tailpeer::detail::log(LogLevel::Debug, "files: client requesting LS \"{}\" over the tunnel", remote_path_);
     stream_.write(to_bytes(fmt::format("LS {}\n", remote_path_), resource_),
                   [self = self_](dojio::RingEngine&, Result<dojio::WriteResult<PmrVector<std::byte>>> written) {
                     if (!written) {
-                      self->callback_(self->ring_, tl::unexpected(written.error()));
+                      auto callback = std::move(self->callback_);
+                      self->release_self();
+                      callback(self->ring_, tl::unexpected(written.error()));
                       return;
                     }
                     self->read_more();
@@ -582,7 +671,9 @@ private:
     stream_.read(std::move(buffer),
                  [self = self_](dojio::RingEngine& ring, Result<dojio::ReadResult<PmrVector<std::byte>>> result) {
                    if (!result) {
-                     self->callback_(ring, tl::unexpected(result.error()));
+                     auto callback = std::move(self->callback_);
+                     self->release_self();
+                     callback(ring, tl::unexpected(result.error()));
                      return;
                    }
                    if (result->size == 0) {
@@ -593,6 +684,12 @@ private:
                    const auto count = static_cast<std::size_t>(result->size);
                    bytes.resize(count);
                    append_bytes(self->buffer_, bytes, count);
+                   if (self->buffer_.size() > k_max_ls_response) {
+                     auto callback = std::move(self->callback_);
+                     self->release_self();
+                     callback(ring, tl::unexpected(make_error(ErrorOpcode::IoFailure, "LS response too large")));
+                     return;
+                   }
                    if (self->complete()) {
                      self->finish(ring);
                      return;
@@ -631,7 +728,9 @@ private:
         break;
       }
       if (line.starts_with("ERROR")) {
-        callback_(ring, tl::unexpected(make_error(ErrorOpcode::IoFailure, trim(line.substr(5)))));
+        auto callback = std::move(callback_);
+        release_self();
+        callback(ring, tl::unexpected(make_error(ErrorOpcode::IoFailure, trim(line.substr(5)))));
         return;
       }
       RemoteFileEntry entry;
@@ -651,7 +750,9 @@ private:
       entries.push_back(std::move(entry));
     }
     tailpeer::detail::log(LogLevel::Debug, "files: LS \"{}\" complete, {} entries", remote_path_, entries.size());
-    callback_(ring, std::move(entries));
+    auto callback = std::move(callback_);
+    release_self();
+    callback(ring, std::move(entries));
   }
 
   std::unique_ptr<Client> client_;
@@ -694,12 +795,14 @@ private:
       ::close(fd_);
       fd_ = -1;
     }
-    callback_(ring_, tl::unexpected(error));
+    auto callback = std::move(callback_);
+    retire_self(ring_, self_);
+    callback(ring_, tl::unexpected(error));
   }
 
   void read_header() {
     header_reader_ = dojio::SharedValue<HeaderReader>::make(
-        resource_, stream_,
+        resource_, ring_, stream_,
         [self = self_](dojio::RingEngine& ring, Result<std::pair<std::string, std::string>> result) {
           self->header_reader_.reset();
           if (!result) {
@@ -784,7 +887,9 @@ private:
     CopyStats stats;
     stats.files_copied = 1;
     stats.bytes_copied = received_;
-    callback_(ring, stats);
+    auto callback = std::move(callback_);
+    retire_self(ring_, self_);
+    callback(ring, stats);
   }
 
   std::unique_ptr<Client> client_;
@@ -832,12 +937,14 @@ private:
       ::close(fd_);
       fd_ = -1;
     }
-    callback_(ring_, tl::unexpected(error));
+    auto callback = std::move(callback_);
+    retire_self(ring_, self_);
+    callback(ring_, tl::unexpected(error));
   }
 
   void read_reply(dojio::RingEngine& ring) {
     header_reader_ = dojio::SharedValue<HeaderReader>::make(
-        resource_, stream_,
+        resource_, ring_, stream_,
         [self = self_](dojio::RingEngine& reply_ring, Result<std::pair<std::string, std::string>> result) {
           self->header_reader_.reset();
           if (!result) {
@@ -904,7 +1011,9 @@ private:
     CopyStats stats;
     stats.files_copied = 1;
     stats.bytes_copied = bytes_sent_;
-    callback_(ring, stats);
+    auto callback = std::move(callback_);
+    retire_self(ring_, self_);
+    callback(ring, stats);
   }
 
   std::unique_ptr<Client> client_;
@@ -953,7 +1062,12 @@ namespace detail {
 void attach_file_service_impl(dojio::RingEngine& ring, Server& server, FileServiceConfig config,
                               std::function<void(dojio::RingEngine&, Result<void>)> callback,
                               std::pmr::memory_resource* resource) {
-  server.set_on_tcp([config, resource](dojio::RingEngine& r, std::uint16_t, TcpStream stream) {
+  server.set_on_tcp([config, resource](dojio::RingEngine& r, std::uint16_t port, TcpStream stream) {
+    // Serve strictly on the configured port (H-08), not all 65,536 ports.
+    if (port != config.port) {
+      stream.close();
+      return;
+    }
     auto session = dojio::SharedValue<FileSession>::make(resource, r, std::move(stream), config, resource);
     session->set_self(session);
     session->start();
@@ -979,7 +1093,12 @@ void serve_files_impl(dojio::RingEngine& ring, ServerOptions server_opts, FileSe
   auto holder = dojio::SharedValue<ServerHolder>::make(resource);
   holder->server = std::move(*server_result);
   Server* server = holder->server.get();
-  server->set_on_tcp([holder, config, resource](dojio::RingEngine& r, std::uint16_t, TcpStream stream) {
+  server->set_on_tcp([holder, config, resource](dojio::RingEngine& r, std::uint16_t port, TcpStream stream) {
+    // Serve strictly on the configured port (H-08), not all 65,536 ports.
+    if (port != config.port) {
+      stream.close();
+      return;
+    }
     auto session = dojio::SharedValue<FileSession>::make(resource, r, std::move(stream), config, resource);
     session->set_self(session);
     session->start();

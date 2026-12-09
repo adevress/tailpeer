@@ -249,6 +249,11 @@ class PacketTransport {
 public:
   virtual ~PacketTransport() = default;
   virtual void send_packet(PmrVector<std::uint8_t> payload) = 0;
+  /// Control-plane variant used for handshake/rekey frames. Transports that can
+  /// always reach the peer over a control channel (magicsock -> DERP) override
+  /// it so the handshake bootstraps the direct path even when the data-plane
+  /// DERP fallback is disabled (H-04).
+  virtual void send_control(PmrVector<std::uint8_t> payload) { send_packet(std::move(payload)); }
   virtual void close() {}
 };
 
@@ -282,6 +287,11 @@ public:
       ms->send_packet(peer_, std::move(payload));
     }
   }
+  void send_control(PmrVector<std::uint8_t> payload) override {
+    if (auto ms = magicsock_) {
+      ms->send_control(peer_, std::move(payload));
+    }
+  }
   void close() override {}
   [[nodiscard]] MagicsockPtr magicsock() const noexcept { return magicsock_; }
   [[nodiscard]] NodePublic peer() const noexcept { return peer_; }
@@ -307,6 +317,14 @@ public:
 
   void set_handlers(TcpHandler on_tcp, UdpHandler on_udp, TcpForwardHandler on_tcp_forward,
                     UdpForwardHandler on_udp_forward);
+  /// Starts the Noise handshake proactively (over the control channel), so a
+  /// session authenticates before its first data frame and before the owner
+  /// registers the peer / advertises endpoints (H-04).
+  void start();
+  /// Invoked once the Noise handshake completes and the peer is authenticated.
+  /// Used to defer peer registration / endpoint advertisement until a peer has
+  /// proven knowledge of the static keys (and PSK) (H-04).
+  void set_on_established(std::function<void()> handler) { on_established_ = std::move(handler); }
   void register_listener(std::uint16_t port, dojio::SharedValue<TunnelListener> listener);
   void unregister_listener(std::uint16_t port);
 
@@ -402,6 +420,7 @@ private:
   UdpHandler on_udp_;
   TcpForwardHandler on_tcp_forward_;
   UdpForwardHandler on_udp_forward_;
+  std::function<void()> on_established_;
   dojio::SharedValue<bool> alive_;
 };
 
@@ -458,6 +477,9 @@ private:
   void on_retransmit_timeout();
   void flush_pending_write();
   void deliver_in_order();
+  /// Drops out-of-order segments that are now fully or partially below
+  /// recv_next_seq_, releasing their window accounting (H-07).
+  void reclaim_out_of_order();
   [[nodiscard]] std::size_t buffered_bytes() const noexcept;
   [[nodiscard]] std::uint32_t receive_window() const noexcept;
 

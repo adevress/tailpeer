@@ -105,6 +105,7 @@ TEST_CASE("file service lists and downloads files over the tunnel") {
   REQUIRE(relay != nullptr);
   ServerOptions server_options;
   server_options.region = relay->region();
+  server_options.allow_plaintext_relay = true;
   auto server_result = Server::create(*engine, server_options);
   REQUIRE(server_result.has_value());
   auto server = std::move(*server_result);
@@ -125,6 +126,7 @@ TEST_CASE("file service lists and downloads files over the tunnel") {
     }
     services::LsOptions ls_options;
     ls_options.client.server = *addr;
+    ls_options.client.allow_plaintext_relay = true;
     ls_options.remote_path = ".";
     services::list_files(ring, ls_options,
                          [run, addr = *addr, download_path](dojio::RingEngine& list_ring,
@@ -136,6 +138,7 @@ TEST_CASE("file service lists and downloads files over the tunnel") {
                            }
                            services::CpOptions copy_options;
                            copy_options.client.server = addr;
+                           copy_options.client.allow_plaintext_relay = true;
                            copy_options.direction = services::CopyDirection::Download;
                            copy_options.sources.push_back("big.bin");
                            copy_options.target = download_path.string();
@@ -179,6 +182,7 @@ TEST_CASE("file service is read-only by default and rejects uploads") {
   REQUIRE(relay != nullptr);
   ServerOptions server_options;
   server_options.region = relay->region();
+  server_options.allow_plaintext_relay = true;
   auto server_result = Server::create(*engine, server_options);
   REQUIRE(server_result.has_value());
   auto server = std::move(*server_result);
@@ -200,6 +204,7 @@ TEST_CASE("file service is read-only by default and rejects uploads") {
     }
     services::CpOptions copy_options;
     copy_options.client.server = *addr;
+    copy_options.client.allow_plaintext_relay = true;
     copy_options.direction = services::CopyDirection::Upload;
     copy_options.sources.push_back(source_path.string());
     copy_options.target = "uploaded_by_ro.bin";
@@ -231,6 +236,7 @@ TEST_CASE("file service uploads files when served read-write") {
   REQUIRE(relay != nullptr);
   ServerOptions server_options;
   server_options.region = relay->region();
+  server_options.allow_plaintext_relay = true;
   auto server_result = Server::create(*engine, server_options);
   REQUIRE(server_result.has_value());
   auto server = std::move(*server_result);
@@ -249,6 +255,7 @@ TEST_CASE("file service uploads files when served read-write") {
     }
     services::CpOptions copy_options;
     copy_options.client.server = *addr;
+    copy_options.client.allow_plaintext_relay = true;
     copy_options.direction = services::CopyDirection::Upload;
     copy_options.sources.push_back(source_path.string());
     copy_options.target = "uploaded.bin";
