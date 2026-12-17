@@ -8,7 +8,7 @@
     # (merged via PR #19). Its own repository ships the Nix recipe used to build
     # the binary dependency.
     dojio = {
-      url = "github:radiostreams/dojio/cbf4af2a45a36a8b5e6c9bef021bc1eaf8c171e6";
+      url = "github:radiostreams/dojio/cf5ba61a2c195e016fb6d1fd002783a3a1f53cd8";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
@@ -17,7 +17,10 @@
     # Nix recipe used to build the binary dependency; it reuses the dojio input
     # above.
     kiwaii = {
-      url = "github:adevress/kiwaii/packaging";
+      # Local 0.7.2-compatible kiwaii working tree (commit b7b6759 is not yet
+      # pushed to adevress/kiwaii). Must be replaced by the pushed rev before
+      # this can be committed / built on CI.
+      url = "path:/home/devresse/workspace/kiwaii";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.dojio.follows = "dojio";
     };

@@ -7,17 +7,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1796657854,
-        "narHash": "sha256-Il+9+D1krh7hxxYEAQCOpjU9ibIuD7AgHgLrwzd5uRE=",
+        "lastModified": 1796743988,
+        "narHash": "sha256-f58DWsNP0ELK52qr60NtE8SG6u3i885KvYxsYNamKlc=",
         "owner": "radiostreams",
         "repo": "dojio",
-        "rev": "cbf4af2a45a36a8b5e6c9bef021bc1eaf8c171e6",
+        "rev": "cf5ba61a2c195e016fb6d1fd002783a3a1f53cd8",
         "type": "github"
       },
       "original": {
         "owner": "radiostreams",
         "repo": "dojio",
-        "rev": "cbf4af2a45a36a8b5e6c9bef021bc1eaf8c171e6",
+        "rev": "cf5ba61a2c195e016fb6d1fd002783a3a1f53cd8",
         "type": "github"
       }
     },
@@ -31,18 +31,14 @@
         ]
       },
       "locked": {
-        "lastModified": 1796431536,
-        "narHash": "sha256-ti2+9fX2WdmPrptIJj3gRP19oD/735CvLLCIg9WDbz4=",
-        "owner": "adevress",
-        "repo": "kiwaii",
-        "rev": "708f257eec5ce704af05894cdf63fefa49cf08a4",
-        "type": "github"
+        "lastModified": 1796898497,
+        "narHash": "sha256-WtyIqg/o8aVzOBI+ohv/DstZzraCKlu4Y1czQcMtTjQ=",
+        "path": "/home/devresse/workspace/kiwaii",
+        "type": "path"
       },
       "original": {
-        "owner": "adevress",
-        "ref": "packaging",
-        "repo": "kiwaii",
-        "type": "github"
+        "path": "/home/devresse/workspace/kiwaii",
+        "type": "path"
       }
     },
     "nixpkgs": {

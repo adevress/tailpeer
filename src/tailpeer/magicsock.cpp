@@ -404,7 +404,10 @@ void Magicsock::recv_loop_v4() {
   recv_op4_ = ring_.submit(
       dojio::recv_from(fd4_, std::move(recv_buf4_)),
       [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
-        if (closed_ || !*alive) {
+        // `alive` must be checked before any member access: the ring may invoke
+        // this completion after the Magicsock has been destroyed, and `this`
+        // (and therefore `closed_`) is dangling by then.
+        if (!*alive || closed_) {
           return;
         }
         if (!result) {
@@ -431,7 +434,8 @@ void Magicsock::recv_loop_v6() {
   recv_op6_ = ring_.submit(
       dojio::recv_from(fd6_, std::move(recv_buf6_)),
       [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::RecvFromResult<PmrVector<std::uint8_t>>> result) {
-        if (closed_ || !*alive) {
+        // See recv_loop_v4: check `alive` before touching any member.
+        if (!*alive || closed_) {
           return;
         }
         if (!result) {
@@ -785,9 +789,17 @@ void Magicsock::send_ping(PeerState& state, dojio::Ipv6Endpoint target) {
   ProbeEntry entry{};
   entry.peer = state.node;
   entry.target = target;
-  entry.timer = ring_.submit(
-      dojio::Timer{options_.probe_timeout},
-      [this, tx_id](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { outstanding_.erase(tx_id); });
+  entry.timer =
+      ring_.submit(dojio::Timer{options_.probe_timeout},
+                   [this, alive = alive_, tx_id](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+                     if (!result) {
+                       return; // cancelled
+                     }
+                     if (!*alive) {
+                       return;
+                     }
+                     outstanding_.erase(tx_id);
+                   });
   outstanding_.emplace(tx_id, entry);
   stats_.disco_pings_sent += 1U;
   send_udp(std::move(buffer), to_ip_endpoint(target));
@@ -893,8 +905,11 @@ void Magicsock::send_udp(PmrVector<std::uint8_t> packet, IpEndpoint target) {
   ring_.submit(
       dojio::send_to(fd, std::move(packet), target),
       [this, alive = alive_](dojio::RingEngine&, dojio::Result<dojio::SendToResult<PmrVector<std::uint8_t>>> result) {
+        if (!*alive) {
+          return;
+        }
         if (result) {
-          if (!closed_ && *alive) {
+          if (!closed_) {
             release_send_buffer(std::move(result->buffer));
           }
           return;
@@ -1054,10 +1069,17 @@ void Magicsock::stun_round() {
     auto buffer = encode_stun_binding_request(request, "tailpeer", resource_);
     StunProbe probe{};
     probe.server = server;
-    probe.timer = ring_.submit(dojio::Timer{options_.stun_timeout},
-                               [this, tx_id = request.tx_id](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
-                                 stun_pending_.erase(tx_id);
-                               });
+    probe.timer = ring_.submit(
+        dojio::Timer{options_.stun_timeout},
+        [this, alive = alive_, tx_id = request.tx_id](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
+          if (!result) {
+            return; // cancelled
+          }
+          if (!*alive) {
+            return;
+          }
+          stun_pending_.erase(tx_id);
+        });
     stun_pending_.emplace(request.tx_id, probe);
     stats_.stun_requests_sent += 1U;
     send_udp(std::move(buffer), server);
