@@ -4,23 +4,20 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
-    # dojio main with the UDP send_to/recv_from extensions tailpeer relies on
-    # (merged via PR #19). Its own repository ships the Nix recipe used to build
-    # the binary dependency.
+    # dojio main: the effect-handler (effio) / fiber runtime tailpeer is built
+    # on. Its own repository ships the Nix recipe used to build the binary
+    # dependency.
     dojio = {
-      url = "github:radiostreams/dojio/cf5ba61a2c195e016fb6d1fd002783a3a1f53cd8";
+      url = "github:radiostreams/dojio/40e21a014e6d09da8d178468f43d6d98e3bced0d";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    # kiwaii "packaging" branch: the asynchronous HTTP/DNS library used for the
-    # DERP map fetch and the DERP-over-HTTP upgrade. Its own repository ships the
-    # Nix recipe used to build the binary dependency; it reuses the dojio input
-    # above.
+    # kiwaii "kiwaii-effect-api" branch: the direct-style effio HTTP/DNS/TLS
+    # library used for the DERP map fetch and the DERP-over-HTTP upgrade. Its
+    # own repository ships the Nix recipe used to build the binary dependency;
+    # it reuses the dojio input above.
     kiwaii = {
-      # Local 0.7.2-compatible kiwaii working tree (commit b7b6759 is not yet
-      # pushed to adevress/kiwaii). Must be replaced by the pushed rev before
-      # this can be committed / built on CI.
-      url = "path:/home/devresse/workspace/kiwaii";
+      url = "github:adevress/kiwaii/67ed87ecb1b2dc5641d40a05182e018c7b00eee4";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.dojio.follows = "dojio";
     };

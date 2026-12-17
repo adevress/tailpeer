@@ -1,5 +1,15 @@
 # Tailpeer Design Overview
 
+> **Effio migration note:** the current implementation is built on the direct-style
+> `dojio::effio` fiber API and the kiwaii effect-based HTTP/DNS/TLS API. Operations
+> are ordinary functions called inside fibers (e.g. `Client::connect(Switch&)`,
+> `client.ping()`, `TcpStream::read/write`, `Listener::accept_tcp`, `Server::start`);
+> there are no callback or continuation APIs. Lifecycle fibers are forked into the
+> `dojio::effio::Switch` passed to `Client::connect` / `Server::start`. Callback
+> references and `RingEngine` snippets later in this historical design document are
+> superseded by that API.
+
+
 `libtailpeer` is a C++20, fully-asynchronous (dojio / `io_uring`, single-threaded
 share-nothing) reimplementation of Tailscale's **tailcat**: a peer-to-peer
 encrypted tunnel between exactly two parties. There are two roles:

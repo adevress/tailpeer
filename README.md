@@ -5,8 +5,9 @@
 [![asan](https://img.shields.io/github/check-runs/adevress/tailpeer/master?nameFilter=address%20sanitizer%20build%20%2B%20tests&label=asan)](https://github.com/adevress/tailpeer/actions/workflows/ci.yml)
 [![ubsan](https://img.shields.io/github/check-runs/adevress/tailpeer/master?nameFilter=undefined%20sanitizer%20build%20%2B%20tests&label=ubsan)](https://github.com/adevress/tailpeer/actions/workflows/ci.yml)
 
-`libtailpeer` is a C++20, asynchronous reimplementation of the Tailcat peer-to-peer
-tunnel on top of [dojio](https://github.com/radiostreams/dojio) (`io_uring`).
+`libtailpeer` is a C++20, direct-style asynchronous reimplementation of the Tailcat
+peer-to-peer tunnel on top of [dojio](https://github.com/radiostreams/dojio) (`io_uring`,
+`dojio::effio` fibers) and [kiwaii](https://github.com/adevress/kiwaii) (effio HTTP/DNS/TLS).
 
 Like tailcat, tailpeer allows to setup a direct connection between two hosts (even if these hosts are behind firewall)
 

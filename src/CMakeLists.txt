@@ -88,6 +88,8 @@ set(TAILPEER_SOURCES
   tailpeer/key_set.cpp
   tailpeer/magicsock.cpp
   tailpeer/meow.cpp
+  tailpeer/net_util.cpp
+  tailpeer/peer_common.cpp
   tailpeer/region_select.cpp
   tailpeer/relay.cpp
   tailpeer/stun.cpp
@@ -171,5 +173,10 @@ if(TAILPEER_BUILD_DEMOS)
     SOURCES demos/listen_connect_client.cpp
     LIBS tailpeer tailpeer_kiwaii
   )
+  tailpeer_add_demo(tailpeer_local_services
+    SOURCES tests/local_services_helper.cpp
+    LIBS tailpeer tailpeer_kiwaii
+  )
+  target_include_directories(tailpeer_local_services PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   set_target_properties(tailpeer_cli PROPERTIES OUTPUT_NAME tailpeer)
 endif()

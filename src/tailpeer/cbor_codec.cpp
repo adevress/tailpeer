@@ -255,6 +255,9 @@ Result<void> Reader::skip() {
     }
     return {};
   case 5U:
+    if (*length > std::numeric_limits<std::uint64_t>::max() / 2U) {
+      return tl::unexpected(cbor_error("CBOR map length overflow"));
+    }
     for (std::uint64_t i = 0; i < *length * 2U; i += 1) {
       const auto result = skip();
       if (!result) {

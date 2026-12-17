@@ -1,36 +1,28 @@
 #pragma once
 
+/// Direct-style DNS resolution helpers used by the relay/DERP map fetch.
+
 #include <cstdint>
-#include <functional>
 #include <memory_resource>
-#include <string>
 #include <string_view>
 #include <vector>
 
-#include <dojio/ring_engine.hpp>
 #include <dojio/socket.hpp>
 
 #include <tailpeer/addr.hpp>
+#include <tailpeer/derp_map.hpp>
 #include <tailpeer/error.hpp>
 #include <tailpeer/pmr.hpp>
 
 namespace tailpeer::detail {
 
-/// Resolves an IPv4 endpoint for a DERP node / DERP map host. IP literals and
-/// "localhost" are answered synchronously; DNS names go through kiwaii's async
-/// resolver on the ring (A records only, the DERP transport is IPv4 for now).
-using ResolveIpv4Callback = std::function<void(Result<dojio::Ipv4Endpoint>)>;
+/// Resolves host to an IPv4 endpoint (literal, localhost, or kiwaii DNS).
+[[nodiscard]] Result<dojio::Ipv4Endpoint> resolve_ipv4(std::string_view host, std::uint16_t port,
+                                                       std::pmr::memory_resource* resource = default_resource());
 
-void resolve_ipv4(dojio::RingEngine& ring, std::string_view host, std::uint16_t port, ResolveIpv4Callback callback,
-                  std::pmr::memory_resource* resource = default_resource());
-
-/// Resolves every STUN endpoint of a DERP region (default port 3478, `-1`
-/// skipped, STUN-only nodes included). Host names without an IPv4 literal are
-/// resolved through kiwaii's DNS resolver, so a DERP map node that only carries
-/// a HostName still yields a usable STUN server for reflexive endpoints.
-using StunServersCallback = std::function<void(std::vector<IpEndpoint>)>;
-
-void resolve_stun_servers(dojio::RingEngine& ring, const DerpRegion& region, StunServersCallback callback,
-                          std::pmr::memory_resource* resource = default_resource());
+/// Resolves the STUN servers advertised by a DERP region (skipping stun_port ==
+/// -1, defaulting 0 to 3478). Caps the number of probed nodes.
+[[nodiscard]] Result<std::vector<IpEndpoint>>
+resolve_stun_servers(const DerpRegion& region, std::pmr::memory_resource* resource = default_resource());
 
 } // namespace tailpeer::detail

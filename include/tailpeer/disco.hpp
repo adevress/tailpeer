@@ -22,12 +22,6 @@ inline constexpr std::size_t k_disco_txid_size = 12;
 using DiscoTxId = std::array<std::uint8_t, k_disco_txid_size>;
 using DiscoNonce = std::array<std::uint8_t, k_disco_nonce_size>;
 
-/// A 16-byte IPv6 address + 2-byte port entry used by Disco.
-struct DiscoAddrPort {
-  dojio::Ipv6Endpoint endpoint{};
-  bool port_big_endian = true;
-};
-
 /// Decoded Disco message payloads.
 struct DiscoPing {
   DiscoTxId tx_id{};

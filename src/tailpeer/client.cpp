@@ -2,22 +2,21 @@
 
 #include <algorithm>
 #include <chrono>
-#include <functional>
 #include <memory>
-#include <random>
+#include <optional>
+#include <string>
 #include <utility>
 
-#include <dojio/dojio_memory.hpp>
-#include <dojio/timer.hpp>
+#include <dojio/fiber.hpp>
 #include <fmt/format.h>
 
-#include <tailpeer/magicsock.hpp>
 #include <tailpeer/meow.hpp>
 
 #include "derp_fetch.hpp"
-#include "derp_node_util.hpp"
 #include "host_resolve.hpp"
 #include "log.hpp"
+#include "net_util.hpp"
+#include "peer_common.hpp"
 #include "region_select.hpp"
 #include "relay.hpp"
 #include "tunnel.hpp"
@@ -26,54 +25,17 @@ namespace tailpeer {
 
 namespace detail {
 
-namespace {
-
-bool is_disco_packet(const PmrVector<std::uint8_t>& payload) noexcept {
-  return payload.size() >= 6U && std::equal(std::begin(k_disco_magic), std::end(k_disco_magic), payload.begin());
-}
-
-constexpr std::uint16_t k_default_derp_port = 443;
 constexpr auto k_setup_timeout = std::chrono::seconds{20};
-
-RelayNode relay_node_for(const DerpNode& node) {
-  RelayNode out;
-  out.host = node_transport_host(node);
-  out.port = node.derp_port > 0 ? static_cast<std::uint16_t>(node.derp_port) : k_default_derp_port;
-  // Tailcat uses HostName as the TLS SNI / certificate server name; CertName
-  // is a separate optional certificate pin, not the SNI.
-  out.tls_name = node.host_name.empty() ? out.host : node.host_name;
-  out.insecure_for_tests = node.insecure_for_tests;
-  return out;
-}
-
-} // namespace
-
-/// State shared (via dojio::SharedValue, per misc/DOJIO_USAGE_GUIDELINE.md
-/// rules #1/#2: value captures only, never references or std::shared_ptr) by
-/// the drain_tcp polling loop across its dojio::Timer submissions.
-struct ClientDrainState {
-  ClientImpl* self = nullptr;
-  std::chrono::steady_clock::time_point deadline{};
-  std::function<void(dojio::RingEngine&, Result<void>)> callback;
-  dojio::SharedValue<bool> alive;
-};
-
-/// One drain_tcp poll iteration; resubmits itself through a direct lambda.
-void drain_tcp_tick(dojio::SharedValue<ClientDrainState> state);
 
 class ClientImpl {
 public:
-  friend void drain_tcp_tick(dojio::SharedValue<ClientDrainState> state);
-
-  ClientImpl(dojio::RingEngine& ring, ClientOptions options, std::pmr::memory_resource* resource)
-      : ring_(ring), resource_(resource), options_(std::move(options)), region_(resource), waiters_(resource) {
-    alive_ = dojio::SharedValue<bool>::make(resource, true);
-  }
+  ClientImpl(ClientOptions options, std::pmr::memory_resource* resource)
+      : resource_(resource), options_(std::move(options)), info_(resource), region_(resource), setup_event_{} {}
 
   ~ClientImpl() { close(); }
 
   Result<void> init() {
-    auto parsed = options_.server.parse();
+    auto parsed = options_.server.parse(resource_);
     if (!parsed) {
       return tl::unexpected(parsed.error());
     }
@@ -95,823 +57,568 @@ public:
     }
     if (!info_.region.empty()) {
       region_ = copy_region(info_.region.front(), resource_);
-      log(LogLevel::Debug, "client: tailcat address parsed, server node key {}, DERP region {} ({})",
-          server_key_.to_string(), region_.region_id, region_.region_code);
     } else if (info_.region_id < -1) {
       return tl::unexpected(make_error(ErrorOpcode::InvalidAddress, "tailcat address has an invalid DERP RegionID"));
     }
     return {};
   }
 
-  void ensure_connected(std::function<void(Result<void>)> callback) {
-    if (closed_) {
-      callback(tl::unexpected(make_error(ErrorOpcode::Closed, "client closed")));
-      return;
-    }
-    if (ready_) {
-      callback(Result<void>{});
-      return;
-    }
-    waiters_.push_back(std::move(callback));
-    if (connecting_ || reconnect_timer_ != dojio::k_invalid_operation_id) {
-      connecting_ = true;
-      return;
-    }
-    connecting_ = true;
-    started_once_ = true;
-    if (region_.region_id == 0 && region_.nodes.empty()) {
-      resolve_region();
-    } else {
-      setup_region(region_);
-    }
+  /// Runs setup in the runtime fiber, then keeps the child loops alive until
+  /// cancelled. The caller fiber waits on setup_event_.
+  void run_runtime(dojio::SharedValue<ClientImpl> self) {
+    dojio::effio::Switch::run([self](dojio::effio::Switch& inner) mutable {
+      auto& impl = *self;
+      impl.inner_switch_ = &inner;
+      auto setup = impl.setup(inner);
+      if (impl.closed_) {
+        setup = tl::unexpected(make_error(ErrorOpcode::Closed, "client closed"));
+      }
+      impl.setup_done_ = true;
+      if (!setup) {
+        impl.setup_result_ = tl::unexpected(setup.error());
+        impl.setup_event_.notify();
+        inner.cancel();
+        return;
+      }
+      impl.setup_result_ = Result<void>{};
+      impl.setup_event_.notify();
+      impl.fork_loops(inner, self);
+    });
+    inner_switch_ = nullptr;
   }
 
-  void resolve_region() {
-    auto alive = alive_;
-    if (options_.derp_map.has_value()) {
-      select_region(
-          ring_, *options_.derp_map, info_.region_id,
-          [this, alive](Result<DerpRegion> region) {
-            if (*alive) {
-              on_region(std::move(region));
-            }
-          },
-          resource_);
-      return;
+  Result<void> setup(dojio::effio::Switch& sw) {
+    if (options_.derp_map.has_value() && region_.region_id == 0 && region_.nodes.empty()) {
+      auto selected = select_region(*options_.derp_map, info_.region_id, resource_);
+      if (!selected) {
+        return tl::unexpected(selected.error());
+      }
+      region_ = std::move(*selected);
+    } else if (region_.region_id == 0 && region_.nodes.empty()) {
+      DerpMapFetchOptions fetch;
+      fetch.url = options_.derp_map_url;
+      fetch.for_server = false;
+      fetch.resource = resource_;
+      auto map = fetch_derp_map(fetch);
+      if (!map) {
+        return tl::unexpected(map.error());
+      }
+      auto selected = select_region(*map, info_.region_id, resource_);
+      if (!selected) {
+        return tl::unexpected(selected.error());
+      }
+      region_ = std::move(*selected);
     }
-    DerpMapFetchOptions fetch;
-    fetch.url = options_.derp_map_url;
-    fetch.for_server = false;
-    fetch_derp_map(
-        ring_, std::move(fetch),
-        [this, alive](Result<DerpMap> map) {
-          if (!*alive) {
-            return;
-          }
-          if (!map) {
-            fail_connect(std::move(map.error()));
-            return;
-          }
-          select_region(
-              ring_, std::move(*map), info_.region_id,
-              [this, alive](Result<DerpRegion> region) {
-                if (*alive) {
-                  on_region(std::move(region));
-                }
-              },
-              resource_);
-        },
-        resource_);
-  }
-
-  void on_region(Result<DerpRegion> region) {
-    if (!region) {
-      fail_connect(std::move(region.error()));
-      return;
-    }
-    setup_region(*region);
-  }
-
-  void setup_region(const DerpRegion& region) {
-    region_ = copy_region(region, resource_);
     if (info_.region.empty() && info_.region_id <= 0) {
-      // Match tailcat Expand: an auto-selected region is shuffled once, before
-      // it is used to build an address or dial a relay.
       shuffle_region_nodes(region_);
     }
-    if (magicsock_) {
-      connect_relay();
-      return;
-    }
-    auto alive = alive_;
-    resolve_stun_servers(
-        ring_, region_,
-        [this, alive](std::vector<IpEndpoint> stun_servers) {
-          if (!*alive || closed_ || magicsock_) {
-            return;
-          }
-          MagicsockOptions ms_options;
-          ms_options.disable_derp_fallback = options_.disable_derp_fallback;
-          ms_options.stun_servers = std::move(stun_servers);
-          start_region(std::move(ms_options));
-        },
-        resource_);
-  }
 
-  void start_region(MagicsockOptions ms_options) {
-    if (closed_ || magicsock_) {
-      return;
+    auto stun = resolve_stun_servers(region_, resource_);
+    if (!stun) {
+      return tl::unexpected(stun.error());
     }
-    {
-      magicsock_ = Magicsock::create(ring_, key_, ms_options, resource_);
-      magicsock_->set_derp_send_handler([this](NodePublic, PmrVector<std::uint8_t> payload) {
-        if (relay_) {
-          relay_->send_packet(server_key_, std::move(payload));
-        }
-      });
-      magicsock_->set_packet_handler([this](NodePublic, PmrVector<std::uint8_t> payload) {
-        if (session_) {
-          session_->handle_payload(std::move(payload));
-        }
-      });
-      magicsock_->add_peer(server_key_, info_.server_disco_public);
-      magicsock_->start();
+    MagicsockOptions ms_options;
+    ms_options.disable_derp_fallback = options_.disable_derp_fallback;
+    ms_options.udp_nat_gateway = options_.udp_nat_gateway;
+    ms_options.stun_servers = std::move(*stun);
+    magicsock_ = Magicsock::create(key_, ms_options, resource_);
+    auto ms_started = magicsock_->start(sw);
+    if (!ms_started) {
+      return tl::unexpected(ms_started.error());
     }
-    connect_relay();
-  }
+    magicsock_->add_peer(server_key_, info_.server_disco_public);
 
-  void connect_relay() {
-    relay_candidates_.clear();
-    for (const auto& node : region_.nodes) {
-      if (node.stun_only) {
+    auto relay = detail::connect_relay(region_, key_, "client", resource_, sw);
+    if (!relay) {
+      return tl::unexpected(relay.error());
+    }
+    relay_ = *relay;
+    ensure_session();
+
+    // Meow handshake, with 1s retransmission until the deadline.
+    const auto deadline = std::chrono::steady_clock::now() + k_setup_timeout;
+    send_meow_ping();
+    for (;;) {
+      if (closed_) {
+        return tl::unexpected(make_error(ErrorOpcode::Closed, "client closed"));
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        return tl::unexpected(make_error(ErrorOpcode::Timeout, "timed out during Meow handshake"));
+      }
+      const auto wait = std::min<std::chrono::nanoseconds>(std::chrono::seconds{1}, deadline - now);
+      auto event = dojio::effio::with_timeout(wait, [this] { return relay_->next_event(); });
+      if (!event) {
+        send_meow_ping();
         continue;
       }
-      const auto relay = relay_node_for(node);
-      if (relay.host.empty()) {
+      if (!*event) {
+        return tl::unexpected((*event).error());
+      }
+      RelayEvent relay_event = std::move(**event);
+      if (relay_event.type == RelayEvent::Type::Closed) {
+        return tl::unexpected(relay_event.error.opcode == ErrorOpcode::InvalidArgument
+                                  ? make_error(ErrorOpcode::IoFailure, "DERP relay connection closed")
+                                  : relay_event.error);
+      }
+      if (relay_event.type == RelayEvent::Type::Packet && relay_event.source == server_key_ &&
+          is_meowed_packet(relay_event.payload)) {
+        break;
+      }
+    }
+    ready_ = true;
+    meowing_ = false;
+    magicsock_->send_call_me_maybe(server_key_);
+    return {};
+  }
+
+  void fork_loops(dojio::effio::Switch& sw, const dojio::SharedValue<ClientImpl>& self) {
+    sw.fork([self]() mutable { static_cast<ClientImpl&>(*self).relay_event_loop(); });
+    sw.fork([self]() mutable { static_cast<ClientImpl&>(*self).magicsock_data_loop(); });
+    sw.fork([self]() mutable { static_cast<ClientImpl&>(*self).magicsock_derp_loop(); });
+    sw.fork([self]() mutable { static_cast<ClientImpl&>(*self).timer_loop(); });
+  }
+
+  void relay_event_loop() {
+    while (!closed_) {
+      if (!relay_) {
+        if (!reconnect_relay()) {
+          return;
+        }
         continue;
       }
-      relay_candidates_.push_back(relay);
-    }
-    if (relay_candidates_.empty()) {
-      fail_connect(make_error(ErrorOpcode::InvalidAddress, "selected DERP region has no relay node"));
-      return;
-    }
-    relay_candidate_index_ = 0;
-    arm_setup_timeout();
-    try_next_relay();
-  }
-
-  void arm_setup_timeout() {
-    cancel_setup_timeout();
-    auto alive = alive_;
-    setup_timer_ = ring_.submit(
-        dojio::Timer{k_setup_timeout}, [this, alive](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
-          if (!result) {
-            return; // cancelled: a newer timer (or the handshake) took over
-          }
-          if (!*alive || ready_) {
-            return;
-          }
-          fail_connect(make_error(ErrorOpcode::Timeout, "timed out establishing the DERP relay and Meow handshake"));
-        });
-  }
-
-  void cancel_setup_timeout() {
-    if (setup_timer_ != dojio::k_invalid_operation_id) {
-      ring_.cancel(setup_timer_);
-      setup_timer_ = dojio::k_invalid_operation_id;
+      auto event = relay_->next_event();
+      if (!event) {
+        if (closed_) {
+          return;
+        }
+        schedule_relay_reconnect(relay_.get(), "DERP relay closed");
+        continue;
+      }
+      handle_relay_event(std::move(*event));
     }
   }
 
-  void try_next_relay() {
-    if (!*alive_ || ready_) {
+  void schedule_relay_reconnect(const void* expected_relay, std::string_view reason) {
+    if (closed_) {
       return;
     }
-    if (relay_candidate_index_ >= relay_candidates_.size()) {
-      fail_connect(make_error(ErrorOpcode::IoFailure,
-                              fmt::format("cannot connect to any DERP relay in region {}", region_.region_id)));
+    if (expected_relay != nullptr && relay_.get() != expected_relay) {
       return;
     }
-    const RelayNode node = relay_candidates_[relay_candidate_index_++];
-    auto relay = std::make_shared<DerpRelayClient>(ring_, key_, node, resource_);
-    pending_relay_ = relay;
-    auto alive = alive_;
-    relay->set_packet_handler([this, alive](const NodePublic& source, PmrVector<std::uint8_t> payload) {
-      if (!*alive || closed_) {
+    log(LogLevel::Warn, "client: {}; scheduling relay reconnect", reason);
+    relay_.reset();
+    drop_session_if_no_direct_path();
+    ready_ = false;
+    meowing_ = false;
+    fail_ping(make_error(ErrorOpcode::ConnectionReset, "DERP relay connection closed"));
+    const std::uint32_t shift = reconnect_attempt_ < 5U ? reconnect_attempt_ : 5U;
+    const auto delay = std::chrono::seconds{std::uint32_t{1} << shift};
+    reconnect_attempt_ += 1U;
+    reconnect_not_before_ = std::chrono::steady_clock::now() + delay;
+  }
+
+  bool reconnect_relay() {
+    if (closed_ || inner_switch_ == nullptr) {
+      return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < reconnect_not_before_) {
+      auto slept = dojio::effio::sleep(reconnect_not_before_ - now);
+      if (!slept && closed_) {
+        return false;
+      }
+      if (closed_) {
+        return false;
+      }
+    }
+    log(LogLevel::Info, "client: reconnecting to the DERP relay");
+    auto relay = detail::connect_relay(region_, key_, "client", resource_, *inner_switch_);
+    if (!relay) {
+      schedule_relay_reconnect(nullptr, relay.error().message);
+      return true;
+    }
+    relay_ = *relay;
+    reconnect_attempt_ = 0;
+    reconnect_not_before_ = {};
+    meowing_ = true;
+    send_meow_ping();
+    return true;
+  }
+
+  void handle_relay_event(RelayEvent event) {
+    if (closed_) {
+      return;
+    }
+    switch (event.type) {
+    case RelayEvent::Type::Packet:
+      if (event.source != server_key_) {
         return;
       }
-      on_relay_packet(source, std::move(payload));
-    });
-    relay->set_peer_gone_handler([this, alive](const NodePublic& peer, PeerGoneReason reason) {
-      if (!*alive || closed_ || peer != server_key_) {
+      if (is_disco_payload(event.payload)) {
+        if (magicsock_) {
+          magicsock_->handle_derp_packet(server_key_, std::move(event.payload));
+        }
         return;
       }
-      if (reason == PeerGoneReason::NotHere) {
-        // Transient: the relay has no forward path to the server *yet* (the
-        // server has not logged in, or is reconnecting). Sending to an unknown
-        // peer during bootstrap produces this too, so it must not fail setup
-        // waiters or restart the Meow handshake.
+      if (is_meowed_packet(event.payload)) {
+        on_meowed();
+        return;
+      }
+      if (session_) {
+        session_->handle_payload(std::move(event.payload));
+      }
+      return;
+    case RelayEvent::Type::PeerGone:
+      if (event.peer != server_key_) {
+        return;
+      }
+      if (event.reason == PeerGoneReason::NotHere) {
         log(LogLevel::Debug, "client: relay has no path to the server yet (PeerGone NotHere)");
         return;
       }
       log(LogLevel::Warn, "client: relay reports the server peer gone");
-      // The tunnel session is a logical data-plane multiplexer over magicsock; it
-      // only depends on the DERP control connection when traffic falls back to
-      // the relay. Both ends recreate the session together on the relay path
-      // (otherwise the recreated side restarts the AEAD counter/stream-id space
-      // while the peer still holds the old one). Only the control plane (Meow)
-      // is re-run below.
       drop_session_if_no_direct_path();
       ready_ = false;
-      // Stay in the "connecting" state while the re-Meow handshake runs on the
-      // still-live relay: new requests must queue behind it instead of kicking
-      // off a second relay connection (which would race the recovery).
-      connecting_ = true;
-      // Update all state before invoking user callbacks: a callback may close
-      // (and destroy) the client, so nothing may touch `this` afterwards.
+      meowing_ = true;
       fail_ping(make_error(ErrorOpcode::ConnectionReset, "server peer left the DERP relay"));
-      if (!*alive || closed_) {
-        return;
+      send_meow_ping();
+      return;
+    case RelayEvent::Type::Closed:
+      schedule_relay_reconnect(relay_.get(),
+                               event.error.message.empty() ? "DERP relay connection closed" : event.error.message);
+      return;
+    }
+  }
+
+  void magicsock_data_loop() {
+    while (!closed_) {
+      auto packet = magicsock_->recv_data();
+      if (!packet) {
+        break;
       }
-      fail_waiters(make_error(ErrorOpcode::ConnectionReset, "server peer left the DERP relay"));
-      if (!*alive || closed_) {
-        return;
+      if (packet->peer == server_key_ && session_) {
+        session_->handle_payload(std::move(packet->payload));
+      }
+    }
+  }
+
+  void magicsock_derp_loop() {
+    while (!closed_) {
+      auto outbound = magicsock_->recv_derp_outbound();
+      if (!outbound) {
+        break;
       }
       if (relay_) {
-        arm_setup_timeout();
-        arm_meow_retransmit();
+        relay_->send_packet(outbound->peer, std::move(outbound->payload));
       }
-    });
-    relay->set_close_handler([this, alive](std::shared_ptr<DerpRelayClient> closed) {
-      if (!*alive) {
-        return;
+    }
+  }
+
+  void timer_loop() {
+    auto last_meow = std::chrono::steady_clock::now();
+    while (!closed_) {
+      auto slept = dojio::effio::sleep(std::chrono::milliseconds{20});
+      if (!slept && closed_) {
+        break;
       }
-      if (closed == pending_relay_) {
-        pending_relay_.reset();
+      const auto now = std::chrono::steady_clock::now();
+      if (session_) {
+        session_->tick();
       }
-      if (closed != relay_) {
-        return;
+      if (meowing_ && relay_ && now - last_meow >= std::chrono::seconds{1}) {
+        send_meow_ping();
+        last_meow = now;
       }
-      log(LogLevel::Warn, "client: DERP relay connection closed");
-      relay_.reset();
-      // Mirror the server's `close_non_direct_sessions`: a session whose direct
-      // UDP path is still healthy keeps working across a DERP reconnect, so the
-      // two ends stay on the same stream-id space. Only sessions that depended
-      // on the relay are dropped (both sides drop them at the same time).
-      drop_session_if_no_direct_path();
-      ready_ = false;
-      connecting_ = false;
-      cancel_setup_timeout();
-      cancel_meow_retransmit();
-      if (!closed_) {
-        fail_ping(make_error(ErrorOpcode::ConnectionReset, "DERP relay connection closed"));
-        if (!*alive || closed_) {
-          return;
-        }
-        fail_waiters(make_error(ErrorOpcode::ConnectionReset, "DERP relay connection closed"));
-        if (!*alive || closed_) {
-          return;
-        }
-        schedule_reconnect();
-      }
-    });
-    log(LogLevel::Debug, "client: connecting outbound to DERP relay {}:{} ({})", node.host, node.port, node.tls_name);
-    relay->connect(
-        [this, relay, alive](std::shared_ptr<DerpRelayClient>) {
-          if (!*alive || closed_) {
-            relay->close();
-            return;
-          }
-          on_relay_ready(relay);
-        },
-        [this, relay, alive](TailpeerError error) {
-          if (!*alive || closed_) {
-            return;
-          }
-          if (pending_relay_ == relay) {
-            pending_relay_.reset();
-          }
-          log(LogLevel::Warn, "client: DERP relay attempt failed: {}", error.message);
-          try_next_relay();
-        });
+    }
+  }
+
+  void send_meow_ping() {
+    if (relay_ && relay_->ready()) {
+      relay_->send_packet(server_key_, encode_meow_ping(key_.public_key(), key_.disco_public_key(), resource_));
+    }
   }
 
   void ensure_session() {
     if (session_) {
       return;
     }
-    auto session = std::make_shared<TunnelSession>(ring_, std::make_shared<MagicsockTransport>(magicsock_, server_key_),
-                                                   key_.public_key(), server_key_, psk_, resource_);
-    session->set_handlers(
-        [](std::uint16_t, TcpStream stream) { stream.close(); }, [](std::uint16_t, UdpFlow flow) { flow.close(); },
-        [](IpEndpoint, TcpStream stream) { stream.close(); }, [](IpEndpoint, UdpFlow flow) { flow.close(); });
-    session_ = session;
+    transport_ = std::make_shared<MagicsockTransport>(magicsock_, server_key_);
+    session_ = std::make_shared<TunnelSession>(*transport_, key_.public_key(), server_key_, psk_, resource_);
   }
 
-  /// Drops the tunnel session unless a healthy direct UDP path makes the data
-  /// plane independent of the DERP relay. Mirrors the server's
-  /// `close_non_direct_sessions` so both ends recreate the session together: a
-  /// one-sided recreation would desynchronise the AEAD counter and stream-id
-  /// spaces and stall the survivor.
   void drop_session_if_no_direct_path() {
     if (!magicsock_ || magicsock_->peer_state(server_key_) != PeerPathState::DirectActive) {
-      session_.reset();
-    }
-  }
-
-  void on_relay_ready(const std::shared_ptr<DerpRelayClient>& relay) {
-    if (closed_ || !*alive_) {
-      relay->close();
-      return;
-    }
-    pending_relay_.reset();
-    relay_ = relay;
-    reconnect_attempt_ = 0;
-    cancel_reconnect();
-    ensure_session();
-    log(LogLevel::Debug, "client: DERP relay ready, sending MeowPing to the server");
-    send_meow_ping();
-    arm_meow_retransmit();
-  }
-
-  void send_meow_ping() {
-    if (relay_) {
-      relay_->send_packet(server_key_, encode_meow_ping(key_.public_key(), key_.disco_public_key(), resource_));
-    }
-  }
-
-  void arm_meow_retransmit() {
-    cancel_meow_retransmit();
-    auto alive = alive_;
-    meow_timer_ = ring_.submit(dojio::Timer{std::chrono::seconds{1}},
-                               [this, alive](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
-                                 if (!result) {
-                                   return; // cancelled: the handshake completed or a new one was armed
-                                 }
-                                 meow_timer_ = dojio::k_invalid_operation_id;
-                                 if (!*alive || closed_ || ready_) {
-                                   return;
-                                 }
-                                 if (relay_) {
-                                   send_meow_ping();
-                                   arm_meow_retransmit();
-                                 }
-                               });
-  }
-
-  void cancel_meow_retransmit() {
-    if (meow_timer_ != dojio::k_invalid_operation_id) {
-      ring_.cancel(meow_timer_);
-      meow_timer_ = dojio::k_invalid_operation_id;
-    }
-  }
-
-  void on_relay_packet(const NodePublic& source, PmrVector<std::uint8_t> payload) {
-    if (source != server_key_) {
-      return;
-    }
-    if (is_disco_packet(payload)) {
-      if (magicsock_) {
-        magicsock_->handle_derp_packet(server_key_, std::move(payload));
+      if (session_) {
+        session_->close();
       }
-      return;
-    }
-    if (is_meowed_packet(payload)) {
-      on_meowed();
-      return;
-    }
-    if (session_) {
-      session_->handle_payload(std::move(payload));
+      session_.reset();
+      transport_.reset();
     }
   }
 
   void on_meowed() {
-    auto alive = alive_;
-    cancel_setup_timeout();
-    cancel_meow_retransmit();
-    reconnect_attempt_ = 0;
-    cancel_reconnect();
     if (!ready_) {
-      // The data-plane session survives a PeerGone only when the direct UDP path
-      // is active; on the relay path it was dropped above and is recreated here
-      // with a fresh epoch (the peer resynchronises its replay window).
       ensure_session();
       ready_ = true;
-      connecting_ = false;
-      log(LogLevel::Debug, "client: Meow handshake complete, advertising local endpoints (CallMeMaybe)");
+      meowing_ = false;
       if (magicsock_) {
         magicsock_->send_call_me_maybe(server_key_);
       }
-      auto waiters = std::move(waiters_);
-      waiters_.clear();
-      for (auto& waiter : waiters) {
-        waiter(Result<void>{});
-        if (!*alive) {
-          // A waiter may have closed (and destroyed) the client; stop here so
-          // the remaining lambdas are not invoked with a dangling `this`.
-          return;
-        }
-      }
+      ready_event_.notify();
     }
-    if (!*alive) {
-      return;
-    }
-    if (ping_callback_) {
-      cancel_ping_timer();
-      auto callback = std::move(ping_callback_);
-      ping_callback_ = nullptr;
-      const auto latency = std::chrono::steady_clock::now() - ping_start_;
-      callback(ring_, PingResult{latency});
-    }
-  }
-
-  void fail_connect(TailpeerError error) {
-    auto alive = alive_;
-    connecting_ = false;
-    cancel_setup_timeout();
-    cancel_meow_retransmit();
-    // A connect attempt may still be stuck in DNS/TCP/TLS; close it so a late
-    // completion cannot race the reconnect timer.
-    if (pending_relay_) {
-      auto stale = std::move(pending_relay_);
-      stale->close();
-    }
-    if (relay_) {
-      auto stale = std::move(relay_);
-      stale->close(); // the close handler ignores it because relay_ is already null
-    }
-    drop_session_if_no_direct_path();
-    auto described = describe_connect_failure(std::move(error));
-    log(LogLevel::Debug, "client: tunnel setup failed: {}", described.message);
-    fail_ping(make_error(ErrorOpcode::ConnectionReset, "tunnel setup failed"));
-    if (!*alive || closed_) {
-      return;
-    }
-    fail_waiters(std::move(described));
-    if (!*alive || closed_) {
-      return;
-    }
-    if (started_once_) {
-      schedule_reconnect();
-    }
-  }
-
-  void schedule_reconnect() {
-    if (closed_ || reconnect_timer_ != dojio::k_invalid_operation_id) {
-      return;
-    }
-    const std::uint32_t shift = reconnect_attempt_ < 5U ? reconnect_attempt_ : 5U;
-    const auto delay = std::chrono::seconds{std::uint32_t{1} << shift};
-    reconnect_attempt_ += 1;
-    auto alive = alive_;
-    reconnect_timer_ = ring_.submit(dojio::Timer{delay},
-                                    [this, alive](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
-                                      if (!result) {
-                                        return; // cancelled by a successful connect
-                                      }
-                                      reconnect_timer_ = dojio::k_invalid_operation_id;
-                                      if (*alive && !closed_ && !ready_) {
-                                        connecting_ = true;
-                                        if (region_.region_id == 0 && region_.nodes.empty()) {
-                                          resolve_region();
-                                        } else {
-                                          connect_relay();
-                                        }
-                                      }
-                                    });
-  }
-
-  void cancel_reconnect() {
-    if (reconnect_timer_ != dojio::k_invalid_operation_id) {
-      ring_.cancel(reconnect_timer_);
-      reconnect_timer_ = dojio::k_invalid_operation_id;
-    }
-  }
-
-  [[nodiscard]] TailpeerError describe_connect_failure(TailpeerError error) const {
-    std::string message = fmt::format("cannot reach the DERP relay for region {} ({}): {}", region_.region_id,
-                                      region_.region_code, error.message);
-    message += ". Check that UDP/TCP egress is allowed, that the DERP map is fresh, and that the relay is reachable";
-    return make_error(error.opcode, std::move(message), error.sys_errno);
-  }
-
-  void fail_waiters(TailpeerError error) {
-    auto alive = alive_;
-    auto waiters = std::move(waiters_);
-    waiters_.clear();
-    for (auto& waiter : waiters) {
-      waiter(tl::unexpected(error));
-      if (!*alive) {
-        // A waiter may have closed (and destroyed) the client; the remaining
-        // lambdas would otherwise run against a dangling `this`.
-        return;
-      }
-    }
-  }
-
-  using PingCallback = std::function<void(dojio::RingEngine&, Result<PingResult>)>;
-
-  void ping(PingCallback callback) { start_ping(std::chrono::seconds{10}, std::move(callback)); }
-
-  void disco_ping(std::chrono::nanoseconds timeout,
-                  std::function<void(dojio::RingEngine&, Result<DiscoPingResult>)> callback) {
-    start_ping(timeout, [this, callback = std::move(callback)](dojio::RingEngine& ring, Result<PingResult> result) {
-      if (!result) {
-        callback(ring, tl::unexpected(result.error()));
-        return;
-      }
-      DiscoPingResult disco;
-      disco.latency = result->latency;
-      disco.direct_endpoint = server_direct_endpoint();
-      disco.derp_region_id = region_.region_id;
-      disco.derp_region_code = region_.region_code;
-      callback(ring, disco);
-    });
-  }
-
-  void start_ping(std::chrono::nanoseconds timeout, PingCallback callback) {
-    auto alive = alive_;
-    ensure_connected([this, alive, timeout, callback = std::move(callback)](Result<void> connected) mutable {
-      if (!*alive || closed_) {
-        return;
-      }
-      if (!connected) {
-        callback(ring_, tl::unexpected(connected.error()));
-        return;
-      }
-      if (!relay_ || !session_) {
-        callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "DERP relay connection closed")));
-        return;
-      }
-      fail_ping(make_error(ErrorOpcode::ConnectionReset, "superseded by a new ping"));
-      if (!*alive || closed_) {
-        // The superseded callback may have closed (and destroyed) the client.
-        return;
-      }
-      ping_callback_ = std::move(callback);
-      ping_start_ = std::chrono::steady_clock::now();
-      relay_->send_packet(server_key_, encode_meow_ping(key_.public_key(), key_.disco_public_key(), resource_));
-      auto ping_alive = alive_;
-      ping_timer_ = ring_.submit(dojio::Timer{timeout},
-                                 [this, ping_alive](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
-                                   if (!result) {
-                                     return; // cancelled: the ping was answered or superseded
-                                   }
-                                   ping_timer_ = dojio::k_invalid_operation_id;
-                                   if (!*ping_alive || closed_) {
-                                     return;
-                                   }
-                                   fail_ping(make_error(ErrorOpcode::Timeout, "ping timed out"));
-                                 });
-    });
-  }
-
-  void cancel_ping_timer() {
-    if (ping_timer_ != dojio::k_invalid_operation_id) {
-      ring_.cancel(ping_timer_);
-      ping_timer_ = dojio::k_invalid_operation_id;
+    if (ping_pending_) {
+      ping_pending_ = false;
+      ping_result_ = std::chrono::steady_clock::now() - ping_started_;
+      ping_event_.notify();
     }
   }
 
   void fail_ping(TailpeerError error) {
-    cancel_ping_timer();
-    if (ping_callback_) {
-      auto callback = std::move(ping_callback_);
-      ping_callback_ = nullptr;
-      callback(ring_, tl::unexpected(std::move(error)));
+    if (ping_pending_) {
+      ping_pending_ = false;
+      ping_error_ = std::move(error);
+      ping_failed_ = true;
+      ping_event_.notify();
     }
   }
 
-  void dial_tcp_port(std::uint16_t port, std::function<void(dojio::RingEngine&, Result<TcpStream>)> callback) {
-    auto alive = alive_;
-    ensure_connected([this, alive, port, callback = std::move(callback)](Result<void> connected) mutable {
-      if (!*alive || closed_) {
-        return;
-      }
-      if (!connected) {
-        callback(ring_, tl::unexpected(connected.error()));
-        return;
-      }
-      if (!session_) {
-        callback(ring_, tl::unexpected(make_error(ErrorOpcode::ConnectionReset, "tunnel session reset")));
-        return;
-      }
-      log(LogLevel::Debug, "client: requesting tunnel TCP stream to remote port {}", port);
-      auto stream = session_->open_tcp(port);
-      if (!stream) {
-        callback(ring_, tl::unexpected(stream.error()));
-        return;
-      }
-      callback(ring_, std::move(*stream));
-    });
-  }
-
-  void dial_tcp(IpEndpoint dst, std::function<void(dojio::RingEngine&, Result<TcpStream>)> callback) {
-    auto alive = alive_;
-    ensure_connected(
-        [this, alive, dst = std::move(dst), callback = std::move(callback)](Result<void> connected) mutable {
-          if (!*alive || closed_) {
-            return;
-          }
-          if (!connected) {
-            callback(ring_, tl::unexpected(connected.error()));
-            return;
-          }
-          if (!session_) {
-            callback(ring_, tl::unexpected(make_error(ErrorOpcode::ConnectionReset, "tunnel session reset")));
-            return;
-          }
-          auto stream = session_->open_tcp_forward(dst);
-          if (!stream) {
-            callback(ring_, tl::unexpected(stream.error()));
-            return;
-          }
-          callback(ring_, std::move(*stream));
-        });
-  }
-
-  void dial_udp_port(std::uint16_t port, std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback) {
-    auto alive = alive_;
-    ensure_connected([this, alive, port, callback = std::move(callback)](Result<void> connected) mutable {
-      if (!*alive || closed_) {
-        return;
-      }
-      if (!connected) {
-        callback(ring_, tl::unexpected(connected.error()));
-        return;
-      }
-      if (!session_) {
-        callback(ring_, tl::unexpected(make_error(ErrorOpcode::ConnectionReset, "tunnel session reset")));
-        return;
-      }
-      auto flow = session_->open_udp(port);
-      if (!flow) {
-        callback(ring_, tl::unexpected(flow.error()));
-        return;
-      }
-      callback(ring_, std::move(*flow));
-    });
-  }
-
-  void dial_udp(IpEndpoint dst, std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback) {
-    auto alive = alive_;
-    ensure_connected(
-        [this, alive, dst = std::move(dst), callback = std::move(callback)](Result<void> connected) mutable {
-          if (!*alive || closed_) {
-            return;
-          }
-          if (!connected) {
-            callback(ring_, tl::unexpected(connected.error()));
-            return;
-          }
-          if (!session_) {
-            callback(ring_, tl::unexpected(make_error(ErrorOpcode::ConnectionReset, "tunnel session reset")));
-            return;
-          }
-          auto flow = session_->open_udp_forward(dst);
-          if (!flow) {
-            callback(ring_, tl::unexpected(flow.error()));
-            return;
-          }
-          callback(ring_, std::move(*flow));
-        });
-  }
-
-  void drain_tcp(std::chrono::nanoseconds timeout, std::function<void(dojio::RingEngine&, Result<void>)> callback) {
-    if (!session_ || session_->active_streams() == 0) {
-      callback(ring_, Result<void>{});
-      return;
+  Result<void> wait_ready(std::chrono::nanoseconds timeout) {
+    if (closed_) {
+      return tl::unexpected(make_error(ErrorOpcode::Closed, "client closed"));
     }
-    auto deadline = std::chrono::steady_clock::now() + timeout;
-    auto state = dojio::SharedValue<ClientDrainState>::make(resource_, this, deadline, std::move(callback), alive_);
-    drain_tcp_tick(state);
+    if (ready_) {
+      return {};
+    }
+    auto timed = dojio::effio::with_timeout(
+        timeout, [this] { return wait_until(ready_event_, [this] { return ready_ || closed_; }); });
+    if (!timed) {
+      return tl::unexpected(make_error(ErrorOpcode::Timeout, "client not ready"));
+    }
+    if (!*timed) {
+      return tl::unexpected((*timed).error());
+    }
+    if (closed_) {
+      return tl::unexpected(make_error(ErrorOpcode::Closed, "client closed"));
+    }
+    if (!ready_) {
+      return tl::unexpected(make_error(ErrorOpcode::Timeout, "client not ready"));
+    }
+    return {};
   }
 
-  [[nodiscard]] NodePublic public_key() const noexcept { return key_.public_key(); }
-  [[nodiscard]] bool ready() const noexcept { return ready_; }
-  [[nodiscard]] dojio::RingEngine& ring() const noexcept { return ring_; }
+  Result<PingResult> ping(std::chrono::nanoseconds timeout) {
+    auto prepared = wait_ready(timeout);
+    if (!prepared) {
+      return tl::unexpected(prepared.error());
+    }
+    if (ping_pending_) {
+      return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "a ping is already in flight"));
+    }
+    ping_pending_ = true;
+    ping_failed_ = false;
+    ping_started_ = std::chrono::steady_clock::now();
+    const std::uint64_t seen = ping_event_.generation();
+    send_meow_ping();
+    auto waited = dojio::effio::with_timeout(timeout, [this, seen] { return ping_event_.wait_since(seen); });
+    if (!waited) {
+      ping_pending_ = false;
+      return tl::unexpected(make_error(ErrorOpcode::Timeout, "ping timed out"));
+    }
+    if (!*waited) {
+      ping_pending_ = false;
+      return tl::unexpected((*waited).error());
+    }
+    if (ping_failed_) {
+      return tl::unexpected(ping_error_);
+    }
+    return PingResult{ping_result_};
+  }
+
+  Result<DiscoPingResult> disco_ping(std::chrono::nanoseconds timeout) {
+    auto ping_result = ping(timeout);
+    if (!ping_result) {
+      return tl::unexpected(ping_result.error());
+    }
+    DiscoPingResult out;
+    out.latency = ping_result->latency;
+    out.direct_endpoint = server_direct_endpoint();
+    out.derp_region_id = region_.region_id;
+    out.derp_region_code = region_.region_code;
+    return out;
+  }
+
+  Result<TcpStream> dial_tcp_port(std::uint16_t port, std::chrono::nanoseconds timeout) {
+    auto prepared = wait_ready(timeout);
+    if (!prepared) {
+      return tl::unexpected(prepared.error());
+    }
+    if (!session_) {
+      return tl::unexpected(make_error(ErrorOpcode::Closed, "tunnel session unavailable"));
+    }
+    return session_->open_tcp(port);
+  }
+
+  Result<TcpStream> dial_tcp(IpEndpoint dst, std::chrono::nanoseconds timeout) {
+    auto prepared = wait_ready(timeout);
+    if (!prepared) {
+      return tl::unexpected(prepared.error());
+    }
+    if (!session_) {
+      return tl::unexpected(make_error(ErrorOpcode::Closed, "tunnel session unavailable"));
+    }
+    return session_->open_tcp_forward(dst);
+  }
+
+  Result<UdpFlow> dial_udp_port(std::uint16_t port) {
+    auto prepared = wait_ready(std::chrono::seconds{10});
+    if (!prepared) {
+      return tl::unexpected(prepared.error());
+    }
+    if (!session_) {
+      return tl::unexpected(make_error(ErrorOpcode::Closed, "tunnel session unavailable"));
+    }
+    return session_->open_udp(port);
+  }
+
+  Result<UdpFlow> dial_udp(IpEndpoint dst) {
+    auto prepared = wait_ready(std::chrono::seconds{10});
+    if (!prepared) {
+      return tl::unexpected(prepared.error());
+    }
+    if (!session_) {
+      return tl::unexpected(make_error(ErrorOpcode::Closed, "tunnel session unavailable"));
+    }
+    return session_->open_udp_forward(dst);
+  }
+
+  Result<void> drain_tcp(std::chrono::nanoseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (session_ && session_->active_streams() > 0U) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return tl::unexpected(make_error(ErrorOpcode::Timeout, "drain_tcp timed out"));
+      }
+      static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{10}));
+    }
+    return {};
+  }
+
   [[nodiscard]] PeerPathState server_path_state() const {
     return magicsock_ ? magicsock_->peer_state(server_key_) : PeerPathState::NoPath;
   }
+
   [[nodiscard]] std::optional<IpEndpoint> server_direct_endpoint() const {
     return magicsock_ ? magicsock_->active_endpoint(server_key_) : std::nullopt;
   }
+
   [[nodiscard]] MagicsockStats magicsock_stats() const { return magicsock_ ? magicsock_->stats() : MagicsockStats{}; }
+
+  [[nodiscard]] NodePublic public_key() const noexcept { return key_.public_key(); }
+  [[nodiscard]] bool ready() const noexcept { return ready_; }
 
   void close() {
     if (closed_) {
       return;
     }
     closed_ = true;
-    *alive_ = false;
-    cancel_setup_timeout();
-    cancel_meow_retransmit();
-    cancel_reconnect();
+    ready_ = false;
     if (session_) {
       session_->close();
-      session_.reset();
+    }
+    session_.reset();
+    transport_.reset();
+    if (magicsock_) {
+      magicsock_->close();
     }
     if (relay_) {
       relay_->close();
-      relay_.reset();
     }
-    if (pending_relay_) {
-      pending_relay_->close();
-      pending_relay_.reset();
+    setup_event_.notify();
+    ready_event_.notify();
+    ping_event_.notify();
+    if (inner_switch_ != nullptr) {
+      inner_switch_->cancel();
     }
-    if (magicsock_) {
-      magicsock_->close();
-      magicsock_.reset();
-    }
-    fail_waiters(make_error(ErrorOpcode::Closed, "client closed"));
-    fail_ping(make_error(ErrorOpcode::Closed, "client closed"));
   }
 
-private:
-  dojio::RingEngine& ring_;
   std::pmr::memory_resource* resource_;
   ClientOptions options_;
   ConnInfo info_;
-  NodePrivate key_;
-  NodePublic server_key_;
-  PresharedKey psk_;
   DerpRegion region_;
-  std::vector<RelayNode> relay_candidates_;
-  std::size_t relay_candidate_index_ = 0;
-  std::shared_ptr<DerpRelayClient> relay_;
-  std::shared_ptr<DerpRelayClient> pending_relay_;
-  std::shared_ptr<TunnelSession> session_;
+  NodePrivate key_{};
+  NodePublic server_key_{};
+  PresharedKey psk_{};
   MagicsockPtr magicsock_;
-  bool connecting_ = false;
-  bool ready_ = false;
-  bool started_once_ = false;
-  std::uint32_t reconnect_attempt_ = 0;
-  dojio::OperationId meow_timer_{};
-  dojio::OperationId reconnect_timer_{};
-  bool closed_ = false;
-  /// Shared "still alive" flag captured by the dojio callbacks. Only ever
-  /// read/written on the RingEngine thread (a Client is not thread-safe); held
-  /// in a dojio::SharedValue (never a std::shared_ptr) per
-  /// misc/DOJIO_USAGE_GUIDELINE.md rule #2, so a callback firing after teardown
-  /// can detect destruction without touching `this`.
-  dojio::SharedValue<bool> alive_;
-  PmrVector<std::function<void(Result<void>)>> waiters_;
-  PingCallback ping_callback_;
-  std::chrono::steady_clock::time_point ping_start_{};
-  dojio::OperationId ping_timer_ = dojio::k_invalid_operation_id;
-  dojio::OperationId setup_timer_{};
-};
+  std::shared_ptr<DerpRelayClient> relay_;
+  std::shared_ptr<MagicsockTransport> transport_;
+  std::shared_ptr<TunnelSession> session_;
 
-/// One drain_tcp poll iteration. The dojio::Timer completion resubmits through
-/// this free function directly (no std::function self-reference), per
-/// DOJIO_USAGE_GUIDELINE.md rules #1/#4; the loop state travels in a
-/// SharedValue captured by value, per rule #2.
-void drain_tcp_tick(dojio::SharedValue<ClientDrainState> state) {
-  auto& s = *state;
-  if (!*s.alive) {
-    return;
-  }
-  if (!s.self->session_ || s.self->session_->active_streams() == 0) {
-    s.callback(s.self->ring_, Result<void>{});
-    return;
-  }
-  if (std::chrono::steady_clock::now() >= s.deadline) {
-    s.callback(s.self->ring_, tl::unexpected(make_error(ErrorOpcode::Timeout, "drain_tcp timed out")));
-    return;
-  }
-  s.self->ring_.submit(dojio::Timer{std::chrono::milliseconds{10}},
-                       [state](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
-                         if (!result) {
-                           return; // cancelled
-                         }
-                         drain_tcp_tick(state);
-                       });
-}
+  dojio::effio::Switch* inner_switch_ = nullptr;
+  std::uint32_t reconnect_attempt_ = 0;
+  std::chrono::steady_clock::time_point reconnect_not_before_{};
+  FiberEvent setup_event_{};
+  bool setup_done_ = false;
+  std::optional<Result<void>> setup_result_{};
+  FiberEvent ready_event_{};
+  FiberEvent ping_event_{};
+
+  bool closed_ = false;
+  bool ready_ = false;
+  bool meowing_ = false;
+  bool ping_pending_ = false;
+  bool ping_failed_ = false;
+  std::chrono::steady_clock::time_point ping_started_{};
+  std::chrono::nanoseconds ping_result_{};
+  TailpeerError ping_error_{};
+};
 
 } // namespace detail
 
-Result<std::unique_ptr<Client>> Client::create(dojio::RingEngine& ring, ClientOptions options,
-                                               std::pmr::memory_resource* resource) {
-  auto impl = std::make_unique<detail::ClientImpl>(ring, std::move(options), resource);
-  auto initialized = impl->init();
-  if (!initialized) {
-    return tl::unexpected(initialized.error());
+Result<Client> Client::connect(dojio::effio::Switch& sw, ClientOptions options, std::pmr::memory_resource* resource) {
+  auto impl = dojio::SharedValue<detail::ClientImpl>::make_with_allocator(resource, std::move(options), resource);
+  auto init = impl->init();
+  if (!init) {
+    return tl::unexpected(init.error());
   }
-  return std::unique_ptr<Client>(new Client(std::move(impl)));
+  auto self = impl;
+  sw.fork([self]() mutable { self->run_runtime(self); });
+
+  const std::uint64_t seen = impl->setup_event_.generation();
+  while (!impl->setup_done_) {
+    auto waited = impl->setup_event_.wait_since(seen);
+    if (!waited) {
+      return tl::unexpected(waited.error());
+    }
+  }
+  if (!impl->setup_result_.has_value() || !impl->setup_result_->has_value()) {
+    return tl::unexpected(impl->setup_result_.has_value() ? impl->setup_result_->error()
+                                                          : make_error(ErrorOpcode::Closed, "client setup failed"));
+  }
+  return Client(std::move(impl));
 }
 
-Client::Client(std::unique_ptr<detail::ClientImpl> impl) : impl_(std::move(impl)) {}
-Client::~Client() = default;
+Client::Client(dojio::SharedValue<detail::ClientImpl> impl) : impl_(std::move(impl)) {}
+Client::~Client() {
+  if (impl_) {
+    impl_->close();
+  }
+}
 Client::Client(Client&&) noexcept = default;
 Client& Client::operator=(Client&&) noexcept = default;
 
-void Client::ping_impl(std::function<void(dojio::RingEngine&, Result<PingResult>)> callback) {
-  impl_->ping(std::move(callback));
+Result<PingResult> Client::ping(std::chrono::nanoseconds timeout) { return impl_->ping(timeout); }
+Result<DiscoPingResult> Client::disco_ping(std::chrono::nanoseconds timeout) { return impl_->disco_ping(timeout); }
+Result<TcpStream> Client::dial_tcp_port(std::uint16_t port, std::chrono::nanoseconds timeout) {
+  return impl_->dial_tcp_port(port, timeout);
 }
-void Client::disco_ping_impl(std::chrono::nanoseconds timeout,
-                             std::function<void(dojio::RingEngine&, Result<DiscoPingResult>)> callback) {
-  impl_->disco_ping(timeout, std::move(callback));
+Result<TcpStream> Client::dial_tcp(IpEndpoint dst, std::chrono::nanoseconds timeout) {
+  return impl_->dial_tcp(std::move(dst), timeout);
 }
-void Client::dial_tcp_port_impl(std::uint16_t port,
-                                std::function<void(dojio::RingEngine&, Result<TcpStream>)> callback) {
-  impl_->dial_tcp_port(port, std::move(callback));
-}
-void Client::dial_tcp_impl(IpEndpoint dst, std::function<void(dojio::RingEngine&, Result<TcpStream>)> callback) {
-  impl_->dial_tcp(std::move(dst), std::move(callback));
-}
-void Client::dial_udp_port_impl(std::uint16_t port, std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback) {
-  impl_->dial_udp_port(port, std::move(callback));
-}
-void Client::dial_udp_impl(IpEndpoint dst, std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback) {
-  impl_->dial_udp(std::move(dst), std::move(callback));
-}
-void Client::drain_tcp_impl(std::chrono::nanoseconds timeout,
-                            std::function<void(dojio::RingEngine&, Result<void>)> callback) {
-  impl_->drain_tcp(timeout, std::move(callback));
-}
+Result<UdpFlow> Client::dial_udp_port(std::uint16_t port) { return impl_->dial_udp_port(port); }
+Result<UdpFlow> Client::dial_udp(IpEndpoint dst) { return impl_->dial_udp(std::move(dst)); }
+Result<void> Client::drain_tcp(std::chrono::nanoseconds timeout) { return impl_->drain_tcp(timeout); }
 NodePublic Client::public_key() const noexcept { return impl_->public_key(); }
 bool Client::ready() const noexcept { return impl_->ready(); }
-dojio::RingEngine& Client::ring() const noexcept { return impl_->ring(); }
 PeerPathState Client::server_path_state() const { return impl_->server_path_state(); }
 std::optional<IpEndpoint> Client::server_direct_endpoint() const { return impl_->server_direct_endpoint(); }
 MagicsockStats Client::magicsock_stats() const { return impl_->magicsock_stats(); }

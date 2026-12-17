@@ -35,19 +35,20 @@
 let
   inherit (pkgs) lib;
 
-  # dojio main with the UDP send_to/recv_from extensions tailpeer relies on
-  # (merged via PR #19). Its own repository ships the Nix recipe imported below.
+  # dojio main: the effect-handler (effio) / fiber API tailpeer is built on.
+  # Its own repository ships the Nix recipe imported below.
   dojio_src = builtins.fetchTarball {
-    url = "https://github.com/radiostreams/dojio/archive/cbf4af2a45a36a8b5e6c9bef021bc1eaf8c171e6.tar.gz";
-    sha256 = "sha256-Il+9+D1krh7hxxYEAQCOpjU9ibIuD7AgHgLrwzd5uRE=";
+    url = "https://github.com/radiostreams/dojio/archive/40e21a014e6d09da8d178468f43d6d98e3bced0d.tar.gz";
+    sha256 = "sha256-0z5FAP/qOfRmi28Z0PTraZgw1Yeo3/TWSawLnxtlkZY=";
   };
 
-  # kiwaii packaging branch: the asynchronous HTTP/DNS library used for the DERP
-  # map fetch and the DERP-over-HTTP upgrade. Its own repository ships the Nix
-  # recipe imported below; dojio is passed in so the same build is reused.
+  # kiwaii kiwaii-effect-api branch: the direct-style effio HTTP/DNS/TLS
+  # library used for the DERP map fetch and the DERP-over-HTTP upgrade. Its own
+  # repository ships the Nix recipe imported below; dojio is passed in so the
+  # same build is reused.
   kiwaii_src = builtins.fetchTarball {
-    url = "https://github.com/adevress/kiwaii/archive/708f257eec5ce704af05894cdf63fefa49cf08a4.tar.gz";
-    sha256 = "sha256-ti2+9fX2WdmPrptIJj3gRP19oD/735CvLLCIg9WDbz4=";
+    url = "https://github.com/adevress/kiwaii/archive/67ed87ecb1b2dc5641d40a05182e018c7b00eee4.tar.gz";
+    sha256 = "sha256-KJqbOq6SwwhXAXVhi/h7XDLzxMxLwQFeYqtPPoE+Hyg=";
   };
 
   resolved_dojio =

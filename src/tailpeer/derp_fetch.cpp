@@ -1,24 +1,34 @@
 #include "derp_fetch.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <map>
-#include <memory>
+#include <memory_resource>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
-#include <dojio/dojio_memory.hpp>
+#include <dojio/error.hpp>
+#include <dojio/fiber.hpp>
+#include <dojio/result.hpp>
 #include <dojio/timer.hpp>
 #include <fmt/format.h>
 
 #include <kiwaii/http/client.hpp>
+#include <kiwaii/http/message.hpp>
 #include <kiwaii/http/url.hpp>
 
-#include "host_resolve.hpp"
 #include "log.hpp"
+#include "net_util.hpp"
 
 namespace tailpeer::detail {
 namespace {
+
+/// Hard cap on a fetched DERP map body; the real map is a few KiB. The kiwaii
+/// client rejects larger bodies before they are buffered.
+constexpr std::uint64_t k_max_derp_map_body = 8U * 1024U * 1024U;
 
 struct RawCacheEntry {
   std::string body;
@@ -26,8 +36,9 @@ struct RawCacheEntry {
   std::chrono::steady_clock::time_point fetched_at{};
 };
 
-// Single-threaded ring usage; the mutex only protects the process-wide cache
-// from multiple RingEngine instances sharing the same address space.
+/// Process-wide map cache: a DERP map is shared by every client and server of the
+/// process, so the ETag cache is global and guarded by a mutex (fibers of several
+/// schedulers may share it).
 std::mutex g_cache_mutex;
 std::map<std::string, RawCacheEntry, std::less<>> g_cache;
 
@@ -40,11 +51,11 @@ std::string cache_key(const DerpMapFetchOptions& options) {
 
 std::optional<RawCacheEntry> cache_get(const std::string& key) {
   std::lock_guard<std::mutex> lock(g_cache_mutex);
-  const auto it = g_cache.find(key);
-  if (it == g_cache.end()) {
+  const auto entry = g_cache.find(key);
+  if (entry == g_cache.end()) {
     return std::nullopt;
   }
-  return it->second;
+  return entry->second;
 }
 
 void cache_put(const std::string& key, std::string body, std::string etag) {
@@ -58,205 +69,124 @@ bool cache_fresh(const RawCacheEntry& entry, std::chrono::hours max_age) {
   return std::chrono::steady_clock::now() - entry.fetched_at < max_age;
 }
 
-std::string dojio_message(const dojio::ErrorCode& error) {
-  if (std::holds_alternative<dojio::IoError>(error)) {
-    return dojio::detail::describe(error);
-  }
-  return "operation failed";
-}
-
-/// Data of one DERP map fetch. It is owned by a dojio::SharedValue and kept
-/// alive by the operations submitted to the ring (their callbacks capture the
-/// handle by value); the state never references itself.
-struct FetchState {
-  FetchState(DerpMapFetchOptions fetch_options, DerpMapFetchCallback fetch_callback,
-             std::pmr::memory_resource* fetch_resource)
-      : options(std::move(fetch_options)), callback(std::move(fetch_callback)), resource(fetch_resource),
-        url(resource) {}
-
-  DerpMapFetchOptions options;
-  DerpMapFetchCallback callback;
-  std::pmr::memory_resource* resource;
-  kiwaii::http::Url url;
-  std::string stale_body;
-  std::string stale_etag;
-  dojio::OperationId timer{};
-  bool done = false;
+/// Body and validators returned by one conditional GET.
+struct FetchedMap {
+  std::string body{};
+  std::string etag{};
+  bool not_modified = false;
 };
 
-void fetch_start(dojio::RingEngine& ring, dojio::SharedValue<FetchState> self);
-void fetch_resolved(dojio::RingEngine& ring, dojio::SharedValue<FetchState> self, Result<dojio::Ipv4Endpoint> endpoint);
-void fetch_send_request(dojio::RingEngine& ring, dojio::SharedValue<FetchState> self,
-                        dojio::SharedValue<kiwaii::http::HttpClient> http);
-void fetch_on_response(dojio::RingEngine& ring, dojio::SharedValue<FetchState> self,
-                       dojio::SharedValue<kiwaii::http::HttpClient> http, dojio::Result<kiwaii::http::Response> result);
-void fetch_finish(dojio::RingEngine& ring, dojio::SharedValue<FetchState> self,
-                  dojio::SharedValue<kiwaii::http::HttpClient> http, Result<DerpMap> map);
-
-void fetch_resolved(dojio::RingEngine& ring, dojio::SharedValue<FetchState> self,
-                    Result<dojio::Ipv4Endpoint> endpoint) {
-  if (self->done) {
-    return;
-  }
-  if (!endpoint) {
-    fetch_finish(ring, self, {}, tl::unexpected(std::move(endpoint.error())));
-    return;
-  }
-  kiwaii::http::ClientOptions options;
-  options.tls = self->url.is_tls();
-  options.server_name = std::string(self->url.host);
-  options.timeout = self->options.timeout;
-  options.resource = self->resource;
-  options.user_agent = "tailpeer-derpmap/0.1";
-  options.max_body_size = 8U * 1024U * 1024U;
-  auto http = dojio::SharedValue<kiwaii::http::HttpClient>::make(self->resource, ring, options);
-
-  const std::string target = endpoint_to_string(*endpoint);
-  http->connect(*endpoint, [ring_ptr = &ring, self, http, target](dojio::Result<void> result) {
-    if (self->done) {
-      return;
-    }
-    if (!result) {
-      fetch_finish(
-          *ring_ptr, self, http,
-          tl::unexpected(make_error(ErrorOpcode::DerpMapFetch, fmt::format("connect DERP map server {} failed: {}",
-                                                                           target, dojio_message(result.error())))));
-      return;
-    }
-    fetch_send_request(*ring_ptr, self, http);
-  });
-}
-
-void fetch_send_request(dojio::RingEngine& ring, dojio::SharedValue<FetchState> self,
-                        dojio::SharedValue<kiwaii::http::HttpClient> http) {
-  auto request = kiwaii::http::make_request(kiwaii::http::Method::Get, self->url, {}, {}, self->resource);
-  request.headers.set("Tailcat-Mode", self->options.for_server ? "server" : "client");
-  if (!self->stale_etag.empty()) {
-    request.headers.set("If-None-Match", self->stale_etag);
-  }
-  http->request(std::move(request), [ring_ptr = &ring, self, http](dojio::Result<kiwaii::http::Response> result) {
-    fetch_on_response(*ring_ptr, self, http, std::move(result));
-  });
-}
-
-void fetch_on_response(dojio::RingEngine& ring, dojio::SharedValue<FetchState> self,
-                       dojio::SharedValue<kiwaii::http::HttpClient> http,
-                       dojio::Result<kiwaii::http::Response> result) {
-  if (self->done) {
-    return;
-  }
-  if (!result) {
-    fetch_finish(ring, self, http,
-                 tl::unexpected(make_error(ErrorOpcode::DerpMapFetch,
-                                           fmt::format("fetching DERP map from {} failed: {}", self->options.url,
-                                                       dojio_message(result.error())))));
-    return;
-  }
-  if (result->status == kiwaii::http::Status::NotModified && !self->stale_body.empty()) {
-    auto map = parse_derp_map_json(self->stale_body, self->resource);
-    if (map) {
-      cache_put(cache_key(self->options), self->stale_body, self->stale_etag);
-      fetch_finish(ring, self, http, std::move(*map));
-    } else {
-      fetch_finish(ring, self, http, tl::unexpected(std::move(map.error())));
-    }
-    return;
-  }
-  if (kiwaii::http::value(result->status) != 200U) {
-    fetch_finish(ring, self, http,
-                 tl::unexpected(make_error(ErrorOpcode::DerpMapFetch,
-                                           fmt::format("fetching DERP map from {}: HTTP {}", self->options.url,
-                                                       kiwaii::http::value(result->status)))));
-    return;
-  }
-  std::string body(result->body);
-  std::string etag;
-  if (const auto header = result->header("etag")) {
-    etag = std::string(*header);
-  }
-  auto map = parse_derp_map_json(body, self->resource);
-  if (!map) {
-    fetch_finish(ring, self, http, tl::unexpected(std::move(map.error())));
-    return;
-  }
-  cache_put(cache_key(self->options), std::move(body), std::move(etag));
-  fetch_finish(ring, self, http, std::move(*map));
-}
-
-void fetch_finish(dojio::RingEngine& ring, dojio::SharedValue<FetchState> self,
-                  dojio::SharedValue<kiwaii::http::HttpClient> http, Result<DerpMap> map) {
-  if (self->done) {
-    return;
-  }
-  self->done = true;
-  if (self->timer != dojio::k_invalid_operation_id) {
-    ring.cancel(self->timer);
-    self->timer = dojio::k_invalid_operation_id;
-  }
-  if (http) {
-    http->close();
-  }
-  if (!map && !self->stale_body.empty()) {
-    auto stale = parse_derp_map_json(self->stale_body, self->resource);
-    if (stale) {
-      log(LogLevel::Warn, "derp map: fetch failed ({}), using stale cached map", map.error().message);
-      map = std::move(*stale);
-    }
-  }
-  auto callback = std::move(self->callback);
-  callback(std::move(map));
-}
-
-void fetch_start(dojio::RingEngine& ring, dojio::SharedValue<FetchState> self) {
-  const auto cached = cache_get(cache_key(self->options));
-  if (cached && cache_fresh(*cached, self->options.cache_max_age)) {
-    auto map = parse_derp_map_json(cached->body, self->resource);
-    if (map) {
-      log(LogLevel::Debug, "derp map: using cached map from {}", self->options.url);
-      fetch_finish(ring, self, {}, std::move(*map));
-      return;
-    }
-  }
-  if (cached) {
-    self->stale_body = cached->body;
-    self->stale_etag = cached->etag;
+/// Issues one conditional GET for the DERP map and returns the raw body. The
+/// caller owns parsing, caching and the stale fallback.
+Result<FetchedMap> fetch_once(const DerpMapFetchOptions& options, std::string_view if_none_match) {
+  kiwaii::http::ClientOptions client_options;
+  client_options.user_agent = "tailpeer-derpmap/0.1";
+  client_options.max_body_size = k_max_derp_map_body;
+  client_options.max_decompressed_body_size = k_max_derp_map_body;
+  // The enclosing with_timeout() bounds the whole exchange; this is the per-socket
+  // guard. A sub-millisecond timeout rounds to 0, which the client reads as
+  // "disabled", leaving the outer timeout in charge.
+  client_options.request_timeout = std::chrono::duration_cast<std::chrono::milliseconds>(options.timeout);
+  client_options.resource = options.resource;
+  auto client = kiwaii::http::Client::create(client_options);
+  if (!client) {
+    return tl::unexpected(
+        from_dojio_error(client.error(), "cannot create the DERP map HTTP client", ErrorOpcode::DerpMapFetch));
   }
 
-  auto parsed = kiwaii::http::parse_url(self->options.url, self->resource);
-  if (!parsed) {
-    fetch_finish(ring, self, {},
-                 tl::unexpected(make_error(
-                     ErrorOpcode::DerpMapFetch,
-                     fmt::format("invalid DERP map URL '{}': {}", self->options.url, dojio_message(parsed.error())))));
-    return;
+  auto url = kiwaii::http::parse_url(options.url, options.resource);
+  if (!url) {
+    return tl::unexpected(from_dojio_error(url.error(), fmt::format("invalid DERP map URL '{}'", options.url),
+                                           ErrorOpcode::DerpMapFetch));
   }
-  self->url = std::move(*parsed);
 
-  self->timer = ring.submit(
-      dojio::Timer{self->options.timeout}, [self](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult> result) {
-        if (!result) {
-          return; // cancelled: the fetch finished first
-        }
-        fetch_finish(r, self, {},
-                     tl::unexpected(make_error(ErrorOpcode::DerpMapFetch,
-                                               fmt::format("fetching DERP map from {} timed out", self->options.url))));
-      });
+  kiwaii::http::ClientRequestBuilder request{options.resource};
+  request.url = std::move(*url);
+  request.method = kiwaii::http::Method::Get;
+  request.headers.set("Tailcat-Mode", options.for_server ? "server" : "client");
+  if (!if_none_match.empty()) {
+    request.headers.set(kiwaii::http::header_names::if_none_match, if_none_match);
+  }
 
-  const std::string host{self->url.host};
-  resolve_ipv4(
-      ring, host, self->url.port,
-      [ring_ptr = &ring, self](Result<dojio::Ipv4Endpoint> endpoint) {
-        fetch_resolved(*ring_ptr, self, std::move(endpoint));
-      },
-      self->resource);
+  auto response = client->send(std::move(request));
+  if (!response) {
+    return tl::unexpected(from_dojio_error(
+        response.error(), fmt::format("fetching DERP map from {} failed", options.url), ErrorOpcode::DerpMapFetch));
+  }
+  FetchedMap fetched;
+  if (response->status == kiwaii::http::Status::NotModified) {
+    fetched.not_modified = true;
+    return fetched;
+  }
+  if (kiwaii::http::value(response->status) != 200U) {
+    return tl::unexpected(
+        make_error(ErrorOpcode::DerpMapFetch, fmt::format("fetching DERP map from {}: HTTP {}", options.url,
+                                                          kiwaii::http::value(response->status))));
+  }
+  fetched.body = std::string(response->body);
+  if (const auto etag = response->header(kiwaii::http::header_names::etag)) {
+    fetched.etag = std::string(*etag);
+  }
+  return fetched;
 }
 
 } // namespace
 
-void fetch_derp_map(dojio::RingEngine& ring, DerpMapFetchOptions options, DerpMapFetchCallback callback,
-                    std::pmr::memory_resource* resource) {
-  auto self = dojio::SharedValue<FetchState>::make(resource, std::move(options), std::move(callback), resource);
-  fetch_start(ring, std::move(self));
+Result<DerpMap> fetch_derp_map(const DerpMapFetchOptions& options) {
+  const std::string key = cache_key(options);
+  const std::optional<RawCacheEntry> cached = cache_get(key);
+  if (cached) {
+    if (cache_fresh(*cached, options.cache_max_age)) {
+      if (auto map = parse_derp_map_json(cached->body, options.resource)) {
+        log(LogLevel::Debug, "derp map: using cached map from {}", options.url);
+        return map;
+      }
+    }
+  }
+  const std::string stale_body = cached ? cached->body : std::string{};
+  const std::string stale_etag = cached ? cached->etag : std::string{};
+
+  Result<DerpMap> fetched = [&]() -> Result<DerpMap> {
+    auto timed = dojio::effio::with_timeout(options.timeout, [&] { return fetch_once(options, stale_etag); });
+    if (!timed) {
+      return tl::unexpected(
+          make_error(ErrorOpcode::DerpMapFetch, fmt::format("fetching DERP map from {} timed out", options.url)));
+    }
+    if (!*timed) {
+      return tl::unexpected((*timed).error());
+    }
+    const FetchedMap& body = **timed;
+    if (body.not_modified) {
+      if (stale_body.empty()) {
+        return tl::unexpected(
+            make_error(ErrorOpcode::DerpMapFetch,
+                       fmt::format("fetching DERP map from {}: 304 without a cached map", options.url)));
+      }
+      auto map = parse_derp_map_json(stale_body, options.resource);
+      if (!map) {
+        return tl::unexpected(map.error());
+      }
+      cache_put(key, stale_body, stale_etag);
+      return map;
+    }
+    auto map = parse_derp_map_json(body.body, options.resource);
+    if (!map) {
+      return tl::unexpected(map.error());
+    }
+    cache_put(key, body.body, body.etag);
+    return map;
+  }();
+
+  if (!fetched && !stale_body.empty()) {
+    // A stale map beats no map: the relay list changes rarely and every region
+    // in it stays reachable for a while.
+    auto stale = parse_derp_map_json(stale_body, options.resource);
+    if (stale) {
+      log(LogLevel::Warn, "derp map: fetch failed ({}), using stale cached map", fetched.error().message);
+      return stale;
+    }
+  }
+  return fetched;
 }
 
 } // namespace tailpeer::detail

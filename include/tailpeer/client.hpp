@@ -1,14 +1,19 @@
 #pragma once
 
+/// Direct-style tailpeer client. All operations are ordinary functions called
+/// inside a dojio::effio fiber; background fibers are forked into the
+/// dojio::effio::Switch passed to connect() and stopped by close() or by
+/// cancelling that Switch.
+
 #include <chrono>
 #include <cstdint>
-#include <functional>
-#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <string>
 
-#include <dojio/ring_engine.hpp>
+#include <dojio/dojio_memory.hpp>
+#include <dojio/fiber.hpp>
+
 #include <tailpeer/addr.hpp>
 #include <tailpeer/derp_map.hpp>
 #include <tailpeer/error.hpp>
@@ -21,15 +26,11 @@ namespace tailpeer {
 struct ClientOptions {
   Addr server;
   NodePrivate key{};
-  /// JSON DERP map URL used when the address carries only a RegionID. Empty
-  /// uses tailcat's public map.
   std::string derp_map_url{};
-  /// Pre-fetched DERP map, used instead of fetching when the address carries
-  /// only a RegionID (tests / applications that already hold a map).
   std::optional<DerpMap> derp_map{};
-  /// Test hook: never relay tunnel data via DERP; the direct UDP path (hole
-  /// punching) is the only data path. Control traffic still uses DERP.
   bool disable_derp_fallback = false;
+  /// Test hook: userspace NAT gateway for UDP traffic (see MagicsockOptions).
+  std::optional<IpEndpoint> udp_nat_gateway{};
 };
 
 struct PingResult {
@@ -49,71 +50,48 @@ class ClientImpl;
 
 class Client {
 public:
-  static Result<std::unique_ptr<Client>> create(dojio::RingEngine& ring, ClientOptions options,
-                                                std::pmr::memory_resource* resource = default_resource());
+  /// Parses the address, resolves/fetches the DERP map and region, discovers
+  /// STUN servers, connects to the relay and completes the Meow handshake.
+  /// On success the client's lifecycle fibers are forked into sw.
+  [[nodiscard]] static Result<Client> connect(dojio::effio::Switch& sw, ClientOptions options = {},
+                                              std::pmr::memory_resource* resource = default_resource());
+
   ~Client();
   Client(Client&&) noexcept;
   Client& operator=(Client&&) noexcept;
   Client(const Client&) = delete;
   Client& operator=(const Client&) = delete;
 
-  template <typename Callback> void ping(Callback callback) {
-    ping_impl(std::function<void(dojio::RingEngine&, Result<PingResult>)>(std::move(callback)));
-  }
+  /// Measures a Meow round-trip to the server. Suspends the calling fiber.
+  [[nodiscard]] Result<PingResult> ping(std::chrono::nanoseconds timeout = std::chrono::seconds{10});
 
-  template <typename Callback> void disco_ping(std::chrono::nanoseconds timeout, Callback callback) {
-    disco_ping_impl(timeout, std::function<void(dojio::RingEngine&, Result<DiscoPingResult>)>(std::move(callback)));
-  }
+  /// Like ping(), also reporting the selected DERP region and direct endpoint.
+  [[nodiscard]] Result<DiscoPingResult> disco_ping(std::chrono::nanoseconds timeout = std::chrono::seconds{10});
 
-  template <typename Callback> void dial_tcp_port(std::uint16_t port, Callback callback) {
-    dial_tcp_port_impl(port, std::function<void(dojio::RingEngine&, Result<TcpStream>)>(std::move(callback)));
-  }
+  /// Opens a TCP stream to the server's tunnel port. Suspends until the
+  /// session is ready and the OpenTcp frame is queued.
+  [[nodiscard]] Result<TcpStream> dial_tcp_port(std::uint16_t port,
+                                                std::chrono::nanoseconds timeout = std::chrono::seconds{10});
+  [[nodiscard]] Result<TcpStream> dial_tcp(IpEndpoint dst, std::chrono::nanoseconds timeout = std::chrono::seconds{10});
+  [[nodiscard]] Result<UdpFlow> dial_udp_port(std::uint16_t port);
+  [[nodiscard]] Result<UdpFlow> dial_udp(IpEndpoint dst);
 
-  template <typename Callback> void dial_tcp(IpEndpoint dst, Callback callback) {
-    dial_tcp_impl(dst, std::function<void(dojio::RingEngine&, Result<TcpStream>)>(std::move(callback)));
-  }
-
-  template <typename Callback> void dial_udp_port(std::uint16_t port, Callback callback) {
-    dial_udp_port_impl(port, std::function<void(dojio::RingEngine&, Result<UdpFlow>)>(std::move(callback)));
-  }
-
-  template <typename Callback> void dial_udp(IpEndpoint dst, Callback callback) {
-    dial_udp_impl(dst, std::function<void(dojio::RingEngine&, Result<UdpFlow>)>(std::move(callback)));
-  }
-
-  template <typename Callback> void drain_tcp(std::chrono::nanoseconds timeout, Callback callback) {
-    drain_tcp_impl(timeout, std::function<void(dojio::RingEngine&, Result<void>)>(std::move(callback)));
-  }
+  /// Waits until all tunnel streams opened by this client are closed (or the
+  /// timeout expires).
+  [[nodiscard]] Result<void> drain_tcp(std::chrono::nanoseconds timeout);
 
   [[nodiscard]] NodePublic public_key() const noexcept;
-  [[nodiscard]] dojio::RingEngine& ring() const noexcept;
-  /// True once the Meow handshake with the server completed and tunnel sessions
-  /// can be opened. It briefly goes false when the relay reports the server peer
-  /// gone; the data-plane session is then kept only when the direct UDP path is
-  /// active (only the Meow control handshake is re-run), and recreated with a
-  /// fresh session epoch on the relay path.
   [[nodiscard]] bool ready() const noexcept;
-  /// Path state of the server's direct UDP path (hole punching status).
   [[nodiscard]] PeerPathState server_path_state() const;
-  /// The direct UDP endpoint of the server when the path is DirectActive.
   [[nodiscard]] std::optional<IpEndpoint> server_direct_endpoint() const;
-  /// Magicsock counters (direct vs DERP traffic, disco, STUN).
   [[nodiscard]] MagicsockStats magicsock_stats() const;
+
+  /// Stops the background fibers and closes all streams.
   void close();
 
 private:
-  explicit Client(std::unique_ptr<detail::ClientImpl> impl);
-
-  void ping_impl(std::function<void(dojio::RingEngine&, Result<PingResult>)> callback);
-  void disco_ping_impl(std::chrono::nanoseconds timeout,
-                       std::function<void(dojio::RingEngine&, Result<DiscoPingResult>)> callback);
-  void dial_tcp_port_impl(std::uint16_t port, std::function<void(dojio::RingEngine&, Result<TcpStream>)> callback);
-  void dial_tcp_impl(IpEndpoint dst, std::function<void(dojio::RingEngine&, Result<TcpStream>)> callback);
-  void dial_udp_port_impl(std::uint16_t port, std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback);
-  void dial_udp_impl(IpEndpoint dst, std::function<void(dojio::RingEngine&, Result<UdpFlow>)> callback);
-  void drain_tcp_impl(std::chrono::nanoseconds timeout, std::function<void(dojio::RingEngine&, Result<void>)> callback);
-
-  std::unique_ptr<detail::ClientImpl> impl_;
+  explicit Client(dojio::SharedValue<detail::ClientImpl> impl);
+  dojio::SharedValue<detail::ClientImpl> impl_;
 };
 
 } // namespace tailpeer

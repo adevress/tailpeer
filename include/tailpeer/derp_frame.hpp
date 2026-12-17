@@ -111,9 +111,4 @@ struct DerpServerInfo {
 [[nodiscard]] Result<std::pair<NodePublic, PmrVector<std::uint8_t>>>
 decode_derp_packet(std::span<const std::uint8_t> payload, std::pmr::memory_resource* resource = default_resource());
 
-/// FramePing / FramePong payload helpers (8 opaque bytes).
-[[nodiscard]] PmrVector<std::uint8_t> encode_derp_ping(std::span<const std::uint8_t, 8> data,
-                                                       std::pmr::memory_resource* resource = default_resource());
-[[nodiscard]] Result<std::array<std::uint8_t, 8>> decode_derp_ping(std::span<const std::uint8_t> payload);
-
 } // namespace tailpeer

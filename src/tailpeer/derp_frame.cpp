@@ -209,17 +209,4 @@ Result<std::pair<NodePublic, PmrVector<std::uint8_t>>> decode_derp_packet(std::s
   return std::make_pair(NodePublic{raw}, PmrVector<std::uint8_t>(payload.begin() + 32, payload.end(), resource));
 }
 
-PmrVector<std::uint8_t> encode_derp_ping(std::span<const std::uint8_t, 8> data, std::pmr::memory_resource* resource) {
-  return PmrVector<std::uint8_t>(data.begin(), data.end(), resource);
-}
-
-Result<std::array<std::uint8_t, 8>> decode_derp_ping(std::span<const std::uint8_t> payload) {
-  if (payload.size() != 8U) {
-    return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "DERP ping must be 8 bytes"));
-  }
-  std::array<std::uint8_t, 8> out{};
-  std::copy(payload.begin(), payload.end(), out.begin());
-  return out;
-}
-
 } // namespace tailpeer

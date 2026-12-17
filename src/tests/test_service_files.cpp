@@ -8,12 +8,14 @@
 #include <string>
 #include <vector>
 
+#include <fcntl.h>
 #include <unistd.h>
 
-#include <dojio/ring_engine.hpp>
+#include <dojio/fiber.hpp>
 #include <tailpeer/client.hpp>
 #include <tailpeer/server.hpp>
 #include <tailpeer/services/files.hpp>
+#include <tailpeer/services/send_recv.hpp>
 
 #include "test_relay_fixture.hpp"
 
@@ -63,206 +65,261 @@ const services::RemoteFileEntry* find_entry(std::span<const services::RemoteFile
   return nullptr;
 }
 
-struct FilesRun {
-  bool done = false;
-  bool timed_out = false;
-  Result<Addr> server_addr = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
-  Result<PmrVector<services::RemoteFileEntry>> entries =
-      tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
-  Result<services::CopyStats> download = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
-  Result<services::CopyStats> upload = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
-
-  void finish(dojio::RingEngine& ring) {
-    done = true;
-    ring.request_stop();
-  }
-};
-
-void run_engine(dojio::RingEngine& engine, FilesRun* run) {
-  engine.submit(dojio::Timer{std::chrono::seconds(20)},
-                [run](dojio::RingEngine& ring, dojio::Result<dojio::TimeoutResult>) {
-                  if (!run->done) {
-                    run->timed_out = true;
-                    run->finish(ring);
-                  }
-                });
-  engine.process(dojio::RingEngine::ProcessMode::Forever);
-}
-
 } // namespace
 
 TEST_CASE("file service lists and downloads files over the tunnel") {
-  auto engine_result = dojio::RingEngine::create();
-  REQUIRE(engine_result.has_value());
-  auto engine = std::move(*engine_result);
-
   const auto root = make_temp_dir("ro");
   const auto big_contents = make_binary(200U * 1024U);
   write_file(root / "hello.txt", "hello tailpeer");
   write_file(root / "big.bin", big_contents);
-
-  auto relay = test_support::TestRelay::create(*engine);
-  REQUIRE(relay != nullptr);
-  ServerOptions server_options;
-  server_options.region = relay->region();
-  auto server_result = Server::create(*engine, server_options);
-  REQUIRE(server_result.has_value());
-  auto server = std::move(*server_result);
-
-  services::FileServiceConfig config;
-  config.directory = root.string();
-  config.mode = services::FileServeMode::ReadOnly;
-  REQUIRE(services::attach_file_service(*engine, *server, config).has_value());
-
-  auto run = std::make_shared<FilesRun>();
   const auto download_path = root / "downloaded.bin";
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      auto relay = test_support::TestRelay::create(sw);
+      REQUIRE(relay != nullptr);
+      ServerOptions server_options;
+      server_options.region = relay->region();
+      auto server_result = Server::start(sw, server_options);
+      REQUIRE(server_result.has_value());
+      Server server = std::move(*server_result);
+      services::FileServiceConfig config;
+      config.directory = root.string();
+      config.mode = services::FileServeMode::ReadOnly;
+      REQUIRE(services::attach_file_service(sw, server, config).has_value());
 
-  server->start([run = run.get(), download_path](dojio::RingEngine& ring, Result<Addr> addr) {
-    run->server_addr = addr;
-    if (!addr) {
-      run->finish(ring);
-      return;
-    }
-    services::LsOptions ls_options;
-    ls_options.client.server = *addr;
-    ls_options.remote_path = ".";
-    services::list_files(ring, ls_options,
-                         [run, addr = *addr, download_path](dojio::RingEngine& list_ring,
-                                                            Result<PmrVector<services::RemoteFileEntry>> entries) {
-                           run->entries = entries;
-                           if (!entries) {
-                             run->finish(list_ring);
-                             return;
-                           }
-                           services::CpOptions copy_options;
-                           copy_options.client.server = addr;
-                           copy_options.direction = services::CopyDirection::Download;
-                           copy_options.sources.push_back("big.bin");
-                           copy_options.target = download_path.string();
-                           services::copy_files(list_ring, copy_options,
-                                                [run](dojio::RingEngine& copy_ring, Result<services::CopyStats> stats) {
-                                                  run->download = stats;
-                                                  run->finish(copy_ring);
-                                                });
-                         });
+      ClientOptions client_options;
+      client_options.server = server.tailcat_addr();
+      auto client_result = Client::connect(sw, client_options);
+      REQUIRE(client_result.has_value());
+      Client client = std::move(*client_result);
+
+      services::LsOptions ls_options;
+      ls_options.remote_path = ".";
+      auto entries = services::list_files(client, ls_options);
+      REQUIRE(entries.has_value());
+      const auto* hello = find_entry(*entries, "hello.txt");
+      REQUIRE(hello != nullptr);
+      CHECK(hello->size == 14U);
+      CHECK_FALSE(hello->is_dir);
+      const auto* big = find_entry(*entries, "big.bin");
+      REQUIRE(big != nullptr);
+      CHECK(big->size == big_contents.size());
+
+      services::CpOptions copy_options;
+      copy_options.direction = services::CopyDirection::Download;
+      copy_options.sources.push_back("big.bin");
+      copy_options.target = download_path.string();
+      auto stats = services::copy_files(client, copy_options);
+      REQUIRE(stats.has_value());
+      CHECK(stats->bytes_copied == big_contents.size());
+      CHECK(read_file(download_path) == big_contents);
+      client.close();
+      server.close();
+      sw.cancel();
+    });
   });
-
-  run_engine(*engine, run.get());
-
-  CHECK_FALSE(run->timed_out);
-  CHECK(run->done);
-  REQUIRE(run->server_addr.has_value());
-  REQUIRE(run->entries.has_value());
-  const auto* hello = find_entry(*run->entries, "hello.txt");
-  REQUIRE(hello != nullptr);
-  CHECK(hello->size == 14U);
-  CHECK_FALSE(hello->is_dir);
-  const auto* big = find_entry(*run->entries, "big.bin");
-  REQUIRE(big != nullptr);
-  CHECK(big->size == big_contents.size());
-
-  REQUIRE(run->download.has_value());
-  CHECK(run->download->bytes_copied == big_contents.size());
-  CHECK(read_file(download_path) == big_contents);
+  REQUIRE(run.has_value());
 }
 
 TEST_CASE("file service is read-only by default and rejects uploads") {
-  auto engine_result = dojio::RingEngine::create();
-  REQUIRE(engine_result.has_value());
-  auto engine = std::move(*engine_result);
-
   const auto root = make_temp_dir("write_rejected");
   write_file(root / "existing.txt", "existing");
   const auto source_dir = make_temp_dir("write_rejected_src");
-
-  auto relay = test_support::TestRelay::create(*engine);
-  REQUIRE(relay != nullptr);
-  ServerOptions server_options;
-  server_options.region = relay->region();
-  auto server_result = Server::create(*engine, server_options);
-  REQUIRE(server_result.has_value());
-  auto server = std::move(*server_result);
-
-  services::FileServiceConfig config;
-  config.directory = root.string();
-  config.mode = services::FileServeMode::ReadOnly;
-  REQUIRE(services::attach_file_service(*engine, *server, config).has_value());
-
-  auto run = std::make_shared<FilesRun>();
   const auto source_path = source_dir / "source.txt";
   write_file(source_path, "should not be uploaded");
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      auto relay = test_support::TestRelay::create(sw);
+      REQUIRE(relay != nullptr);
+      ServerOptions server_options;
+      server_options.region = relay->region();
+      auto server_result = Server::start(sw, server_options);
+      REQUIRE(server_result.has_value());
+      Server server = std::move(*server_result);
+      services::FileServiceConfig config;
+      config.directory = root.string();
+      config.mode = services::FileServeMode::ReadOnly;
+      REQUIRE(services::attach_file_service(sw, server, config).has_value());
 
-  server->start([run = run.get(), source_path](dojio::RingEngine& ring, Result<Addr> addr) {
-    run->server_addr = addr;
-    if (!addr) {
-      run->finish(ring);
-      return;
-    }
-    services::CpOptions copy_options;
-    copy_options.client.server = *addr;
-    copy_options.direction = services::CopyDirection::Upload;
-    copy_options.sources.push_back(source_path.string());
-    copy_options.target = "uploaded_by_ro.bin";
-    services::copy_files(ring, copy_options, [run](dojio::RingEngine& copy_ring, Result<services::CopyStats> stats) {
-      run->upload = stats;
-      run->finish(copy_ring);
+      ClientOptions client_options;
+      client_options.server = server.tailcat_addr();
+      auto client_result = Client::connect(sw, client_options);
+      REQUIRE(client_result.has_value());
+      Client client = std::move(*client_result);
+
+      services::CpOptions copy_options;
+      copy_options.direction = services::CopyDirection::Upload;
+      copy_options.sources.push_back(source_path.string());
+      copy_options.target = "uploaded_by_ro.bin";
+      auto stats = services::copy_files(client, copy_options);
+      CHECK_FALSE(stats.has_value());
+      CHECK_FALSE(std::filesystem::exists(root / "uploaded_by_ro.bin"));
+      client.close();
+      server.close();
+      sw.cancel();
     });
   });
-
-  run_engine(*engine, run.get());
-
-  CHECK_FALSE(run->timed_out);
-  CHECK(run->done);
-  CHECK_FALSE(run->upload.has_value());
-  CHECK_FALSE(std::filesystem::exists(root / "uploaded_by_ro.bin"));
+  REQUIRE(run.has_value());
 }
 
 TEST_CASE("file service uploads files when served read-write") {
-  auto engine_result = dojio::RingEngine::create();
-  REQUIRE(engine_result.has_value());
-  auto engine = std::move(*engine_result);
-
   const auto root = make_temp_dir("rw");
   const auto contents = make_binary(180U * 1024U);
   const auto source_path = root / "source.bin";
   write_file(source_path, contents);
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      auto relay = test_support::TestRelay::create(sw);
+      REQUIRE(relay != nullptr);
+      ServerOptions server_options;
+      server_options.region = relay->region();
+      auto server_result = Server::start(sw, server_options);
+      REQUIRE(server_result.has_value());
+      Server server = std::move(*server_result);
+      services::FileServiceConfig config;
+      config.directory = root.string();
+      config.mode = services::FileServeMode::ReadWrite;
+      REQUIRE(services::attach_file_service(sw, server, config).has_value());
 
-  auto relay = test_support::TestRelay::create(*engine);
-  REQUIRE(relay != nullptr);
-  ServerOptions server_options;
-  server_options.region = relay->region();
-  auto server_result = Server::create(*engine, server_options);
-  REQUIRE(server_result.has_value());
-  auto server = std::move(*server_result);
+      ClientOptions client_options;
+      client_options.server = server.tailcat_addr();
+      auto client_result = Client::connect(sw, client_options);
+      REQUIRE(client_result.has_value());
+      Client client = std::move(*client_result);
 
-  services::FileServiceConfig config;
-  config.directory = root.string();
-  config.mode = services::FileServeMode::ReadWrite;
-  REQUIRE(services::attach_file_service(*engine, *server, config).has_value());
-
-  auto run = std::make_shared<FilesRun>();
-  server->start([run = run.get(), source_path](dojio::RingEngine& ring, Result<Addr> addr) {
-    run->server_addr = addr;
-    if (!addr) {
-      run->finish(ring);
-      return;
-    }
-    services::CpOptions copy_options;
-    copy_options.client.server = *addr;
-    copy_options.direction = services::CopyDirection::Upload;
-    copy_options.sources.push_back(source_path.string());
-    copy_options.target = "uploaded.bin";
-    services::copy_files(ring, copy_options, [run](dojio::RingEngine& copy_ring, Result<services::CopyStats> stats) {
-      run->upload = stats;
-      run->finish(copy_ring);
+      services::CpOptions copy_options;
+      copy_options.direction = services::CopyDirection::Upload;
+      copy_options.sources.push_back(source_path.string());
+      copy_options.target = "uploaded.bin";
+      auto stats = services::copy_files(client, copy_options);
+      REQUIRE(stats.has_value());
+      CHECK(stats->bytes_copied == contents.size());
+      CHECK(read_file(root / "uploaded.bin") == contents);
+      client.close();
+      server.close();
+      sw.cancel();
     });
   });
+  REQUIRE(run.has_value());
+}
 
-  run_engine(*engine, run.get());
+TEST_CASE("file service refuses path traversal outside the served root") {
+  const auto parent = make_temp_dir("escape_parent");
+  const auto root = parent / "root";
+  std::filesystem::create_directories(root);
+  write_file(root / "inside.txt", "inside");
+  write_file(parent / "secret.txt", "top secret");
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      auto relay = test_support::TestRelay::create(sw);
+      REQUIRE(relay != nullptr);
+      ServerOptions server_options;
+      server_options.region = relay->region();
+      auto server_result = Server::start(sw, server_options);
+      REQUIRE(server_result.has_value());
+      Server server = std::move(*server_result);
+      services::FileServiceConfig config;
+      config.directory = root.string();
+      config.mode = services::FileServeMode::ReadWrite;
+      REQUIRE(services::attach_file_service(sw, server, config).has_value());
+      ClientOptions client_options;
+      client_options.server = server.tailcat_addr();
+      auto client_result = Client::connect(sw, client_options);
+      REQUIRE(client_result.has_value());
+      Client client = std::move(*client_result);
 
-  CHECK_FALSE(run->timed_out);
-  CHECK(run->done);
-  REQUIRE(run->upload.has_value());
-  CHECK(run->upload->bytes_copied == contents.size());
-  CHECK(read_file(root / "uploaded.bin") == contents);
+      services::LsOptions ls;
+      ls.remote_path = "..";
+      auto entries = services::list_files(client, ls);
+      REQUIRE(entries.has_value());
+      CHECK(find_entry(*entries, "secret.txt") == nullptr);
+      CHECK(find_entry(*entries, "inside.txt") != nullptr);
+
+      services::CpOptions download;
+      download.direction = services::CopyDirection::Download;
+      download.sources.push_back("../secret.txt");
+      download.target = (root / "stolen.txt").string();
+      CHECK_FALSE(services::copy_files(client, download).has_value());
+      CHECK_FALSE(std::filesystem::exists(root / "stolen.txt"));
+      CHECK_FALSE(std::filesystem::exists(root / "secret.txt"));
+
+      services::CpOptions upload;
+      upload.direction = services::CopyDirection::Upload;
+      upload.sources.push_back((root / "inside.txt").string());
+      upload.target = "../escape.txt";
+      CHECK_FALSE(services::copy_files(client, upload).has_value());
+      CHECK_FALSE(std::filesystem::exists(parent / "escape.txt"));
+
+      client.close();
+      server.close();
+      sw.cancel();
+    });
+  });
+  REQUIRE(run.has_value());
+}
+
+TEST_CASE("send_stream and recv_stream pipe bytes over the tunnel") {
+  const auto dir = make_temp_dir("send_recv");
+  const auto input_path = dir / "input.bin";
+  const auto output_path = dir / "output.bin";
+  const auto payload = make_binary(96U * 1024U);
+  write_file(input_path, payload);
+  const std::int32_t in_fd = ::open(input_path.c_str(), O_RDONLY);
+  const std::int32_t out_fd = ::open(output_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  REQUIRE(in_fd >= 0);
+  REQUIRE(out_fd >= 0);
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
+    auto relay = std::shared_ptr<tailpeer::test_support::TestRelay>{};
+    auto server = std::shared_ptr<Server>{};
+    auto client = std::shared_ptr<Client>{};
+    bool recv_done = false;
+    bool send_done = false;
+    Result<services::TransferStats> recv_result = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
+    Result<services::TransferStats> send_result = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      relay = tailpeer::test_support::TestRelay::create(sw);
+      REQUIRE(relay != nullptr);
+      ServerOptions server_options;
+      server_options.region = relay->region();
+      auto server_started = Server::start(sw, server_options);
+      REQUIRE(server_started.has_value());
+      server = std::make_shared<Server>(std::move(*server_started));
+      ClientOptions client_options;
+      client_options.server = server->tailcat_addr();
+      auto client_started = Client::connect(sw, client_options);
+      REQUIRE(client_started.has_value());
+      client = std::make_shared<Client>(std::move(*client_started));
+
+      sw.fork([&] {
+        services::RecvOptions options;
+        options.output_fd = dojio::FileDescriptor{out_fd};
+        recv_result = services::recv_stream(*server, options);
+        recv_done = true;
+      });
+      sw.fork([&] {
+        static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{30}));
+        services::SendOptions options;
+        options.input_fd = dojio::FileDescriptor{in_fd};
+        send_result = services::send_stream(*client, options);
+        send_done = true;
+      });
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+      while ((!recv_done || !send_done) && std::chrono::steady_clock::now() < deadline) {
+        static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
+      }
+      REQUIRE(recv_done);
+      REQUIRE(send_done);
+      REQUIRE(recv_result.has_value());
+      REQUIRE(send_result.has_value());
+      CHECK(send_result->bytes == payload.size());
+      CHECK(recv_result->bytes == payload.size());
+      client->close();
+      server->close();
+      sw.cancel();
+    });
+  });
+  ::close(in_fd);
+  ::close(out_fd);
+  REQUIRE(run.has_value());
+  CHECK(read_file(output_path) == payload);
 }
