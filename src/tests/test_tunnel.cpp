@@ -315,7 +315,9 @@ void run_transfer_test(LossyLink::Config config_a, LossyLink::Config config_b, b
           link_b->pump();
           session_a->tick();
           session_b->tick();
-          static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{2}));
+          if (!dojio::effio::sleep(std::chrono::milliseconds{2})) {
+            break;
+          }
         }
         sw_ptr->cancel();
       });
@@ -349,18 +351,24 @@ void run_transfer_test(LossyLink::Config config_a, LossyLink::Config config_b, b
             break;
           }
           offset += count;
-          static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{1}));
+          if (!dojio::effio::sleep(std::chrono::milliseconds{1})) {
+            break;
+          }
         }
         static_cast<void>(stream.close_write());
         while (!reader_done) {
-          static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{2}));
+          if (!dojio::effio::sleep(std::chrono::milliseconds{2})) {
+            break;
+          }
         }
         writer_done = true;
       });
       sw.fork([&, sw_ptr] {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{25};
         while (!reader_done && std::chrono::steady_clock::now() < deadline) {
-          static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
+          if (!dojio::effio::sleep(std::chrono::milliseconds{5})) {
+            break;
+          }
         }
         completed = reader_done;
         ok = received == expected;
@@ -425,7 +433,7 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
     link_b->set_peer(peer_a);
     auto server = std::make_shared<detail::TunnelSession>(*link_b, key_b.public_key(), key_a.public_key(), psk);
     auto server_listener = std::make_shared<detail::TunnelListener>(1234);
-    server->register_listener(1234, server_listener);
+    server->register_tcp_listener(1234, server_listener);
     *server_holder = server;
     auto drain_server = [&] {
       auto accepted = server_listener->accept_tcp();
@@ -457,7 +465,9 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
       std::memcpy(bytes1.data(), one.data(), one.size());
       REQUIRE(stream1->write(bytes1).has_value());
       while (received.size() < 3U) {
-        static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
+        if (!dojio::effio::sleep(std::chrono::milliseconds{5})) {
+          break;
+        }
       }
       client1->close();
       auto client2_link = std::make_shared<DirectLink>();
@@ -472,7 +482,9 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
       std::memcpy(bytes2.data(), two.data(), two.size());
       REQUIRE(stream2->write(bytes2).has_value());
       while (received.size() < 6U) {
-        static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
+        if (!dojio::effio::sleep(std::chrono::milliseconds{5})) {
+          break;
+        }
       }
       client2->close();
       server->close();
@@ -496,7 +508,7 @@ TEST_CASE("a forged tunnel epoch cannot reset replay protection") {
     link_b->set_peer(peer_a);
     auto server = std::make_shared<detail::TunnelSession>(*link_b, key_b.public_key(), key_a.public_key(), psk);
     auto server_listener = std::make_shared<detail::TunnelListener>(1234);
-    server->register_listener(1234, server_listener);
+    server->register_udp_listener(1234, server_listener);
     *server_holder = server;
 
     auto link_a = std::make_shared<DirectLink>();
@@ -752,4 +764,247 @@ TEST_CASE("client reconnects to the relay after a transient relay drop") {
   });
   REQUIRE(run.has_value());
   CHECK(second_ping_ok);
+}
+
+TEST_CASE("TunnelSession rejects reflected packets without resetting active streams") {
+  bool stream_survived = false;
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 512}}, [&] {
+    const auto key_a = NodePrivate::generate();
+    const auto key_b = NodePrivate::generate();
+    const auto psk = PresharedKey::generate();
+
+    auto link_a = std::make_shared<DirectLink>();
+    auto link_b = std::make_shared<DirectLink>();
+    auto capture_a = std::make_shared<std::vector<std::vector<std::uint8_t>>>();
+    link_a->set_capture(capture_a);
+    auto peer_a = std::make_shared<std::weak_ptr<detail::TunnelSession>>();
+    auto peer_b = std::make_shared<std::weak_ptr<detail::TunnelSession>>();
+    link_a->set_peer(peer_b);
+    link_b->set_peer(peer_a);
+
+    auto session_a = std::make_shared<detail::TunnelSession>(*link_a, key_a.public_key(), key_b.public_key(), psk);
+    auto session_b = std::make_shared<detail::TunnelSession>(*link_b, key_b.public_key(), key_a.public_key(), psk);
+    *peer_a = session_a;
+    *peer_b = session_b;
+
+    auto listener = std::make_shared<detail::TunnelListener>(1234);
+    session_b->register_tcp_listener(1234, listener);
+
+    auto stream_a = session_a->open_tcp(1234);
+    REQUIRE(stream_a.has_value());
+    auto stream_b = listener->accept_tcp();
+    REQUIRE(stream_b.has_value());
+    REQUIRE(!capture_a->empty());
+
+    // Reflect Peer A's own encrypted OpenTcp packet straight back to Peer A.
+    // Because session keys bind (sender, receiver), Peer A must drop it and keep
+    // its active stream and Peer B's epoch intact.
+    const auto reflected = capture_a->front();
+    session_a->handle_payload(PmrVector<std::uint8_t>(reflected.begin(), reflected.end()));
+    CHECK(session_a->active_streams() == 1U);
+
+    const std::array<std::byte, 4> msg = {std::byte{'o'}, std::byte{'k'}, std::byte{'!'}, std::byte{'\n'}};
+    REQUIRE(stream_b->write(msg).has_value());
+    std::array<std::byte, 8> buf{};
+    auto n = stream_a->read(buf);
+    REQUIRE(n.has_value());
+    stream_survived = (*n == msg.size());
+
+    session_a->close();
+    session_b->close();
+  });
+  REQUIRE(run.has_value());
+  CHECK(stream_survived);
+}
+
+TEST_CASE("TunnelStream ignores 0-byte DataSeq and handles overlapping out-of-order segments") {
+  bool ok = false;
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 512}}, [&] {
+    const auto key_a = NodePrivate::generate();
+    const auto key_b = NodePrivate::generate();
+    const auto psk = PresharedKey::generate();
+
+    auto link_a = std::make_shared<DirectLink>();
+    auto link_b = std::make_shared<DirectLink>();
+    auto peer_a = std::make_shared<std::weak_ptr<detail::TunnelSession>>();
+    auto peer_b = std::make_shared<std::weak_ptr<detail::TunnelSession>>();
+    link_a->set_peer(peer_b);
+    link_b->set_peer(peer_a);
+
+    auto session_a = std::make_shared<detail::TunnelSession>(*link_a, key_a.public_key(), key_b.public_key(), psk);
+    auto session_b = std::make_shared<detail::TunnelSession>(*link_b, key_b.public_key(), key_a.public_key(), psk);
+    *peer_a = session_a;
+    *peer_b = session_b;
+
+    auto listener = std::make_shared<detail::TunnelListener>(2000);
+    session_b->register_tcp_listener(2000, listener);
+    auto client_stream = session_a->open_tcp(2000);
+    REQUIRE(client_stream.has_value());
+    auto server_stream = listener->accept_tcp();
+    REQUIRE(server_stream.has_value());
+
+    // Inject a 0-byte DataSeq frame directly via send_frame; must not trigger EOF.
+    const std::uint32_t stream_id = (key_a.public_key() < key_b.public_key() ? 0x80000000U : 0U) | 1U;
+    detail::TunnelFrame empty_data;
+    empty_data.type = detail::TunnelFrameType::DataSeq;
+    empty_data.id = stream_id;
+    empty_data.payload = {0, 0, 0, 0, 0, 0, 0, 0}; // seq = 0, len = 0
+    session_a->send_frame(empty_data);
+
+    // Send overlapping out-of-order segments: seq=5..10 ("world") then seq=0..7 ("hellowo").
+    detail::TunnelFrame ooo;
+    ooo.type = detail::TunnelFrameType::DataSeq;
+    ooo.id = stream_id;
+    ooo.payload = {0, 0, 0, 0, 0, 0, 0, 5, 'w', 'o', 'r', 'l', 'd'};
+    session_a->send_frame(ooo);
+
+    detail::TunnelFrame first;
+    first.type = detail::TunnelFrameType::DataSeq;
+    first.id = stream_id;
+    first.payload = {0, 0, 0, 0, 0, 0, 0, 0, 'h', 'e', 'l', 'l', 'o', 'w', 'o'};
+    session_a->send_frame(first);
+
+    std::string received;
+    std::array<std::byte, 16> buf{};
+    while (received.size() < 10U) {
+      auto n = server_stream->read(buf);
+      REQUIRE(n.has_value());
+      REQUIRE(*n > 0U);
+      received.append(reinterpret_cast<const char*>(buf.data()), static_cast<std::size_t>(*n));
+    }
+    ok = (received == "helloworld");
+
+    session_a->close();
+    session_b->close();
+  });
+  REQUIRE(run.has_value());
+  CHECK(ok);
+}
+
+TEST_CASE("Client rejects insecure non-loopback address and zero PSK by default, and exits cleanly on Switch cancel") {
+  bool rejected_insecure = false;
+  bool rejected_zero_psk = false;
+  bool switch_cancel_exited = false;
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
+    // 1. Reject non-loopback insecure_for_tests relay embedded in tc address.
+    {
+      const auto srv = NodePrivate::generate();
+      ConnInfo info;
+      info.server_public = srv.public_key();
+      info.server_disco_public = srv.disco_public_key();
+      info.preshared_key = PresharedKey::generate();
+      DerpRegion reg;
+      reg.region_id = 1;
+      DerpNode node;
+      node.host_name = "198.51.100.10";
+      node.ipv4 = "198.51.100.10";
+      node.derp_port = 443;
+      node.insecure_for_tests = true;
+      reg.nodes.push_back(node);
+      info.region.push_back(reg);
+
+      dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+        ClientOptions opts;
+        opts.server = Addr{info.to_addr()};
+        auto res = Client::connect(sw, opts);
+        rejected_insecure = !res.has_value();
+      });
+    }
+    // 2. Reject zero PSK unless allow_unencrypted is explicitly opted in.
+    {
+      const auto srv = NodePrivate::generate();
+      ConnInfo info;
+      info.server_public = srv.public_key();
+      info.server_disco_public = srv.disco_public_key();
+      info.region_id = 1;
+      dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+        ClientOptions opts;
+        opts.server = Addr{info.to_addr()};
+        auto res = Client::connect(sw, opts);
+        rejected_zero_psk = !res.has_value();
+      });
+    }
+    // 3. Cancelling parent Switch without calling client.close() / server.close()
+    //    must terminate all background fibers cleanly without busy-spinning.
+    {
+      dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+        auto relay = test_support::TestRelay::create(sw);
+        REQUIRE(relay != nullptr);
+        ServerOptions server_options;
+        server_options.region = relay->region();
+        auto server_result = Server::start(sw, server_options);
+        REQUIRE(server_result.has_value());
+        Server server = std::move(*server_result);
+        // Also verify TCP and UDP listeners on the same port coexist independently.
+        auto tcp_l = server.listen_tcp(4444);
+        auto udp_l = server.listen_udp(4444);
+        REQUIRE(tcp_l.has_value());
+        REQUIRE(udp_l.has_value());
+
+        ClientOptions client_options;
+        client_options.server = server.tailcat_addr();
+        auto client_result = Client::connect(sw, client_options);
+        REQUIRE(client_result.has_value());
+        Client client = std::move(*client_result);
+        REQUIRE(client.ping().has_value());
+
+        // Cancel switch FIRST before destructors/close(); fibers must exit cleanly.
+        sw.cancel();
+        switch_cancel_exited = true;
+      });
+    }
+  });
+  REQUIRE(run.has_value());
+  CHECK(rejected_insecure);
+  CHECK(rejected_zero_psk);
+  CHECK(switch_cancel_exited);
+}
+
+TEST_CASE("Server allow_client blocks unlisted clients and permits allowed clients") {
+  bool denied_blocked = false;
+  bool allowed_ok = false;
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      auto relay = test_support::TestRelay::create(sw);
+      REQUIRE(relay != nullptr);
+      ServerOptions server_options;
+      server_options.region = relay->region();
+      auto server_result = Server::start(sw, server_options);
+      REQUIRE(server_result.has_value());
+      Server server = std::move(*server_result);
+
+      const auto allowed_key = NodePrivate::generate();
+      const auto denied_key = NodePrivate::generate();
+      server.allow_client(allowed_key.public_key(), true);
+
+      ClientOptions denied_opts;
+      denied_opts.server = server.tailcat_addr();
+      denied_opts.key = denied_key;
+      dojio::effio::Switch::run([&](dojio::effio::Switch& child_sw) {
+        dojio::effio::Switch* child_ptr = &child_sw;
+        child_sw.fork([child_ptr] {
+          if (dojio::effio::sleep(std::chrono::milliseconds{300})) {
+            child_ptr->cancel();
+          }
+        });
+        auto denied_client = Client::connect(child_sw, denied_opts);
+        denied_blocked = !denied_client.has_value();
+        child_sw.cancel();
+      });
+
+      ClientOptions allowed_opts;
+      allowed_opts.server = server.tailcat_addr();
+      allowed_opts.key = allowed_key;
+      auto allowed_client = Client::connect(sw, allowed_opts);
+      REQUIRE(allowed_client.has_value());
+      allowed_ok = allowed_client->ping(std::chrono::seconds{2}).has_value();
+      allowed_client->close();
+
+      server.close();
+      sw.cancel();
+    });
+  });
+  REQUIRE(run.has_value());
+  CHECK(denied_blocked);
+  CHECK(allowed_ok);
 }

@@ -9,10 +9,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <memory_resource>
 #include <span>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/socket.hpp>
 
 #include <tailpeer/error.hpp>
@@ -27,11 +27,15 @@ class UdpFlowState;
 class ListenerState;
 } // namespace detail
 
-/// Handle to an active userspace TCP connection over the tunnel.
+/// Move-only handle to an active userspace TCP connection over the tunnel.
 class TcpStream {
 public:
-  TcpStream() = default;
-  explicit TcpStream(std::shared_ptr<detail::StreamState> state) : state_(std::move(state)) {}
+  TcpStream() noexcept = default;
+  explicit TcpStream(dojio::SharedValue<detail::StreamState> state) noexcept : state_(std::move(state)) {}
+  TcpStream(TcpStream&&) noexcept = default;
+  TcpStream& operator=(TcpStream&&) noexcept = default;
+  TcpStream(const TcpStream&) = delete;
+  TcpStream& operator=(const TcpStream&) = delete;
 
   /// Reads up to buffer.size() bytes, suspending the calling fiber until data
   /// is available, EOF is reached, or the stream fails. Returns the byte count
@@ -39,7 +43,7 @@ public:
   [[nodiscard]] Result<std::uint64_t> read(std::span<std::byte> buffer);
 
   /// Reads up to max_bytes into a new PmrVector; an empty result means EOF.
-  [[nodiscard]] Result<PmrVector<std::byte>> read_some(std::size_t max_bytes,
+  [[nodiscard]] Result<PmrVector<std::byte>> read_some(std::uint64_t max_bytes,
                                                        std::pmr::memory_resource* resource = default_resource());
 
   /// Writes all bytes, suspending the calling fiber for flow control / I/O.
@@ -57,21 +61,25 @@ public:
   [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(state_); }
 
 private:
-  std::shared_ptr<detail::StreamState> state_;
+  dojio::SharedValue<detail::StreamState> state_;
 };
 
-/// Handle to a connected userspace UDP flow over the tunnel.
+/// Move-only handle to a connected userspace UDP flow over the tunnel.
 class UdpFlow {
 public:
-  UdpFlow() = default;
-  explicit UdpFlow(std::shared_ptr<detail::UdpFlowState> state) : state_(std::move(state)) {}
+  UdpFlow() noexcept = default;
+  explicit UdpFlow(dojio::SharedValue<detail::UdpFlowState> state) noexcept : state_(std::move(state)) {}
+  UdpFlow(UdpFlow&&) noexcept = default;
+  UdpFlow& operator=(UdpFlow&&) noexcept = default;
+  UdpFlow(const UdpFlow&) = delete;
+  UdpFlow& operator=(const UdpFlow&) = delete;
 
   /// Receives one datagram (truncated to buffer.size()) into buffer; returns
   /// its size. Suspends until a datagram arrives or the flow fails.
   [[nodiscard]] Result<std::uint64_t> receive(std::span<std::byte> buffer);
 
   /// Convenience owning datagram receive.
-  [[nodiscard]] Result<PmrVector<std::byte>> receive_some(std::size_t max_bytes,
+  [[nodiscard]] Result<PmrVector<std::byte>> receive_some(std::uint64_t max_bytes,
                                                           std::pmr::memory_resource* resource = default_resource());
 
   /// Sends one datagram; rejects payloads over the tunnel MTU.
@@ -85,16 +93,18 @@ public:
   [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(state_); }
 
 private:
-  std::shared_ptr<detail::UdpFlowState> state_;
+  dojio::SharedValue<detail::UdpFlowState> state_;
 };
 
-/// Listener for incoming tunnel TCP streams or UDP flows on one port. Multiple
-/// fibers may call accept concurrently; each accepted handle is delivered to
-/// exactly one caller.
+/// Move-only listener for incoming tunnel TCP streams or UDP flows on one port.
 class Listener {
 public:
-  Listener() = default;
-  explicit Listener(std::shared_ptr<detail::ListenerState> state) : state_(std::move(state)) {}
+  Listener() noexcept = default;
+  explicit Listener(dojio::SharedValue<detail::ListenerState> state) noexcept : state_(std::move(state)) {}
+  Listener(Listener&&) noexcept = default;
+  Listener& operator=(Listener&&) noexcept = default;
+  Listener(const Listener&) = delete;
+  Listener& operator=(const Listener&) = delete;
 
   /// Suspends until a remote peer opens a TCP stream to this listener's port.
   [[nodiscard]] Result<TcpStream> accept_tcp();
@@ -107,7 +117,7 @@ public:
   [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(state_); }
 
 private:
-  std::shared_ptr<detail::ListenerState> state_;
+  dojio::SharedValue<detail::ListenerState> state_;
 };
 
 namespace detail {

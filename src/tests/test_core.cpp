@@ -7,10 +7,14 @@
 
 #include <tailpeer/addr.hpp>
 #include <tailpeer/derp_frame.hpp>
+#include <tailpeer/derp_map.hpp>
 #include <tailpeer/key.hpp>
+#include <tailpeer/key_set.hpp>
 #include <tailpeer/meow.hpp>
 #include <tailpeer/version.hpp>
 
+#include "base64url.hpp"
+#include "cbor_codec.hpp"
 #include "tunnel.hpp"
 
 using namespace tailpeer;
@@ -124,4 +128,70 @@ TEST_CASE("ConnInfo round-trips through a tc address") {
   REQUIRE(parsed->region.size() == 1);
   REQUIRE(parsed->region[0].nodes.size() == 1);
   CHECK(parsed->region[0].nodes[0].derp_port == 4242);
+}
+
+TEST_CASE("KeySet parses empty, none, and comma-separated node keys") {
+  const auto empty = KeySet::parse("");
+  REQUIRE(empty.has_value());
+  CHECK(empty->empty());
+
+  const auto none = KeySet::parse("none");
+  REQUIRE(none.has_value());
+  CHECK(none->empty());
+
+  const auto k1 = NodePrivate::generate().public_key();
+  const auto k2 = NodePrivate::generate().public_key();
+  const auto parsed = KeySet::parse(k1.to_string() + "," + k2.to_string());
+  REQUIRE(parsed.has_value());
+  CHECK(parsed->size() == 2U);
+  CHECK(parsed->contains(k1));
+  CHECK(parsed->contains(k2));
+
+  CHECK_FALSE(KeySet::parse("not-a-key").has_value());
+}
+
+TEST_CASE("CBOR and JSON parsers bound recursion depth and numeric range") {
+  // Deeply nested CBOR array inside an unknown map key must fail cleanly.
+  std::vector<std::uint8_t> deep_cbor;
+  deep_cbor.push_back(0xA1U); // map(1)
+  deep_cbor.push_back(0x61U); // text(1)
+  deep_cbor.push_back('z');
+  for (int i = 0; i < 64; i += 1) {
+    deep_cbor.push_back(0x81U); // array(1)
+  }
+  deep_cbor.push_back(0x00U);
+  const std::string deep_addr = "tc" + base64url::encode(deep_cbor);
+  CHECK_FALSE(parse_addr(deep_addr).has_value());
+
+  // Address missing mandatory "p" field must be rejected.
+  cbor::Writer empty_map;
+  empty_map.map(0U);
+  CHECK_FALSE(parse_addr("tc" + base64url::encode(empty_map.data())).has_value());
+
+  // Out-of-range DERP port in address CBOR must be rejected.
+  cbor::Writer bad_port;
+  bad_port.map(2U);
+  bad_port.text("p");
+  const auto pub = NodePrivate::generate().public_key();
+  bad_port.bytes(pub.raw());
+  bad_port.text("r");
+  bad_port.array(1U);
+  bad_port.map(1U);
+  bad_port.text("N");
+  bad_port.array(1U);
+  bad_port.map(1U);
+  bad_port.text("d");
+  bad_port.integer(70000);
+  CHECK_FALSE(parse_addr("tc" + base64url::encode(bad_port.data())).has_value());
+
+  // Deeply nested JSON must fail cleanly without stack overflow.
+  std::string deep_json(128U, '[');
+  deep_json += std::string(128U, ']');
+  CHECK_FALSE(parse_derp_map_json(deep_json).has_value());
+
+  // Huge double (1e30) in JSON integer field must not trigger float-cast-overflow UB.
+  constexpr std::string_view huge_num =
+      R"({"Regions":{"1":{"RegionID":1e30,"Nodes":[{"Name":"n","RegionID":1,"HostName":"h","DERPPort":443}]}}})";
+  const auto map = parse_derp_map_json(huge_num);
+  REQUIRE(map.has_value());
 }

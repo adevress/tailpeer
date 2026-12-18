@@ -30,18 +30,20 @@ kiwaii::http::ServerResponseBuilder make_response(const std::string& body, std::
 }
 
 Result<DerpMap> run_fetch_on_switch(dojio::effio::Switch& sw, detail::DerpMapFetchOptions options) {
-  std::optional<Result<DerpMap>> fetched;
-  sw.fork([&fetched, options]() mutable { fetched = detail::fetch_derp_map(options); });
+  auto fetched = std::make_shared<std::optional<Result<DerpMap>>>();
+  sw.fork([fetched, options]() mutable { *fetched = detail::fetch_derp_map(options); });
   // wait for the fetch fiber to complete by yielding until fetched is set
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{6};
-  while (!fetched.has_value() && std::chrono::steady_clock::now() < deadline) {
-    static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
-  }
-  if (!fetched.has_value()) {
-    return tl::unexpected(make_error(ErrorOpcode::Timeout, "DERP map fetch did not complete"));
+  while (!fetched->has_value() && std::chrono::steady_clock::now() < deadline) {
+    if (!dojio::effio::sleep(std::chrono::milliseconds{5})) {
+      return tl::unexpected(make_error(ErrorOpcode::Cancelled, "DERP map fetch cancelled"));
+    }
   }
   if (!fetched->has_value()) {
-    return tl::unexpected(fetched->error());
+    return tl::unexpected(make_error(ErrorOpcode::Timeout, "DERP map fetch did not complete"));
+  }
+  if (!(*fetched)->has_value()) {
+    return tl::unexpected((*fetched)->error());
   }
   return std::move(**fetched);
 }
@@ -61,9 +63,13 @@ TEST_CASE("DERP map fetch goes through the kiwaii HTTP client and sends Tailcat-
       const std::uint16_t port = http->port();
       auto* http_ptr = &*http;
       bool served_done = false;
-      sw.fork([http_ptr, &served_done] {
-        static_cast<void>(
-            http_ptr->serve([](const kiwaii::http::Request&) { return make_response(std::string(k_map_json)); }));
+      sw.fork([http_ptr, &served_done, &seen_mode] {
+        static_cast<void>(http_ptr->serve([&seen_mode](const kiwaii::http::Request& req) {
+          if (const auto mode = req.header("Tailcat-Mode")) {
+            seen_mode = std::string(*mode);
+          }
+          return make_response(std::string(k_map_json));
+        }));
         served_done = true;
       });
       detail::DerpMapFetchOptions options;
@@ -71,6 +77,7 @@ TEST_CASE("DERP map fetch goes through the kiwaii HTTP client and sends Tailcat-
       options.for_server = true;
       auto fetched = run_fetch_on_switch(sw, options);
       REQUIRE(fetched.has_value());
+      CHECK(seen_mode == "server");
       const auto* region = fetched->region(42);
       REQUIRE(region != nullptr);
       REQUIRE(region->nodes.size() == 1U);

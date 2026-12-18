@@ -19,13 +19,20 @@
 
 int main() {
   int exit_code = 0;
-  std::shared_ptr<tailpeer::Server> keep_server;
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      std::shared_ptr<tailpeer::Server> keep_server;
+      auto shutdown = [&]() {
+        if (keep_server) {
+          keep_server->close();
+        }
+        sw.cancel();
+      };
       auto relay = tailpeer::test_support::TestRelay::create(sw, false);
       if (!relay) {
         fmt::print(stderr, "relay start failed\n");
         exit_code = 1;
+        shutdown();
         return;
       }
       tailpeer::ServerOptions server_options;
@@ -34,6 +41,7 @@ int main() {
       if (!server_result) {
         fmt::print(stderr, "server start failed: {}\n", server_result.error().message);
         exit_code = 1;
+        shutdown();
         return;
       }
       keep_server = std::make_shared<tailpeer::Server>(std::move(*server_result));
@@ -41,22 +49,28 @@ int main() {
       if (!listener_result) {
         fmt::print(stderr, "listen failed: {}\n", listener_result.error().message);
         exit_code = 1;
+        shutdown();
         return;
       }
       auto listener = std::make_shared<tailpeer::Listener>(std::move(*listener_result));
       fmt::print("server address: {}\n", keep_server->tailcat_addr().str());
 
-      dojio::effio::Switch* sw_ptr = &sw;
-      sw_ptr->fork([listener, sw_ptr] {
+      sw.fork([listener] {
         auto accepted = listener->accept_tcp();
         if (!accepted) {
           return;
         }
         tailpeer::TcpStream stream = std::move(*accepted);
         std::vector<std::byte> buffer(4096);
-        auto read = stream.read(buffer);
-        if (read && *read > 0) {
-          static_cast<void>(stream.write(std::span<const std::byte>(buffer.data(), static_cast<std::size_t>(*read))));
+        for (;;) {
+          auto read = stream.read(buffer);
+          if (!read || *read == 0) {
+            break;
+          }
+          if (!stream.write(std::span<const std::byte>(buffer.data(), static_cast<std::size_t>(*read)))) {
+            stream.close();
+            return;
+          }
         }
         static_cast<void>(stream.close_write());
       });
@@ -67,6 +81,7 @@ int main() {
       if (!client_result) {
         fmt::print(stderr, "client connect failed: {}\n", client_result.error().message);
         exit_code = 1;
+        shutdown();
         return;
       }
       tailpeer::Client client = std::move(*client_result);
@@ -74,6 +89,8 @@ int main() {
       if (!ping) {
         fmt::print(stderr, "ping failed: {}\n", ping.error().message);
         exit_code = 1;
+        client.close();
+        shutdown();
         return;
       }
       fmt::print("ping latency: {} us\n", std::chrono::duration_cast<std::chrono::microseconds>(ping->latency).count());
@@ -81,6 +98,8 @@ int main() {
       if (!stream_result) {
         fmt::print(stderr, "dial failed: {}\n", stream_result.error().message);
         exit_code = 1;
+        client.close();
+        shutdown();
         return;
       }
       tailpeer::TcpStream stream = std::move(*stream_result);
@@ -90,6 +109,9 @@ int main() {
       if (!stream.write(bytes)) {
         fmt::print(stderr, "write failed\n");
         exit_code = 1;
+        stream.close();
+        client.close();
+        shutdown();
         return;
       }
       static_cast<void>(stream.close_write());

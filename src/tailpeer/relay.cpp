@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/fiber.hpp>
 #include <dojio/result.hpp>
 #include <fmt/format.h>
@@ -42,6 +43,9 @@ constexpr std::uint64_t k_max_http_header = 16U * 1024U;
 // write queue is full instead of growing without bound; we do the same for data
 // packets while always queueing control frames.
 constexpr std::uint64_t k_max_outbound_queue_bytes = 4U * 1024U * 1024U;
+constexpr std::size_t k_max_relay_events = 1024U;
+constexpr std::size_t k_max_ping_echo_bytes = 64U;
+constexpr auto k_relay_connect_timeout = std::chrono::seconds{15};
 constexpr auto k_ping_interval = std::chrono::seconds{30};
 constexpr std::string_view k_derp_client_info_json = R"({"version":2,"canAckPings":true})";
 
@@ -58,8 +62,8 @@ struct IoStep {
 
 struct DerpRelayClient::Impl {
   Impl(NodePrivate key, RelayNode relay_node, std::pmr::memory_resource* res)
-      : local_key(key), node(std::move(relay_node)), resource(res), parser(res), outbound(res), events(res),
-        incoming(res) {}
+      : local_key(key), node(std::move(relay_node)), resource(res), parser(res), outbound(res),
+        events(res, k_max_relay_events), read_buffer(res), incoming(res) {}
 
   ~Impl() {
     close(TailpeerError{});
@@ -90,6 +94,7 @@ struct DerpRelayClient::Impl {
   std::uint64_t outbound_bytes = 0;
   std::uint64_t ping_counter = 0;
   bool has_incoming = false;
+  bool tls_write_aborted = false;
   bool ready = false;
   bool closed = false;
   bool awaiting_pong = false;
@@ -203,6 +208,9 @@ Result<void> DerpRelayClient::Impl::read_plaintext() {
     }
     if (status == kiwaii::tls::Session::Status::WantWrite) {
       if (auto flushed = flush_tls_output(); !flushed) {
+        // Drained TLS records could not be flushed cleanly; the TLS byte stream
+        // is no longer synchronized even if a racing write step won the race.
+        tls_write_aborted = true;
         return tl::unexpected(flushed.error());
       }
       continue;
@@ -372,7 +380,7 @@ Result<void> DerpRelayClient::Impl::read_http_upgrade_response(std::string& left
     const std::string header = buffer.substr(0U, end);
     const auto line_end = header.find("\r\n");
     const std::string status_line = line_end == std::string::npos ? header : header.substr(0U, line_end);
-    if (status_line.find(" 101 ") == std::string::npos) {
+    if (!status_line.starts_with("HTTP/1.1 101 ") && !status_line.starts_with("HTTP/1.0 101 ")) {
       return tl::unexpected(
           make_error(ErrorOpcode::DerpProtocol, fmt::format("DERP relay refused the HTTP upgrade: {}", status_line)));
     }
@@ -420,6 +428,9 @@ Result<void> DerpRelayClient::Impl::derp_handshake(std::string_view leftovers) {
         break;
       }
       case DerpFrameType::ServerInfo: {
+        if (relay_key.is_zero()) {
+          return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "DERP ServerInfo arrived before ServerKey"));
+        }
         auto info = decode_derp_server_info(local_key, relay_key, frame.payload, resource);
         if (!info) {
           return tl::unexpected(info.error());
@@ -427,6 +438,9 @@ Result<void> DerpRelayClient::Impl::derp_handshake(std::string_view leftovers) {
         return {};
       }
       case DerpFrameType::Ping: {
+        if (frame.payload.size() > k_max_ping_echo_bytes) {
+          return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "DERP Ping payload too large"));
+        }
         const PmrVector<std::uint8_t> encoded = encode_derp_frame(DerpFrameType::Pong, frame.payload, resource);
         if (auto sent = write_plain(encoded); !sent) {
           return tl::unexpected(sent.error());
@@ -554,7 +568,9 @@ Result<void> DerpRelayClient::Impl::handle_frames(std::span<const DerpFrame> fra
       awaiting_pong = false;
       break;
     case DerpFrameType::Ping: {
-      queue_encoded(encode_derp_frame(DerpFrameType::Pong, frame.payload, resource));
+      if (frame.payload.size() <= k_max_ping_echo_bytes) {
+        queue_encoded(encode_derp_frame(DerpFrameType::Pong, frame.payload, resource));
+      }
       break;
     }
     case DerpFrameType::RecvPacket: {
@@ -618,6 +634,10 @@ void DerpRelayClient::Impl::io_loop() {
     if (closed) {
       return;
     }
+    if (tls_write_aborted) {
+      fail(make_error(ErrorOpcode::TlsFailure, "DERP relay TLS output interrupted"));
+      return;
+    }
     if (step.kind == IoStep::Kind::Failed) {
       if (step.error.opcode == ErrorOpcode::Cancelled) {
         return;
@@ -655,19 +675,32 @@ void DerpRelayClient::Impl::ping_loop() {
 // ---------------------------------------------------------------------------
 
 DerpRelayClient::DerpRelayClient(NodePrivate local_key, RelayNode node, std::pmr::memory_resource* resource)
-    : impl_(std::make_shared<Impl>(local_key, std::move(node), resource)) {}
+    : impl_(dojio::SharedValue<Impl>::make_with_allocator(resource, std::move(local_key), std::move(node), resource)) {}
 
-DerpRelayClient::~DerpRelayClient() { impl_->close(TailpeerError{}); }
+DerpRelayClient::DerpRelayClient(DerpRelayClient&&) noexcept = default;
+DerpRelayClient& DerpRelayClient::operator=(DerpRelayClient&&) noexcept = default;
 
-bool DerpRelayClient::ready() const noexcept { return impl_->ready; }
+DerpRelayClient::~DerpRelayClient() {
+  if (impl_) {
+    impl_->close(TailpeerError{});
+  }
+}
 
-bool DerpRelayClient::closed() const noexcept { return impl_->closed; }
+bool DerpRelayClient::ready() const noexcept { return impl_ && impl_->ready; }
 
-NodePublic DerpRelayClient::relay_key() const noexcept { return impl_->relay_key; }
+bool DerpRelayClient::closed() const noexcept { return !impl_ || impl_->closed; }
 
-const RelayNode& DerpRelayClient::node() const noexcept { return impl_->node; }
+NodePublic DerpRelayClient::relay_key() const noexcept { return impl_ ? impl_->relay_key : NodePublic{}; }
+
+const RelayNode& DerpRelayClient::node() const noexcept {
+  static const RelayNode k_empty{};
+  return impl_ ? impl_->node : k_empty;
+}
 
 Result<void> DerpRelayClient::connect(dojio::effio::Switch& sw) {
+  if (!impl_) {
+    return tl::unexpected(make_error(ErrorOpcode::Closed, "DERP relay client is closed"));
+  }
   Impl& state = *impl_;
   if (state.closed) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "DERP relay client is closed"));
@@ -722,7 +755,16 @@ Result<void> DerpRelayClient::connect(dojio::effio::Switch& sw) {
     return state.derp_handshake(leftovers);
   };
 
-  auto setup_result = setup();
+  auto timed_setup = dojio::effio::with_timeout(k_relay_connect_timeout, setup);
+  Result<void> setup_result = [&]() -> Result<void> {
+    if (!timed_setup) {
+      if (dojio::effio::check_cancelled()) {
+        return tl::unexpected(make_error(ErrorOpcode::Cancelled, "DERP relay connect cancelled"));
+      }
+      return tl::unexpected(make_error(ErrorOpcode::Timeout, "DERP relay connect timed out"));
+    }
+    return std::move(*timed_setup);
+  }();
   if (!setup_result) {
     state.close(setup_result.error());
     state.close_fd();
@@ -737,13 +779,16 @@ Result<void> DerpRelayClient::connect(dojio::effio::Switch& sw) {
   state.queue_encoded(encode_derp_frame(DerpFrameType::NotePreferred, std::array<std::uint8_t, 1>{1U}, state.resource));
   log(LogLevel::Debug, "derp: relay session ready (relay {})", state.relay_key.to_string());
 
-  const std::shared_ptr<Impl> self = impl_;
+  const dojio::SharedValue<Impl> self = impl_;
   sw.fork([self] { self->io_loop(); });
   sw.fork([self] { self->ping_loop(); });
   return {};
 }
 
 void DerpRelayClient::send_packet(const NodePublic& dest, PmrVector<std::uint8_t> payload) {
+  if (!impl_) {
+    return;
+  }
   Impl& state = *impl_;
   if (!state.ready) {
     log(LogLevel::Debug, "derp: dropping packet to {} (relay not ready)", dest.to_string());
@@ -761,6 +806,9 @@ void DerpRelayClient::send_packet(const NodePublic& dest, PmrVector<std::uint8_t
 }
 
 void DerpRelayClient::send_frame(DerpFrameType type, PmrVector<std::uint8_t> payload) {
+  if (!impl_) {
+    return;
+  }
   Impl& state = *impl_;
   if (state.closed) {
     return;
@@ -769,6 +817,9 @@ void DerpRelayClient::send_frame(DerpFrameType type, PmrVector<std::uint8_t> pay
 }
 
 Result<RelayEvent> DerpRelayClient::next_event() {
+  if (!impl_) {
+    return tl::unexpected(make_error(ErrorOpcode::Closed, "DERP relay closed"));
+  }
   auto event = impl_->events.pop();
   if (!event) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "DERP relay closed"));
@@ -776,6 +827,10 @@ Result<RelayEvent> DerpRelayClient::next_event() {
   return std::move(*event);
 }
 
-void DerpRelayClient::close() { impl_->close(TailpeerError{}); }
+void DerpRelayClient::close() {
+  if (impl_) {
+    impl_->close(TailpeerError{});
+  }
+}
 
 } // namespace tailpeer::detail

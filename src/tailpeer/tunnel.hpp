@@ -7,12 +7,12 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
-#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <span>
 #include <string>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/fiber.hpp>
 #include <dojio/socket.hpp>
 
@@ -26,20 +26,25 @@
 
 namespace tailpeer::detail {
 
-inline constexpr std::size_t k_max_udp_datagram = k_max_udp_payload;
-inline constexpr std::size_t k_tunnel_frame_overhead = 16U + 9U + 8U + 16U;
-inline constexpr std::size_t k_max_tunnel_data = k_max_udp_datagram - k_tunnel_frame_overhead;
-inline constexpr std::size_t k_max_tunnel_datagram = k_max_udp_datagram - (16U + 9U + 16U);
+inline constexpr std::uint64_t k_max_udp_datagram = k_max_udp_payload;
+inline constexpr std::uint64_t k_tunnel_frame_overhead = 16U + 9U + 8U + 16U;
+inline constexpr std::uint64_t k_max_tunnel_data = k_max_udp_datagram - k_tunnel_frame_overhead;
+inline constexpr std::uint64_t k_max_tunnel_datagram = k_max_udp_datagram - (16U + 9U + 16U);
 
-inline constexpr std::size_t k_stream_mss = k_max_tunnel_data;
-inline constexpr std::size_t k_stream_recv_window = 256U * 1024U;
-inline constexpr std::size_t k_stream_send_low_water = 64U * 1024U;
-inline constexpr std::size_t k_stream_initial_cwnd = 10U * k_stream_mss;
-inline constexpr std::size_t k_stream_ssthresh = 64U * 1024U;
-inline constexpr std::size_t k_stream_max_cwnd = 1024U * 1024U;
+inline constexpr std::uint64_t k_stream_mss = k_max_tunnel_data;
+inline constexpr std::uint64_t k_stream_recv_window = 256U * 1024U;
+inline constexpr std::uint64_t k_stream_send_low_water = 64U * 1024U;
+inline constexpr std::uint64_t k_stream_initial_cwnd = 10U * k_stream_mss;
+inline constexpr std::uint64_t k_stream_ssthresh = 64U * 1024U;
+inline constexpr std::uint64_t k_stream_max_cwnd = 1024U * 1024U;
 inline constexpr auto k_stream_initial_rto = std::chrono::milliseconds{200};
 inline constexpr auto k_stream_max_rto = std::chrono::seconds{5};
 inline constexpr std::uint32_t k_stream_max_retransmits = 12;
+inline constexpr std::uint64_t k_max_streams_per_session = 1024;
+inline constexpr std::uint64_t k_max_flows_per_session = 1024;
+inline constexpr std::uint64_t k_max_out_of_order_segments = 512;
+inline constexpr std::uint64_t k_max_udp_flow_queue = 256;
+inline constexpr std::uint64_t k_max_listener_backlog = 256;
 
 enum class TunnelFrameType : std::uint8_t {
   OpenTcp = 1,
@@ -89,8 +94,8 @@ class TunnelStream;
 class TunnelUdpFlow;
 class TunnelListener;
 
-/// Reliable multiplexed tunnel session.
-class TunnelSession : public std::enable_shared_from_this<TunnelSession> {
+/// Reliable multiplexed tunnel session (single-owner, non-copyable).
+class TunnelSession {
 public:
   TunnelSession(PacketTransport& transport, NodePublic local_key, NodePublic remote_key, PresharedKey psk,
                 std::pmr::memory_resource* resource = default_resource());
@@ -99,8 +104,14 @@ public:
   TunnelSession(const TunnelSession&) = delete;
   TunnelSession& operator=(const TunnelSession&) = delete;
 
-  void register_listener(std::uint16_t port, std::shared_ptr<TunnelListener> listener);
-  void unregister_listener(std::uint16_t port);
+  void register_tcp_listener(std::uint16_t port, dojio::SharedValue<TunnelListener> listener);
+  void unregister_tcp_listener(std::uint16_t port);
+  void register_udp_listener(std::uint16_t port, dojio::SharedValue<TunnelListener> listener);
+  void unregister_udp_listener(std::uint16_t port);
+  void register_listener(std::uint16_t port, dojio::SharedValue<TunnelListener> listener) {
+    register_tcp_listener(port, std::move(listener));
+  }
+  void unregister_listener(std::uint16_t port) { unregister_tcp_listener(port); }
 
   [[nodiscard]] Result<TcpStream> open_tcp(std::uint16_t port);
   [[nodiscard]] Result<TcpStream> open_tcp_forward(IpEndpoint endpoint);
@@ -120,8 +131,11 @@ public:
   [[nodiscard]] dojio::Ipv6Endpoint local_ula() const noexcept { return tc_addr_for_key(local_key_); }
   [[nodiscard]] dojio::Ipv6Endpoint remote_ula() const noexcept { return tc_addr_for_key(remote_key_); }
   [[nodiscard]] bool closed() const noexcept { return closed_; }
-  [[nodiscard]] std::size_t active_streams() const noexcept;
-  [[nodiscard]] std::size_t active_flows() const noexcept;
+  /// True once at least one authenticated tunnel frame has been received from
+  /// the peer (or immediately when PSK encryption is disabled).
+  [[nodiscard]] bool authenticated() const noexcept { return authenticated_; }
+  [[nodiscard]] std::uint64_t active_streams() const noexcept;
+  [[nodiscard]] std::uint64_t active_flows() const noexcept;
   [[nodiscard]] std::uint64_t send_epoch() const noexcept { return send_epoch_; }
   [[nodiscard]] bool is_retired_epoch(std::uint64_t epoch) const noexcept;
   void retire_epoch(std::uint64_t epoch) noexcept;
@@ -159,16 +173,18 @@ private:
   std::uint64_t recv_epoch_ = 0;
   std::array<std::uint8_t, 32> recv_key_{};
   bool recv_epoch_valid_ = false;
-  PmrMap<std::uint32_t, std::shared_ptr<TunnelStream>> streams_;
-  PmrMap<std::uint32_t, std::shared_ptr<TunnelUdpFlow>> flows_;
-  PmrMap<std::uint16_t, std::shared_ptr<TunnelListener>> listeners_;
+  bool authenticated_ = false;
+  PmrMap<std::uint32_t, dojio::SharedValue<TunnelStream>> streams_;
+  PmrMap<std::uint32_t, dojio::SharedValue<TunnelUdpFlow>> flows_;
+  PmrMap<std::uint16_t, dojio::SharedValue<TunnelListener>> tcp_listeners_;
+  PmrMap<std::uint16_t, dojio::SharedValue<TunnelListener>> udp_listeners_;
 };
 
 /// Incoming/outgoing TCP stream implementation (reliable ordered byte stream).
-class TunnelStream : public StreamState, public std::enable_shared_from_this<TunnelStream> {
+class TunnelStream : public StreamState {
 public:
-  TunnelStream(std::shared_ptr<TunnelSession> session, std::uint32_t id, dojio::Ipv6Endpoint local,
-               dojio::Ipv6Endpoint remote, NodePublic peer, std::pmr::memory_resource* resource = default_resource());
+  TunnelStream(TunnelSession* session, std::uint32_t id, dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote,
+               NodePublic peer, std::pmr::memory_resource* resource = default_resource());
   ~TunnelStream() override = default;
 
   [[nodiscard]] Result<std::uint64_t> read(std::span<std::byte> buffer) override;
@@ -183,6 +199,7 @@ public:
   void on_ack(std::uint64_t next_seq, std::uint32_t window);
   void on_fin_seq(std::uint64_t final_seq);
   void on_reset();
+  void detach_session();
   void on_tick(std::chrono::steady_clock::time_point now);
   [[nodiscard]] std::uint32_t id() const noexcept { return id_; }
   [[nodiscard]] bool is_closed() const noexcept { return closed_; }
@@ -190,8 +207,8 @@ public:
 private:
   struct SendSegment {
     SendSegment() = default;
-    SendSegment(std::uint64_t sequence, std::size_t size, std::pmr::memory_resource* resource)
-        : seq(sequence), bytes(size, resource) {}
+    SendSegment(std::uint64_t sequence, std::uint64_t size, std::pmr::memory_resource* resource)
+        : seq(sequence), bytes(static_cast<std::size_t>(size), resource) {}
 
     std::uint64_t seq = 0;
     PmrVector<std::uint8_t> bytes;
@@ -205,11 +222,11 @@ private:
   void transmit_ack();
   void deliver_in_order();
   void fail_waiters(ErrorOpcode opcode, std::string_view message);
-  [[nodiscard]] std::size_t buffered_bytes() const noexcept;
+  [[nodiscard]] std::uint64_t buffered_bytes() const noexcept;
   [[nodiscard]] std::uint32_t receive_window() const noexcept;
 
   std::pmr::memory_resource* resource_;
-  std::weak_ptr<TunnelSession> session_;
+  TunnelSession* session_ = nullptr;
   std::uint32_t id_ = 0;
   dojio::Ipv6Endpoint local_{};
   dojio::Ipv6Endpoint remote_{};
@@ -224,9 +241,9 @@ private:
 
   std::uint64_t send_next_seq_ = 0;
   std::uint64_t send_acked_seq_ = 0;
-  std::size_t peer_window_ = k_stream_recv_window;
-  std::size_t cwnd_ = k_stream_initial_cwnd;
-  std::size_t ssthresh_ = k_stream_ssthresh;
+  std::uint64_t peer_window_ = k_stream_recv_window;
+  std::uint64_t cwnd_ = k_stream_initial_cwnd;
+  std::uint64_t ssthresh_ = k_stream_ssthresh;
   std::chrono::nanoseconds rto_ = k_stream_initial_rto;
   PmrDeque<SendSegment> send_segments_;
   bool pumping_ = false;
@@ -237,19 +254,20 @@ private:
   std::uint32_t fin_retransmits_ = 0;
   std::chrono::steady_clock::time_point fin_sent_at_{};
   std::uint32_t duplicate_acks_ = 0;
+  std::optional<std::uint64_t> fast_recovery_seq_{};
 
   std::uint64_t recv_next_seq_ = 0;
   PmrMap<std::uint64_t, PmrVector<std::uint8_t>> recv_out_of_order_;
-  std::size_t recv_buffered_ = 0;
+  std::uint64_t recv_buffered_ = 0;
   std::uint32_t recv_since_ack_ = 0;
   std::optional<std::uint64_t> peer_fin_seq_{};
 };
 
 /// Userspace UDP flow over the tunnel.
-class TunnelUdpFlow : public UdpFlowState, public std::enable_shared_from_this<TunnelUdpFlow> {
+class TunnelUdpFlow : public UdpFlowState {
 public:
-  TunnelUdpFlow(std::shared_ptr<TunnelSession> session, std::uint32_t id, dojio::Ipv6Endpoint local,
-                dojio::Ipv6Endpoint remote, NodePublic peer, std::pmr::memory_resource* resource = default_resource());
+  TunnelUdpFlow(TunnelSession* session, std::uint32_t id, dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote,
+                NodePublic peer, std::pmr::memory_resource* resource = default_resource());
   ~TunnelUdpFlow() override = default;
 
   [[nodiscard]] Result<std::uint64_t> receive(std::span<std::byte> buffer) override;
@@ -261,10 +279,11 @@ public:
 
   void on_datagram(std::span<const std::uint8_t> bytes);
   void on_reset();
+  void detach_session();
 
 private:
   std::pmr::memory_resource* resource_;
-  std::weak_ptr<TunnelSession> session_;
+  TunnelSession* session_ = nullptr;
   std::uint32_t id_ = 0;
   dojio::Ipv6Endpoint local_{};
   dojio::Ipv6Endpoint remote_{};
@@ -278,7 +297,7 @@ private:
 class TunnelListener : public ListenerState {
 public:
   explicit TunnelListener(std::uint16_t port, std::pmr::memory_resource* resource = default_resource())
-      : port_(port), tcp_queue_(resource), udp_queue_(resource) {}
+      : port_(port), tcp_queue_(resource, k_max_listener_backlog), udp_queue_(resource, k_max_listener_backlog) {}
   ~TunnelListener() override = default;
 
   [[nodiscard]] Result<TcpStream> accept_tcp() override { return tcp_queue_.pop(); }
@@ -290,8 +309,8 @@ public:
     udp_queue_.close();
   }
 
-  void deliver_tcp(TcpStream stream) { tcp_queue_.push(std::move(stream)); }
-  void deliver_udp(UdpFlow flow) { udp_queue_.push(std::move(flow)); }
+  [[nodiscard]] bool deliver_tcp(TcpStream stream) { return tcp_queue_.push(std::move(stream)); }
+  [[nodiscard]] bool deliver_udp(UdpFlow flow) { return udp_queue_.push(std::move(flow)); }
   [[nodiscard]] bool closed() const noexcept { return closed_; }
 
 private:

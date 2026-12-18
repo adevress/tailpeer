@@ -88,7 +88,7 @@ Result<std::vector<IpEndpoint>> resolve_stun_servers(const DerpRegion& region, s
     if (node_count >= k_max_stun_nodes) {
       break;
     }
-    if (node.stun_port == -1) {
+    if (node.stun_port < 0 || node.stun_port > 65535) {
       continue;
     }
     const auto port = static_cast<std::uint16_t>(node.stun_port == 0 ? k_default_stun_port : node.stun_port);

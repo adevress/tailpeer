@@ -4,7 +4,6 @@
 /// conversion/connection and the magicsock-backed tunnel PacketTransport.
 
 #include <cstdint>
-#include <memory>
 #include <memory_resource>
 #include <string_view>
 
@@ -29,27 +28,30 @@ inline constexpr std::uint16_t k_default_derp_port = 443;
 [[nodiscard]] RelayNode relay_node_for(const DerpNode& node);
 
 /// PacketTransport adapter wiring a TunnelSession to Magicsock for one peer.
+/// Non-owning: the owning Client/Server guarantees Magicsock outlives every
+/// MagicsockTransport and TunnelSession.
 class MagicsockTransport final : public PacketTransport {
 public:
-  MagicsockTransport(MagicsockPtr magicsock, NodePublic peer) : magicsock_(std::move(magicsock)), peer_(peer) {}
+  MagicsockTransport(Magicsock& magicsock, NodePublic peer) noexcept : magicsock_(&magicsock), peer_(peer) {}
 
   [[nodiscard]] Result<void> send_packet(PmrVector<std::uint8_t> payload) override {
-    if (magicsock_) {
+    if (magicsock_ != nullptr) {
       magicsock_->send_packet(peer_, std::move(payload));
     }
     return {};
   }
 
+  void detach() noexcept { magicsock_ = nullptr; }
+
 private:
-  MagicsockPtr magicsock_;
+  Magicsock* magicsock_ = nullptr;
   NodePublic peer_;
 };
 
 /// Connects to the first reachable relay node of a region, performing the full
 /// DNS/TCP/TLS/HTTP-upgrade/DERP handshake and forking the relay loops into sw.
-[[nodiscard]] Result<std::shared_ptr<DerpRelayClient>> connect_relay(const DerpRegion& region, const NodePrivate& key,
-                                                                     std::string_view role,
-                                                                     std::pmr::memory_resource* resource,
-                                                                     dojio::effio::Switch& sw);
+[[nodiscard]] Result<DerpRelayClient> connect_relay(const DerpRegion& region, const NodePrivate& key,
+                                                    std::string_view role, std::pmr::memory_resource* resource,
+                                                    dojio::effio::Switch& sw);
 
 } // namespace tailpeer::detail

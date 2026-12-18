@@ -4,9 +4,7 @@
 
 #include <chrono>
 #include <cstdint>
-#include <memory_resource>
 
-#include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
 
 #include <tailpeer/client.hpp>

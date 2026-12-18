@@ -17,6 +17,7 @@
 #include <fmt/format.h>
 
 #include "crypto.hpp"
+#include "endian.hpp"
 #include "log.hpp"
 
 namespace {
@@ -27,61 +28,37 @@ constexpr std::size_t k_aead_tag_size = 16U;
 namespace tailpeer::detail {
 namespace {
 
-void put_u16(PmrVector<std::uint8_t>& out, std::uint16_t value) {
-  out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>(value & 0xFFU));
-}
-
-std::uint16_t read_u16(std::span<const std::uint8_t> data, std::size_t offset) {
-  return static_cast<std::uint16_t>((static_cast<std::uint16_t>(data[offset]) << 8U) |
-                                    static_cast<std::uint16_t>(data[offset + 1U]));
-}
-
-std::uint32_t read_u32(std::span<const std::uint8_t> data, std::size_t offset) {
-  return (static_cast<std::uint32_t>(data[offset]) << 24U) | (static_cast<std::uint32_t>(data[offset + 1U]) << 16U) |
-         (static_cast<std::uint32_t>(data[offset + 2U]) << 8U) | static_cast<std::uint32_t>(data[offset + 3U]);
-}
-
-std::uint64_t read_u64(std::span<const std::uint8_t> data, std::size_t offset) {
-  std::uint64_t value = 0;
-  for (std::size_t i = 0; i < 8U; i += 1U) {
-    value = (value << 8U) | static_cast<std::uint64_t>(data[offset + i]);
-  }
-  return value;
-}
-
-void put_u32(PmrVector<std::uint8_t>& out, std::uint32_t value) {
-  out.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>((value >> 16U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>(value & 0xFFU));
-}
-
-void put_u64(PmrVector<std::uint8_t>& out, std::uint64_t value) {
-  for (std::uint32_t shift = 56U;; shift -= 8U) {
-    out.push_back(static_cast<std::uint8_t>((value >> shift) & 0xFFU));
-    if (shift == 0U) {
-      break;
-    }
-  }
-}
+using detail::put_be16;
+using detail::put_be32;
+using detail::put_be64;
+using detail::read_be16;
+using detail::read_be32;
+using detail::read_be64;
 
 std::array<std::uint8_t, 12> make_nonce(std::uint64_t counter) {
   std::array<std::uint8_t, 12> nonce{};
-  // Per-session key uniqueness comes from the derived key (PSK + full epoch);
-  // the nonce is the monotonic packet counter in the low 8 bytes.
+  // Per-session key uniqueness comes from the derived key (PSK + direction keys
+  // + full epoch); the nonce is the monotonic packet counter in the low 8 bytes.
   for (std::size_t i = 0; i < 8U; i += 1U) {
     nonce[11U - i] = static_cast<std::uint8_t>((counter >> (8U * i)) & 0xFFU);
   }
   return nonce;
 }
 
-std::array<std::uint8_t, 32> derive_session_key(const PresharedKey& psk, std::uint64_t epoch) {
-  std::array<std::uint8_t, 8> epoch_bytes{};
+/// Derives a direction-bound per-session AEAD key. Mixing sender and receiver
+/// node keys prevents a relay or on-path attacker from reflecting a peer's own
+/// packets back to it to reset streams or retire the remote epoch.
+std::array<std::uint8_t, 32> derive_session_key(const PresharedKey& psk, const NodePublic& sender,
+                                                const NodePublic& receiver, std::uint64_t epoch) {
+  std::array<std::uint8_t, 32U + 32U + 8U> context{};
+  const auto sender_raw = sender.raw();
+  const auto receiver_raw = receiver.raw();
+  std::copy(sender_raw.begin(), sender_raw.end(), context.begin());
+  std::copy(receiver_raw.begin(), receiver_raw.end(), context.begin() + 32);
   for (std::size_t i = 0; i < 8U; i += 1U) {
-    epoch_bytes[7U - i] = static_cast<std::uint8_t>((epoch >> (8U * i)) & 0xFFU);
+    context[64U + (7U - i)] = static_cast<std::uint8_t>((epoch >> (8U * i)) & 0xFFU);
   }
-  return crypto::hmac_blake2s(std::span<const std::uint8_t>(psk.raw()), epoch_bytes);
+  return crypto::hmac_blake2s(std::span<const std::uint8_t>(psk.raw()), context);
 }
 
 /// A fresh, non-zero per-session epoch.
@@ -137,8 +114,8 @@ Result<TunnelFrame> decode_tunnel_frame(std::span<const std::uint8_t> bytes, std
     return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "tunnel frame too short"));
   }
   const auto type = static_cast<TunnelFrameType>(bytes[0]);
-  const std::uint32_t id = read_u32(bytes, 1);
-  const std::uint32_t length = read_u32(bytes, 5);
+  const std::uint32_t id = read_be32(bytes, 1);
+  const std::uint32_t length = read_be32(bytes, 5);
   if (bytes.size() != 9U + static_cast<std::size_t>(length)) {
     return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "tunnel frame length mismatch"));
   }
@@ -156,8 +133,9 @@ Result<TunnelFrame> decode_tunnel_frame(std::span<const std::uint8_t> bytes, std
 TunnelSession::TunnelSession(PacketTransport& transport, NodePublic local_key, NodePublic remote_key, PresharedKey psk,
                              std::pmr::memory_resource* resource)
     : transport_(&transport), resource_(resource), local_key_(local_key), remote_key_(remote_key), psk_(psk),
-      send_epoch_(random_epoch()), streams_(resource), flows_(resource), listeners_(resource) {
-  send_key_ = derive_session_key(psk_, send_epoch_);
+      send_epoch_(random_epoch()), authenticated_(psk.is_zero()), streams_(resource), flows_(resource),
+      tcp_listeners_(resource), udp_listeners_(resource) {
+  send_key_ = derive_session_key(psk_, local_key_, remote_key_, send_epoch_);
   id_direction_bit_ = local_key_ < remote_key_ ? 0x80000000U : 0U;
 }
 
@@ -187,22 +165,34 @@ TunnelSession::~TunnelSession() {
   // object was destroyed would never be resumed. No frame is sent here: the
   // transport may already be gone.
   for (auto& entry : streams_) {
-    entry.second->on_reset();
+    entry.second->detach_session();
   }
   for (auto& entry : flows_) {
-    entry.second->on_reset();
+    entry.second->detach_session();
   }
+  crypto::zeroize(send_key_);
+  crypto::zeroize(recv_key_);
 }
 
-void TunnelSession::register_listener(std::uint16_t port, std::shared_ptr<TunnelListener> listener) {
+void TunnelSession::register_tcp_listener(std::uint16_t port, dojio::SharedValue<TunnelListener> listener) {
   if (!listener) {
-    listeners_.erase(port);
+    tcp_listeners_.erase(port);
     return;
   }
-  listeners_[port] = std::move(listener);
+  tcp_listeners_[port] = std::move(listener);
 }
 
-void TunnelSession::unregister_listener(std::uint16_t port) { listeners_.erase(port); }
+void TunnelSession::unregister_tcp_listener(std::uint16_t port) { tcp_listeners_.erase(port); }
+
+void TunnelSession::register_udp_listener(std::uint16_t port, dojio::SharedValue<TunnelListener> listener) {
+  if (!listener) {
+    udp_listeners_.erase(port);
+    return;
+  }
+  udp_listeners_[port] = std::move(listener);
+}
+
+void TunnelSession::unregister_udp_listener(std::uint16_t port) { udp_listeners_.erase(port); }
 
 std::uint32_t TunnelSession::next_id() {
   const std::uint32_t id = id_direction_bit_ | (next_id_ & 0x7FFFFFFFU);
@@ -217,25 +207,29 @@ Result<TcpStream> TunnelSession::open_tcp(std::uint16_t port) {
   if (closed_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "tunnel session closed"));
   }
-  const auto self = shared_from_this();
+  if (streams_.size() >= k_max_streams_per_session) {
+    return tl::unexpected(make_error(ErrorOpcode::IoFailure, "tunnel stream limit reached"));
+  }
   const std::uint32_t id = next_id();
-  auto stream = std::make_shared<TunnelStream>(self, id, tc_addr_for_key(local_key_, port),
-                                               tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
+  auto stream = dojio::SharedValue<TunnelStream>::make_with_allocator(
+      resource_, this, id, tc_addr_for_key(local_key_, port), tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
   streams_[id] = stream;
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenTcp;
   frame.id = id;
-  put_u16(frame.payload, port);
+  put_be16(frame.payload, port);
   log(LogLevel::Debug, "tunnel: opening TCP stream id={} to remote port {}", id, port);
   send_frame(frame);
-  return TcpStream{std::shared_ptr<StreamState>(std::move(stream))};
+  return TcpStream{dojio::SharedValue<StreamState>(std::move(stream))};
 }
 
 Result<TcpStream> TunnelSession::open_tcp_forward(IpEndpoint endpoint) {
   if (closed_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "tunnel session closed"));
   }
-  const auto self = shared_from_this();
+  if (streams_.size() >= k_max_streams_per_session) {
+    return tl::unexpected(make_error(ErrorOpcode::IoFailure, "tunnel stream limit reached"));
+  }
   const std::uint32_t id = next_id();
   dojio::Ipv6Endpoint target = std::visit(
       [](const auto& ep) -> dojio::Ipv6Endpoint {
@@ -247,40 +241,44 @@ Result<TcpStream> TunnelSession::open_tcp_forward(IpEndpoint endpoint) {
         }
       },
       endpoint);
-  auto stream =
-      std::make_shared<TunnelStream>(self, id, tc_addr_for_key(local_key_, 0), target, remote_key_, resource_);
+  auto stream = dojio::SharedValue<TunnelStream>::make_with_allocator(
+      resource_, this, id, tc_addr_for_key(local_key_, 0), target, remote_key_, resource_);
   streams_[id] = stream;
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenTcpForward;
   frame.id = id;
   frame.payload.assign(target.address.begin(), target.address.end());
-  put_u16(frame.payload, target.port);
+  put_be16(frame.payload, target.port);
   send_frame(frame);
-  return TcpStream{std::shared_ptr<StreamState>(std::move(stream))};
+  return TcpStream{dojio::SharedValue<StreamState>(std::move(stream))};
 }
 
 Result<UdpFlow> TunnelSession::open_udp(std::uint16_t port) {
   if (closed_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "tunnel session closed"));
   }
-  const auto self = shared_from_this();
+  if (flows_.size() >= k_max_flows_per_session) {
+    return tl::unexpected(make_error(ErrorOpcode::IoFailure, "tunnel UDP flow limit reached"));
+  }
   const std::uint32_t id = next_id();
-  auto flow = std::make_shared<TunnelUdpFlow>(self, id, tc_addr_for_key(local_key_, port),
-                                              tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
+  auto flow = dojio::SharedValue<TunnelUdpFlow>::make_with_allocator(
+      resource_, this, id, tc_addr_for_key(local_key_, port), tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
   flows_[id] = flow;
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenUdp;
   frame.id = id;
-  put_u16(frame.payload, port);
+  put_be16(frame.payload, port);
   send_frame(frame);
-  return UdpFlow{std::shared_ptr<UdpFlowState>(std::move(flow))};
+  return UdpFlow{dojio::SharedValue<UdpFlowState>(std::move(flow))};
 }
 
 Result<UdpFlow> TunnelSession::open_udp_forward(IpEndpoint endpoint) {
   if (closed_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "tunnel session closed"));
   }
-  const auto self = shared_from_this();
+  if (flows_.size() >= k_max_flows_per_session) {
+    return tl::unexpected(make_error(ErrorOpcode::IoFailure, "tunnel UDP flow limit reached"));
+  }
   const std::uint32_t id = next_id();
   dojio::Ipv6Endpoint target = std::visit(
       [](const auto& ep) -> dojio::Ipv6Endpoint {
@@ -292,15 +290,16 @@ Result<UdpFlow> TunnelSession::open_udp_forward(IpEndpoint endpoint) {
         }
       },
       endpoint);
-  auto flow = std::make_shared<TunnelUdpFlow>(self, id, tc_addr_for_key(local_key_, 0), target, remote_key_, resource_);
+  auto flow = dojio::SharedValue<TunnelUdpFlow>::make_with_allocator(
+      resource_, this, id, tc_addr_for_key(local_key_, 0), target, remote_key_, resource_);
   flows_[id] = flow;
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenUdpForward;
   frame.id = id;
   frame.payload.assign(target.address.begin(), target.address.end());
-  put_u16(frame.payload, target.port);
+  put_be16(frame.payload, target.port);
   send_frame(frame);
-  return UdpFlow{std::shared_ptr<UdpFlowState>(std::move(flow))};
+  return UdpFlow{dojio::SharedValue<UdpFlowState>(std::move(flow))};
 }
 
 void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
@@ -317,8 +316,8 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     if (plaintext.size() < 16U + k_aead_tag_size) {
       return;
     }
-    const std::uint64_t epoch = read_u64(plaintext, 0);
-    const std::uint64_t counter = read_u64(plaintext, 8);
+    const std::uint64_t epoch = read_be64(plaintext, 0);
+    const std::uint64_t counter = read_be64(plaintext, 8);
     if (epoch == 0U) {
       return;
     }
@@ -338,7 +337,8 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
         return; // duplicate
       }
     }
-    const std::array<std::uint8_t, 32> epoch_key = same_epoch ? recv_key_ : derive_session_key(psk_, epoch);
+    const std::array<std::uint8_t, 32> epoch_key =
+        same_epoch ? recv_key_ : derive_session_key(psk_, remote_key_, local_key_, epoch);
     const auto nonce = make_nonce(counter);
     const auto header = std::span<const std::uint8_t>(plaintext).subspan(0, 16);
     // The 16-byte epoch||counter header is bound as associated data: flipping
@@ -348,6 +348,7 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     if (!decrypted) {
       return;
     }
+    authenticated_ = true;
     if (!same_epoch) {
       // Authenticated new session epoch: the peer recreated its session and its
       // counter space restarted, so the old replay window is replaced and the
@@ -394,22 +395,29 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     if (frame->payload.size() < 2U) {
       return;
     }
-    if ((frame->id & 0x80000000U) == id_direction_bit_ || streams_.find(frame->id) != streams_.end()) {
+    if ((frame->id & 0x80000000U) == id_direction_bit_ || streams_.find(frame->id) != streams_.end() ||
+        streams_.size() >= k_max_streams_per_session) {
       send_reset(frame->id);
       return;
     }
-    const std::uint16_t port = read_u16(frame->payload, 0);
-    const auto listener = listeners_.find(port);
-    if (listener == listeners_.end() || listener->second->closed()) {
-      log(LogLevel::Warn, "tunnel: no listener on remote port {}: resetting stream id={}", port, frame->id);
+    const std::uint16_t port = read_be16(frame->payload, 0);
+    const auto listener = tcp_listeners_.find(port);
+    if (listener == tcp_listeners_.end() || listener->second->closed()) {
+      log(LogLevel::Warn, "tunnel: no TCP listener on remote port {}: resetting stream id={}", port, frame->id);
       send_reset(frame->id);
       return;
     }
-    auto stream = std::make_shared<TunnelStream>(shared_from_this(), frame->id, tc_addr_for_key(local_key_, port),
-                                                 tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
+    auto stream = dojio::SharedValue<TunnelStream>::make_with_allocator(
+        resource_, this, frame->id, tc_addr_for_key(local_key_, port), tc_addr_for_key(remote_key_, 0), remote_key_,
+        resource_);
     streams_[frame->id] = stream;
     log(LogLevel::Debug, "tunnel: incoming TCP stream id={} for port {}", frame->id, port);
-    listener->second->deliver_tcp(TcpStream{std::shared_ptr<StreamState>(std::move(stream))});
+    auto stream_handle = stream;
+    if (!listener->second->deliver_tcp(TcpStream{dojio::SharedValue<StreamState>(std::move(stream_handle))})) {
+      streams_.erase(frame->id);
+      stream->detach_session();
+      send_reset(frame->id);
+    }
     return;
   }
   case TunnelFrameType::OpenTcpForward: {
@@ -427,21 +435,28 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     if (frame->payload.size() < 2U) {
       return;
     }
-    if ((frame->id & 0x80000000U) == id_direction_bit_ || flows_.find(frame->id) != flows_.end()) {
+    if ((frame->id & 0x80000000U) == id_direction_bit_ || flows_.find(frame->id) != flows_.end() ||
+        flows_.size() >= k_max_flows_per_session) {
       send_close_udp(frame->id);
       return;
     }
-    const std::uint16_t port = read_u16(frame->payload, 0);
-    const auto listener = listeners_.find(port);
-    if (listener == listeners_.end() || listener->second->closed()) {
-      log(LogLevel::Warn, "tunnel: no listener on remote port {}: closing UDP flow id={}", port, frame->id);
+    const std::uint16_t port = read_be16(frame->payload, 0);
+    const auto listener = udp_listeners_.find(port);
+    if (listener == udp_listeners_.end() || listener->second->closed()) {
+      log(LogLevel::Warn, "tunnel: no UDP listener on remote port {}: closing UDP flow id={}", port, frame->id);
       send_close_udp(frame->id);
       return;
     }
-    auto flow = std::make_shared<TunnelUdpFlow>(shared_from_this(), frame->id, tc_addr_for_key(local_key_, port),
-                                                tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
+    auto flow = dojio::SharedValue<TunnelUdpFlow>::make_with_allocator(
+        resource_, this, frame->id, tc_addr_for_key(local_key_, port), tc_addr_for_key(remote_key_, 0), remote_key_,
+        resource_);
     flows_[frame->id] = flow;
-    listener->second->deliver_udp(UdpFlow{std::shared_ptr<UdpFlowState>(std::move(flow))});
+    auto flow_handle = flow;
+    if (!listener->second->deliver_udp(UdpFlow{dojio::SharedValue<UdpFlowState>(std::move(flow_handle))})) {
+      flows_.erase(frame->id);
+      flow->detach_session();
+      send_close_udp(frame->id);
+    }
     return;
   }
   case TunnelFrameType::OpenUdpForward: {
@@ -460,7 +475,7 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     const auto it = streams_.find(frame->id);
     if (it != streams_.end()) {
       auto stream = it->second;
-      stream->on_data_seq(read_u64(frame->payload, 0), std::span<const std::uint8_t>(frame->payload).subspan(8));
+      stream->on_data_seq(read_be64(frame->payload, 0), std::span<const std::uint8_t>(frame->payload).subspan(8));
     }
     return;
   }
@@ -471,7 +486,7 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     const auto it = streams_.find(frame->id);
     if (it != streams_.end()) {
       auto stream = it->second;
-      stream->on_ack(read_u64(frame->payload, 0), read_u32(frame->payload, 8));
+      stream->on_ack(read_be64(frame->payload, 0), read_be32(frame->payload, 8));
     }
     return;
   }
@@ -482,7 +497,7 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     const auto it = streams_.find(frame->id);
     if (it != streams_.end()) {
       auto stream = it->second;
-      stream->on_fin_seq(read_u64(frame->payload, 0));
+      stream->on_fin_seq(read_be64(frame->payload, 0));
     }
     return;
   }
@@ -491,7 +506,7 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     if (it != streams_.end()) {
       auto stream = it->second;
       streams_.erase(it);
-      stream->on_reset();
+      stream->detach_session();
     }
     return;
   }
@@ -508,7 +523,7 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     if (it != flows_.end()) {
       auto flow = it->second;
       flows_.erase(it);
-      flow->on_reset();
+      flow->detach_session();
     }
     return;
   }
@@ -527,6 +542,11 @@ void TunnelSession::send_wire(PmrVector<std::uint8_t> bytes) {
     return;
   }
   if (!psk_.is_zero()) {
+    if (send_counter_ == std::numeric_limits<std::uint64_t>::max()) {
+      // Never wrap an AEAD nonce under the same session key.
+      close();
+      return;
+    }
     const std::uint64_t epoch = send_epoch_;
     const std::uint64_t counter = send_counter_;
     send_counter_ += 1U;
@@ -563,7 +583,7 @@ void TunnelSession::send_data_seq(std::uint32_t id, std::uint64_t seq, std::span
   frame.type = TunnelFrameType::DataSeq;
   frame.id = id;
   frame.payload.reserve(8U + bytes.size());
-  put_u64(frame.payload, seq);
+  put_be64(frame.payload, seq);
   frame.payload.insert(frame.payload.end(), bytes.begin(), bytes.end());
   send_frame(frame);
 }
@@ -572,8 +592,8 @@ void TunnelSession::send_ack(std::uint32_t id, std::uint64_t next_seq, std::uint
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::Ack;
   frame.id = id;
-  put_u64(frame.payload, next_seq);
-  put_u32(frame.payload, window);
+  put_be64(frame.payload, next_seq);
+  put_be32(frame.payload, window);
   send_frame(frame);
 }
 
@@ -581,7 +601,7 @@ void TunnelSession::send_fin_seq(std::uint32_t id, std::uint64_t final_seq) {
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::FinSeq;
   frame.id = id;
-  put_u64(frame.payload, final_seq);
+  put_be64(frame.payload, final_seq);
   send_frame(frame);
 }
 
@@ -611,11 +631,11 @@ void TunnelSession::close() {
   // on_reset parks no fiber and sends no frame, so the maps can be walked while
   // the parked readers/writers are woken and then cleared below.
   for (auto& entry : streams_) {
-    entry.second->on_reset();
+    entry.second->detach_session();
   }
   streams_.clear();
   for (auto& entry : flows_) {
-    entry.second->on_reset();
+    entry.second->detach_session();
   }
   flows_.clear();
   transport_->close();
@@ -647,17 +667,17 @@ void TunnelSession::tick() {
   }
 }
 
-std::size_t TunnelSession::active_streams() const noexcept { return streams_.size(); }
+std::uint64_t TunnelSession::active_streams() const noexcept { return static_cast<std::uint64_t>(streams_.size()); }
 
-std::size_t TunnelSession::active_flows() const noexcept { return flows_.size(); }
+std::uint64_t TunnelSession::active_flows() const noexcept { return static_cast<std::uint64_t>(flows_.size()); }
 
 // ---------------------------------------------------------------------------
 // TunnelStream
 // ---------------------------------------------------------------------------
 
-TunnelStream::TunnelStream(std::shared_ptr<TunnelSession> session, std::uint32_t id, dojio::Ipv6Endpoint local,
+TunnelStream::TunnelStream(TunnelSession* session, std::uint32_t id, dojio::Ipv6Endpoint local,
                            dojio::Ipv6Endpoint remote, NodePublic peer, std::pmr::memory_resource* resource)
-    : resource_(resource), session_(std::move(session)), id_(id), local_(local), remote_(remote), peer_(peer),
+    : resource_(resource), session_(session), id_(id), local_(local), remote_(remote), peer_(peer),
       read_queue_(resource), send_segments_(resource), recv_out_of_order_(resource) {}
 
 Result<std::uint64_t> TunnelStream::read(std::span<std::byte> buffer) {
@@ -719,8 +739,8 @@ Result<void> TunnelStream::close_write() {
   if (closed_ || fin_queued_) {
     return {};
   }
-  const auto session = session_.lock();
-  if (!session) {
+  TunnelSession* session = session_;
+  if (session == nullptr) {
     return {};
   }
   fin_queued_ = true;
@@ -735,25 +755,23 @@ Result<void> TunnelStream::close_write() {
 }
 
 void TunnelStream::close() {
-  // The session map holds (possibly) the last remaining owner: keep this object
-  // alive until the reset has been sent and the waiters have been woken.
-  const auto self = shared_from_this();
-  const auto session = session_.lock();
+  TunnelSession* session = session_;
+  session_ = nullptr;
   if (!closed_) {
     closed_ = true;
     send_segments_.clear();
-    if (session) {
+    if (session != nullptr) {
       session->send_reset(id_);
     }
     fail_waiters(ErrorOpcode::Closed, "stream closed");
   }
-  if (session) {
+  if (session != nullptr) {
     session->streams_.erase(id_);
   }
 }
 
 void TunnelStream::on_data_seq(std::uint64_t seq, std::span<const std::uint8_t> bytes) {
-  if (closed_) {
+  if (closed_ || eof_ || bytes.empty()) {
     return;
   }
   const std::uint64_t length = static_cast<std::uint64_t>(bytes.size());
@@ -767,24 +785,32 @@ void TunnelStream::on_data_seq(std::uint64_t seq, std::span<const std::uint8_t> 
     return; // duplicate / fully old segment
   }
   bool out_of_order = false;
-  if (seq == recv_next_seq_) {
-    read_queue_.push_back(PmrVector<std::uint8_t>(bytes.begin(), bytes.end(), resource_));
-    recv_buffered_ += bytes.size();
-    recv_next_seq_ += bytes.size();
-    deliver_in_order();
-  } else if (seq > recv_next_seq_ && seq + length <= recv_next_seq_ + k_stream_recv_window &&
+  bool filled_gap = false;
+  if (seq <= recv_next_seq_) {
+    // Handle exact match or partially overlapping in-order segment cleanly.
+    const std::size_t trim = static_cast<std::size_t>(recv_next_seq_ - seq);
+    const auto fresh = bytes.subspan(trim);
+    if (!fresh.empty()) {
+      const std::uint64_t expected_after = recv_next_seq_ + fresh.size();
+      read_queue_.push_back(PmrVector<std::uint8_t>(fresh.begin(), fresh.end(), resource_));
+      recv_buffered_ += fresh.size();
+      recv_next_seq_ += fresh.size();
+      deliver_in_order();
+      filled_gap = recv_next_seq_ > expected_after;
+    }
+  } else if (seq + length <= recv_next_seq_ + k_stream_recv_window &&
+             recv_out_of_order_.size() < k_max_out_of_order_segments &&
              recv_out_of_order_.find(seq) == recv_out_of_order_.end()) {
     // Out of order but inside the receive window: buffer it for reassembly.
     recv_buffered_ += bytes.size();
     recv_out_of_order_.emplace(seq, PmrVector<std::uint8_t>(bytes.begin(), bytes.end(), resource_));
     out_of_order = true;
   }
-  // Duplicates (seq < recv_next_seq_) are dropped. ACK in batches (TCP delayed
-  // ACK) to keep the ACK traffic low, but immediately on a gap or when the
-  // receive window is half consumed so a stalled sender resumes without waiting
-  // for its RTO.
+  // Duplicates (seq < recv_next_seq_) are dropped. ACK in batches (RFC 5681
+  // delayed ACK: every 2 segments), and immediately on a gap, when filling a
+  // gap, or when the receive window is half consumed.
   recv_since_ack_ += 1U;
-  if (out_of_order || recv_since_ack_ >= 4U || receive_window() < k_stream_recv_window / 2U) {
+  if (out_of_order || filled_gap || recv_since_ack_ >= 2U || receive_window() < k_stream_recv_window / 2U) {
     recv_since_ack_ = 0;
     transmit_ack();
   }
@@ -794,9 +820,11 @@ void TunnelStream::on_ack(std::uint64_t next_seq, std::uint32_t window) {
   if (closed_) {
     return;
   }
+  const std::size_t previous_window = peer_window_;
   peer_window_ = window;
   const std::uint64_t max_sent = send_next_seq_ + (fin_queued_ ? 1U : 0U);
   const std::uint64_t ack = std::min(next_seq, max_sent);
+  const std::uint64_t previous_acked = send_acked_seq_;
   std::size_t acked_bytes = 0;
   while (!send_segments_.empty()) {
     const auto& front = send_segments_.front();
@@ -814,43 +842,83 @@ void TunnelStream::on_ack(std::uint64_t next_seq, std::uint32_t window) {
     fin_acked_ = true;
   }
   bool exhausted = false;
-  if (acked_bytes > 0U) {
+  if (acked_bytes > 0U || ack > previous_acked) {
     duplicate_acks_ = 0;
-    if (cwnd_ < ssthresh_) {
-      cwnd_ = std::min(cwnd_ + acked_bytes, k_stream_max_cwnd);
-    } else {
-      const auto growth = (k_stream_mss * acked_bytes) / std::max<std::size_t>(cwnd_, 1U);
-      cwnd_ = std::min(cwnd_ + std::max<std::size_t>(growth, 1U), k_stream_max_cwnd);
-    }
-    rto_ = std::max(std::chrono::nanoseconds{k_stream_initial_rto}, rto_ / 2);
-  } else {
-    duplicate_acks_ += 1U;
-    // Fast retransmit (TCP): three duplicate ACKs mean the segment at the
-    // cumulative ACK is lost, so resend it immediately instead of waiting for the
-    // RTO to expire. Upstream gets this from TCP's stack; here it keeps recovery
-    // to one RTT on a lossy direct path.
-    if (duplicate_acks_ == 3U) {
-      duplicate_acks_ = 0;
-      ssthresh_ = std::max(cwnd_ / 2U, k_stream_mss);
-      cwnd_ = ssthresh_;
-      for (auto& segment : send_segments_) {
-        if (!segment.in_flight || segment.seq < send_acked_seq_) {
-          continue;
-        }
-        segment.retransmits += 1U;
-        if (segment.retransmits > k_stream_max_retransmits) {
-          exhausted = true;
+    if (acked_bytes > 0U) {
+      if (cwnd_ < ssthresh_) {
+        cwnd_ = std::min(cwnd_ + acked_bytes, k_stream_max_cwnd);
+      } else {
+        const auto growth = (k_stream_mss * acked_bytes) / std::max<std::size_t>(cwnd_, 1U);
+        cwnd_ = std::min(cwnd_ + std::max<std::size_t>(growth, 1U), k_stream_max_cwnd);
+      }
+      rto_ = std::max(std::chrono::nanoseconds{k_stream_initial_rto}, rto_ / 2);
+      if (fast_recovery_seq_.has_value()) {
+        if (send_acked_seq_ >= *fast_recovery_seq_) {
+          fast_recovery_seq_.reset();
+          cwnd_ = std::min(cwnd_, ssthresh_);
         } else {
-          segment.in_flight = false;
+          // NewReno partial ACK: another segment in the same flight was lost.
+          // Retransmit the new hole immediately without halving cwnd again.
+          for (auto& segment : send_segments_) {
+            if (!segment.in_flight || segment.seq < send_acked_seq_) {
+              continue;
+            }
+            segment.retransmits += 1U;
+            if (segment.retransmits > k_stream_max_retransmits) {
+              exhausted = true;
+            } else {
+              segment.in_flight = false;
+            }
+            break;
+          }
         }
-        break; // the cumulative-ACK hole is the first unacked segment
+      }
+      if (send_segments_.empty() && fin_in_flight_ && !fin_acked_) {
+        fin_sent_at_ = std::chrono::steady_clock::now();
+      }
+    }
+  } else if (!send_segments_.empty() && ack == send_acked_seq_ && peer_window_ <= previous_window) {
+    // Only count true duplicate ACKs: pure window-opening updates (from the
+    // peer draining its receive buffer) or ACKs with nothing in flight must not
+    // trigger fast retransmit, whereas out-of-order arrivals shrink or keep the
+    // advertised window unchanged and must trigger fast retransmit.
+    if (fast_recovery_seq_.has_value() && send_acked_seq_ < *fast_recovery_seq_) {
+      // RFC 5681 fast recovery: each additional duplicate ACK means another
+      // segment has left the network, so inflate cwnd by one MSS.
+      cwnd_ = std::min(cwnd_ + k_stream_mss, k_stream_max_cwnd);
+    } else {
+      duplicate_acks_ += 1U;
+      if (duplicate_acks_ == 3U) {
+        duplicate_acks_ = 0;
+        std::uint64_t highest_in_flight = send_acked_seq_;
+        for (const auto& segment : send_segments_) {
+          if (segment.in_flight) {
+            highest_in_flight = std::max(highest_in_flight, segment.seq + segment.bytes.size());
+          }
+        }
+        fast_recovery_seq_ = highest_in_flight;
+        ssthresh_ = std::max(cwnd_ / 2U, 4U * k_stream_mss);
+        cwnd_ = std::min(ssthresh_ + 3U * k_stream_mss, k_stream_max_cwnd);
+        for (auto& segment : send_segments_) {
+          if (!segment.in_flight || segment.seq < send_acked_seq_) {
+            continue;
+          }
+          segment.retransmits += 1U;
+          if (segment.retransmits > k_stream_max_retransmits) {
+            exhausted = true;
+          } else {
+            segment.in_flight = false;
+          }
+          break; // the cumulative-ACK hole is the first unacked segment
+        }
       }
     }
   }
   if (exhausted) {
-    const auto self = shared_from_this();
     log(LogLevel::Warn, "tunnel: stream id={} unacked after {} retransmits, resetting", id_, k_stream_max_retransmits);
-    if (const auto session = session_.lock()) {
+    TunnelSession* session = session_;
+    session_ = nullptr;
+    if (session != nullptr) {
       session->send_reset(id_);
       session->streams_.erase(id_);
     }
@@ -894,12 +962,17 @@ void TunnelStream::on_reset() {
   fail_waiters(ErrorOpcode::ConnectionReset, "stream reset by peer");
 }
 
+void TunnelStream::detach_session() {
+  session_ = nullptr;
+  on_reset();
+}
+
 void TunnelStream::on_tick(std::chrono::steady_clock::time_point now) {
   if (closed_) {
     return;
   }
-  const auto session = session_.lock();
-  if (!session) {
+  TunnelSession* session = session_;
+  if (session == nullptr) {
     return;
   }
   // Only segments whose per-segment deadline expired are resent: retransmitting
@@ -922,15 +995,15 @@ void TunnelStream::on_tick(std::chrono::steady_clock::time_point now) {
   }
   bool fin_exhausted = false;
   bool fin_retransmit = false;
-  if (!exhausted && !fin_acked_ && fin_in_flight_ && now - fin_sent_at_ >= expired) {
+  if (!exhausted && send_segments_.empty() && !fin_acked_ && fin_in_flight_ && now - fin_sent_at_ >= expired) {
     fin_in_flight_ = false;
     fin_retransmits_ += 1U;
     fin_retransmit = fin_retransmits_ <= k_stream_max_retransmits;
     fin_exhausted = !fin_retransmit;
   }
   if (exhausted || fin_exhausted) {
-    const auto self = shared_from_this();
     log(LogLevel::Warn, "tunnel: stream id={} unacked after {} retransmits, resetting", id_, k_stream_max_retransmits);
+    session_ = nullptr;
     session->send_reset(id_);
     session->streams_.erase(id_);
     closed_ = true;
@@ -945,6 +1018,9 @@ void TunnelStream::on_tick(std::chrono::steady_clock::time_point now) {
     session->send_fin_seq(id_, fin_seq_);
   }
   if (retransmitted > 0U || fin_retransmit) {
+    if (retransmitted > 0U) {
+      fast_recovery_seq_.reset();
+    }
     // Exponential backoff only on a real retransmission, like TCP's timeout
     // backoff; a spurious expiry must not inflate the RTO.
     rto_ = std::min(std::chrono::nanoseconds{k_stream_max_rto}, rto_ * 2);
@@ -977,11 +1053,11 @@ void TunnelStream::pump() {
   }
   pumping_ = true;
   for (;;) {
-    const auto session = session_.lock();
-    if (closed_ || !session) {
+    TunnelSession* session = session_;
+    if (closed_ || session == nullptr) {
       break;
     }
-    const std::size_t window = std::min(cwnd_, peer_window_);
+    const std::uint64_t window = std::min(cwnd_, peer_window_);
     SendSegment* next = nullptr;
     for (auto& segment : send_segments_) {
       if (segment.in_flight) {
@@ -1010,8 +1086,8 @@ void TunnelStream::pump() {
 }
 
 void TunnelStream::transmit_ack() {
-  const auto session = session_.lock();
-  if (!session || closed_) {
+  TunnelSession* session = session_;
+  if (session == nullptr || closed_) {
     return;
   }
   session->send_ack(id_, recv_next_seq_, receive_window());
@@ -1025,12 +1101,26 @@ void TunnelStream::deliver_in_order() {
       peer_fin_seq_.reset();
       continue;
     }
-    const auto it = recv_out_of_order_.find(recv_next_seq_);
-    if (it == recv_out_of_order_.end()) {
+    if (recv_out_of_order_.empty()) {
+      break;
+    }
+    const auto it = recv_out_of_order_.begin();
+    if (it->first > recv_next_seq_) {
       break;
     }
     auto chunk = std::move(it->second);
+    const std::uint64_t seg_seq = it->first;
     recv_out_of_order_.erase(it);
+    const std::size_t overlap = static_cast<std::size_t>(recv_next_seq_ - seg_seq);
+    if (overlap >= chunk.size()) {
+      // Fully superseded by already-delivered bytes: reclaim its window credit.
+      recv_buffered_ = recv_buffered_ >= chunk.size() ? recv_buffered_ - chunk.size() : 0U;
+      continue;
+    }
+    if (overlap > 0U) {
+      chunk.erase(chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(overlap));
+      recv_buffered_ = recv_buffered_ >= overlap ? recv_buffered_ - overlap : 0U;
+    }
     recv_next_seq_ += chunk.size();
     read_queue_.push_back(std::move(chunk));
   }
@@ -1044,8 +1134,8 @@ void TunnelStream::fail_waiters(ErrorOpcode opcode, std::string_view message) {
   write_event_.notify();
 }
 
-std::size_t TunnelStream::buffered_bytes() const noexcept {
-  return send_acked_seq_ >= send_next_seq_ ? 0U : static_cast<std::size_t>(send_next_seq_ - send_acked_seq_);
+std::uint64_t TunnelStream::buffered_bytes() const noexcept {
+  return send_acked_seq_ >= send_next_seq_ ? 0U : (send_next_seq_ - send_acked_seq_);
 }
 
 std::uint32_t TunnelStream::receive_window() const noexcept {
@@ -1059,9 +1149,9 @@ std::uint32_t TunnelStream::receive_window() const noexcept {
 // TunnelUdpFlow
 // ---------------------------------------------------------------------------
 
-TunnelUdpFlow::TunnelUdpFlow(std::shared_ptr<TunnelSession> session, std::uint32_t id, dojio::Ipv6Endpoint local,
+TunnelUdpFlow::TunnelUdpFlow(TunnelSession* session, std::uint32_t id, dojio::Ipv6Endpoint local,
                              dojio::Ipv6Endpoint remote, NodePublic peer, std::pmr::memory_resource* resource)
-    : resource_(resource), session_(std::move(session)), id_(id), local_(local), remote_(remote), peer_(peer),
+    : resource_(resource), session_(session), id_(id), local_(local), remote_(remote), peer_(peer),
       datagrams_(resource) {}
 
 Result<std::uint64_t> TunnelUdpFlow::receive(std::span<std::byte> buffer) {
@@ -1094,8 +1184,8 @@ Result<void> TunnelUdpFlow::send(std::span<const std::byte> bytes) {
     return tl::unexpected(
         make_error(ErrorOpcode::InvalidArgument, fmt::format("datagram size {} exceeds the tunnel MTU", bytes.size())));
   }
-  const auto session = session_.lock();
-  if (!session) {
+  TunnelSession* session = session_;
+  if (session == nullptr) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "session closed"));
   }
   session->send_datagram(id_, as_u8(bytes));
@@ -1103,22 +1193,22 @@ Result<void> TunnelUdpFlow::send(std::span<const std::byte> bytes) {
 }
 
 void TunnelUdpFlow::close() {
-  const auto self = shared_from_this();
-  const auto session = session_.lock();
+  TunnelSession* session = session_;
+  session_ = nullptr;
   if (!closed_) {
     closed_ = true;
-    if (session) {
+    if (session != nullptr) {
       session->send_close_udp(id_);
     }
     event_.notify();
   }
-  if (session) {
+  if (session != nullptr) {
     session->flows_.erase(id_);
   }
 }
 
 void TunnelUdpFlow::on_datagram(std::span<const std::uint8_t> bytes) {
-  if (closed_) {
+  if (closed_ || datagrams_.size() >= k_max_udp_flow_queue) {
     return;
   }
   datagrams_.push_back(PmrVector<std::uint8_t>(bytes.begin(), bytes.end(), resource_));
@@ -1131,6 +1221,11 @@ void TunnelUdpFlow::on_reset() {
   }
   closed_ = true;
   event_.notify();
+}
+
+void TunnelUdpFlow::detach_session() {
+  session_ = nullptr;
+  on_reset();
 }
 
 } // namespace tailpeer::detail

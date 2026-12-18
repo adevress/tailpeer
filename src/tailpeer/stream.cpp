@@ -18,11 +18,11 @@ Result<std::uint64_t> TcpStream::read(std::span<std::byte> buffer) {
   return state_->read(buffer);
 }
 
-Result<PmrVector<std::byte>> TcpStream::read_some(std::size_t max_bytes, std::pmr::memory_resource* resource) {
+Result<PmrVector<std::byte>> TcpStream::read_some(std::uint64_t max_bytes, std::pmr::memory_resource* resource) {
   if (!state_) {
     return tl::unexpected(closed_handle_error());
   }
-  PmrVector<std::byte> buffer(max_bytes, resource);
+  PmrVector<std::byte> buffer(static_cast<std::size_t>(max_bytes), resource);
   auto count = state_->read(buffer);
   if (!count) {
     return tl::unexpected(count.error());
@@ -46,8 +46,8 @@ Result<void> TcpStream::close_write() {
 }
 
 void TcpStream::close() {
-  if (state_) {
-    state_->close();
+  if (auto keep = state_) {
+    keep->close();
   }
 }
 
@@ -68,11 +68,11 @@ Result<std::uint64_t> UdpFlow::receive(std::span<std::byte> buffer) {
   return state_->receive(buffer);
 }
 
-Result<PmrVector<std::byte>> UdpFlow::receive_some(std::size_t max_bytes, std::pmr::memory_resource* resource) {
+Result<PmrVector<std::byte>> UdpFlow::receive_some(std::uint64_t max_bytes, std::pmr::memory_resource* resource) {
   if (!state_) {
     return tl::unexpected(closed_handle_error());
   }
-  PmrVector<std::byte> buffer(max_bytes, resource);
+  PmrVector<std::byte> buffer(static_cast<std::size_t>(max_bytes), resource);
   auto count = state_->receive(buffer);
   if (!count) {
     return tl::unexpected(count.error());
@@ -89,8 +89,8 @@ Result<void> UdpFlow::send(std::span<const std::byte> bytes) {
 }
 
 void UdpFlow::close() {
-  if (state_) {
-    state_->close();
+  if (auto keep = state_) {
+    keep->close();
   }
 }
 

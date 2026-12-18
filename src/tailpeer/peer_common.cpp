@@ -1,10 +1,11 @@
 #include "peer_common.hpp"
 
 #include <algorithm>
-#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
+
+#include <tailpeer/disco.hpp>
 
 #include "derp_node_util.hpp"
 #include "log.hpp"
@@ -18,15 +19,15 @@ bool is_disco_payload(const PmrVector<std::uint8_t>& payload) noexcept {
 RelayNode relay_node_for(const DerpNode& node) {
   RelayNode out;
   out.host = node_transport_host(node);
-  out.port = node.derp_port > 0 ? static_cast<std::uint16_t>(node.derp_port) : k_default_derp_port;
+  out.port = (node.derp_port > 0 && node.derp_port <= 65535) ? static_cast<std::uint16_t>(node.derp_port)
+                                                             : k_default_derp_port;
   out.tls_name = node.host_name.empty() ? out.host : node.host_name;
   out.insecure_for_tests = node.insecure_for_tests;
   return out;
 }
 
-Result<std::shared_ptr<DerpRelayClient>> connect_relay(const DerpRegion& region, const NodePrivate& key,
-                                                       std::string_view role, std::pmr::memory_resource* resource,
-                                                       dojio::effio::Switch& sw) {
+Result<DerpRelayClient> connect_relay(const DerpRegion& region, const NodePrivate& key, std::string_view role,
+                                      std::pmr::memory_resource* resource, dojio::effio::Switch& sw) {
   std::vector<RelayNode> candidates;
   for (const auto& node : region.nodes) {
     if (node.stun_only) {
@@ -42,8 +43,8 @@ Result<std::shared_ptr<DerpRelayClient>> connect_relay(const DerpRegion& region,
   }
   TailpeerError last_error = make_error(ErrorOpcode::IoFailure, "cannot connect to any DERP relay");
   for (const auto& node : candidates) {
-    auto relay = std::make_shared<DerpRelayClient>(key, node, resource);
-    auto connected = relay->connect(sw);
+    DerpRelayClient relay(key, node, resource);
+    auto connected = relay.connect(sw);
     if (connected) {
       return relay;
     }

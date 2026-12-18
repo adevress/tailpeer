@@ -1,7 +1,6 @@
 #include <tailpeer/addr.hpp>
 
 #include <algorithm>
-#include <cstdio>
 #include <string>
 
 #include <fmt/format.h>
@@ -15,6 +14,7 @@ namespace {
 
 constexpr std::uint8_t k_ula_prefix[6] = {0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0};
 constexpr std::uint8_t k_nat64_prefix[12] = {0x00, 0x64, 0xff, 0x9b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+constexpr std::size_t k_max_addr_text_length = 64U * 1024U;
 
 std::string json_escape(std::string_view value) {
   std::string out;
@@ -204,11 +204,17 @@ Result<DerpNode> decode_node(cbor::Reader& reader) {
       if (!value) {
         return tl::unexpected(value.error());
       }
+      if (*value < -1 || *value > 65535) {
+        return tl::unexpected(make_error(ErrorOpcode::InvalidAddress, "STUN port out of range"));
+      }
       node.stun_port = static_cast<std::int32_t>(*value);
     } else if (*key == "d") {
       const auto value = reader.integer();
       if (!value) {
         return tl::unexpected(value.error());
+      }
+      if (*value < 0 || *value > 65535) {
+        return tl::unexpected(make_error(ErrorOpcode::InvalidAddress, "DERP port out of range"));
       }
       node.derp_port = static_cast<std::int32_t>(*value);
     } else if (*key == "x") {
@@ -288,6 +294,7 @@ Result<ConnInfo> decode_conn_info(std::span<const std::uint8_t> raw, std::pmr::m
     return tl::unexpected(count.error());
   }
   ConnInfo info(resource);
+  bool has_server_public = false;
   bool has_psk = false;
   std::size_t psk_length = 0;
   for (std::uint64_t i = 0; i < *count; i += 1) {
@@ -306,6 +313,7 @@ Result<ConnInfo> decode_conn_info(std::span<const std::uint8_t> raw, std::pmr::m
       KeyBytes bytes{};
       std::copy(value->begin(), value->end(), bytes.begin());
       info.server_public = NodePublic{bytes};
+      has_server_public = true;
     } else if (*key == "k") {
       const auto value = reader.bytes(resource);
       if (!value) {
@@ -364,6 +372,9 @@ Result<ConnInfo> decode_conn_info(std::span<const std::uint8_t> raw, std::pmr::m
   }
   if (!reader.at_end()) {
     return tl::unexpected(make_error(ErrorOpcode::InvalidAddress, "trailing bytes after CBOR address"));
+  }
+  if (!has_server_public) {
+    return tl::unexpected(make_error(ErrorOpcode::InvalidAddress, "tailcat address is missing server public key"));
   }
   if (has_psk) {
     const std::size_t expected = info.hybrid ? 16U : 32U;
@@ -543,6 +554,9 @@ Result<Addr> Addr::resolve(const DerpMap& map) const {
 }
 
 Result<ConnInfo> parse_addr(std::string_view text, std::pmr::memory_resource* resource) {
+  if (text.size() > k_max_addr_text_length) {
+    return tl::unexpected(make_error(ErrorOpcode::InvalidAddress, "tailcat address exceeds maximum length"));
+  }
   if (!text.starts_with("tc")) {
     return tl::unexpected(make_error(ErrorOpcode::InvalidAddress, "tailcat address doesn't start with \"tc\""));
   }

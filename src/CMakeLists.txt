@@ -109,6 +109,7 @@ set(TAILPEER_HEADERS
   tailpeer/blake2s.hpp
   tailpeer/cbor_codec.hpp
   tailpeer/crypto.hpp
+  tailpeer/endian.hpp
   tailpeer/log.hpp
 )
 

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory_resource>
+#include <optional>
 #include <string>
 
 #include <dojio/dojio_memory.hpp>

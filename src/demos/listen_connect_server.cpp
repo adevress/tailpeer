@@ -1,9 +1,11 @@
 // Tailpeer listen/connect example -- direct-style server side.
 
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 #include <dojio/fiber.hpp>
@@ -18,10 +20,20 @@ using namespace tailpeer;
 } // namespace
 
 int main(int argc, char** argv) {
-  const auto port = argc > 1 ? static_cast<std::uint16_t>(std::atoi(argv[1])) : static_cast<std::uint16_t>(1234);
+  std::uint16_t port = 1234;
+  if (argc > 1) {
+    const std::string_view port_text(argv[1]);
+    std::uint32_t parsed = 0;
+    const auto [ptr, ec] = std::from_chars(port_text.data(), port_text.data() + port_text.size(), parsed);
+    if (ec != std::errc{} || ptr != port_text.data() + port_text.size() || parsed > 65535U) {
+      fmt::print(stderr, "invalid port: {}\n", port_text);
+      return EXIT_FAILURE;
+    }
+    port = static_cast<std::uint16_t>(parsed);
+  }
   int exit_code = 0;
-  std::shared_ptr<Server> keep_server;
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
+    std::shared_ptr<Server> keep_server;
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto server_result = Server::start(sw, ServerOptions{});
       if (!server_result) {
@@ -33,6 +45,8 @@ int main(int argc, char** argv) {
       auto listener_result = keep_server->listen_tcp(port);
       if (!listener_result) {
         fmt::print(stderr, "listen_tcp({}) failed: {}\n", port, listener_result.error().message);
+        keep_server->close();
+        sw.cancel();
         exit_code = 1;
         return;
       }
@@ -40,14 +54,29 @@ int main(int argc, char** argv) {
       fmt::print("listening on tailnet port {}\n", port);
       fmt::print("server address: {}\n", keep_server->tailcat_addr().str());
       std::fflush(stdout);
+      auto active = std::make_shared<std::uint64_t>(0U);
+      constexpr std::uint64_t k_max_connections = 64U;
       dojio::effio::Switch* sw_ptr = &sw;
-      sw_ptr->fork([listener, sw_ptr] {
+      sw_ptr->fork([listener, sw_ptr, active] {
         while (true) {
           auto accepted = listener->accept_tcp();
           if (!accepted) {
             return;
           }
-          sw_ptr->fork([stream = std::move(*accepted)]() mutable {
+          if (*active >= k_max_connections) {
+            accepted->close();
+            continue;
+          }
+          *active += 1U;
+          sw_ptr->fork([stream = std::move(*accepted), active]() mutable {
+            struct Guard {
+              std::shared_ptr<std::uint64_t> count;
+              ~Guard() {
+                if (*count > 0U) {
+                  *count -= 1U;
+                }
+              }
+            } guard{active};
             std::vector<std::byte> buffer(16 * 1024);
             while (true) {
               auto read = stream.read(buffer);

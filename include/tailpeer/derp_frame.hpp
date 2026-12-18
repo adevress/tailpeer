@@ -43,8 +43,7 @@ struct DerpFrame {
 /// Incremental parser for a DERP byte stream.
 class DerpFrameParser {
 public:
-  explicit DerpFrameParser(std::pmr::memory_resource* resource = default_resource())
-      : resource_(resource), buffer_(resource) {}
+  explicit DerpFrameParser(std::pmr::memory_resource* resource = default_resource()) : buffer_(resource) {}
 
   /// Appends bytes and returns every complete frame now available.
   [[nodiscard]] Result<PmrVector<DerpFrame>> feed(std::span<const std::uint8_t> bytes,
@@ -53,7 +52,6 @@ public:
   [[nodiscard]] std::size_t buffered() const noexcept { return buffer_.size() - offset_; }
 
 private:
-  std::pmr::memory_resource* resource_;
   PmrVector<std::uint8_t> buffer_;
   std::size_t offset_ = 0; ///< start of the unparsed remainder inside buffer_
 };

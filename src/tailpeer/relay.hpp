@@ -7,7 +7,6 @@
 /// blocking next_event().
 
 #include <cstdint>
-#include <memory>
 #include <memory_resource>
 #include <string>
 #include <string_view>
@@ -15,7 +14,6 @@
 #include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/fiber.hpp>
-#include <dojio/socket.hpp>
 
 #include <tailpeer/detail/fiber_sync.hpp>
 
@@ -55,11 +53,16 @@ struct RelayEvent {
 /// Outbound DERP relay client, used by both tunnel peers.
 class DerpRelayClient {
 public:
+  DerpRelayClient() noexcept = default;
   DerpRelayClient(NodePrivate local_key, RelayNode node, std::pmr::memory_resource* resource = default_resource());
   ~DerpRelayClient();
 
+  DerpRelayClient(DerpRelayClient&&) noexcept;
+  DerpRelayClient& operator=(DerpRelayClient&&) noexcept;
   DerpRelayClient(const DerpRelayClient&) = delete;
   DerpRelayClient& operator=(const DerpRelayClient&) = delete;
+
+  [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(impl_); }
 
   /// Resolves the node, connects TCP, performs TLS + HTTP upgrade (unless the
   /// node is a plaintext test relay) and the DERP client handshake. On success
@@ -91,7 +94,7 @@ public:
 
 private:
   struct Impl;
-  std::shared_ptr<Impl> impl_;
+  dojio::SharedValue<Impl> impl_;
 };
 
 } // namespace tailpeer::detail

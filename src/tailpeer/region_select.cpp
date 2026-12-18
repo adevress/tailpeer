@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "derp_node_util.hpp"
+#include "endian.hpp"
 #include "log.hpp"
 #include "net_util.hpp"
 
@@ -36,18 +37,6 @@ constexpr std::uint64_t k_stun_buffer = 2048;
 
 /// STUN port of a DERP node that leaves STUNPort unset (tailcfg default).
 constexpr std::int32_t k_default_stun_port = 3478;
-
-std::uint16_t read_be16(std::span<const std::uint8_t> data, std::uint64_t offset) {
-  const auto index = static_cast<std::size_t>(offset);
-  return static_cast<std::uint16_t>((static_cast<std::uint16_t>(data[index]) << 8U) |
-                                    static_cast<std::uint16_t>(data[index + 1U]));
-}
-
-std::uint32_t read_be32(std::span<const std::uint8_t> data, std::uint64_t offset) {
-  const auto index = static_cast<std::size_t>(offset);
-  return (static_cast<std::uint32_t>(data[index]) << 24U) | (static_cast<std::uint32_t>(data[index + 1U]) << 16U) |
-         (static_cast<std::uint32_t>(data[index + 2U]) << 8U) | static_cast<std::uint32_t>(data[index + 3U]);
-}
 
 bool is_stun_response(std::span<const std::uint8_t> packet) {
   return packet.size() >= 20U && read_be16(packet, 0U) == k_stun_binding_response &&
@@ -69,7 +58,7 @@ bool region_has_relay(const DerpRegion& region) {
 std::vector<dojio::Ipv4Endpoint> stun_endpoints_for(const DerpRegion& region) {
   std::vector<dojio::Ipv4Endpoint> endpoints;
   for (const auto& node : region.nodes) {
-    if (node.stun_port == -1) {
+    if (node.stun_port < 0 || node.stun_port > 65535) {
       continue;
     }
     const auto port = static_cast<std::uint16_t>(node.stun_port == 0 ? k_default_stun_port : node.stun_port);

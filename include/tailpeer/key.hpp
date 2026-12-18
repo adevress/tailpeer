@@ -52,11 +52,16 @@ private:
   KeyBytes raw_{};
 };
 
-/// 32-byte X25519 private scalar for a node.
+/// 32-byte X25519 private scalar for a node. Zeroized on destruction and move.
 class NodePrivate {
 public:
-  constexpr NodePrivate() = default;
+  NodePrivate() noexcept = default;
   explicit NodePrivate(KeyBytes raw) noexcept;
+  NodePrivate(const NodePrivate& other) noexcept = default;
+  NodePrivate& operator=(const NodePrivate& other) noexcept = default;
+  NodePrivate(NodePrivate&& other) noexcept;
+  NodePrivate& operator=(NodePrivate&& other) noexcept;
+  ~NodePrivate() noexcept;
 
   static NodePrivate generate();
   static Result<NodePrivate> parse(std::string_view text);
@@ -71,11 +76,17 @@ private:
   KeyBytes raw_{};
 };
 
-/// 32-byte X25519 private scalar used for Disco path discovery.
+/// 32-byte X25519 private scalar used for Disco path discovery. Zeroized on
+/// destruction and move.
 class DiscoPrivate {
 public:
-  constexpr DiscoPrivate() = default;
+  DiscoPrivate() noexcept = default;
   explicit DiscoPrivate(KeyBytes raw) noexcept;
+  DiscoPrivate(const DiscoPrivate& other) noexcept = default;
+  DiscoPrivate& operator=(const DiscoPrivate& other) noexcept = default;
+  DiscoPrivate(DiscoPrivate&& other) noexcept;
+  DiscoPrivate& operator=(DiscoPrivate&& other) noexcept;
+  ~DiscoPrivate() noexcept;
 
   static DiscoPrivate generate();
   static Result<DiscoPrivate> parse(std::string_view text);
@@ -89,11 +100,17 @@ private:
   KeyBytes raw_{};
 };
 
-/// WireGuard pre-shared key.  In hybrid mode only the first 16 bytes are used.
+/// WireGuard pre-shared key. In hybrid mode only the first 16 bytes are used.
+/// Zeroized on destruction and move.
 class PresharedKey {
 public:
-  constexpr PresharedKey() = default;
-  explicit constexpr PresharedKey(KeyBytes raw) noexcept : raw_(raw) {}
+  PresharedKey() noexcept = default;
+  explicit PresharedKey(KeyBytes raw) noexcept;
+  PresharedKey(const PresharedKey& other) noexcept = default;
+  PresharedKey& operator=(const PresharedKey& other) noexcept = default;
+  PresharedKey(PresharedKey&& other) noexcept;
+  PresharedKey& operator=(PresharedKey&& other) noexcept;
+  ~PresharedKey() noexcept;
 
   static PresharedKey generate();
   static Result<PresharedKey> parse(std::string_view text);

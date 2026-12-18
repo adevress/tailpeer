@@ -13,11 +13,14 @@
 #include <utility>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/fiber.hpp>
 #include <dojio/operations.hpp>
 #include <fmt/format.h>
 
+#include "crypto.hpp"
 #include "log.hpp"
 #include "net_util.hpp"
 
@@ -29,6 +32,8 @@ constexpr std::size_t k_read_buffer_size = 8U * 1024U;
 constexpr std::uint64_t k_max_line_length = 64U * 1024U;
 constexpr std::uint64_t k_max_ls_entries = 10000U;
 constexpr std::uint64_t k_max_upload_size = 1024ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t k_max_download_size = 1024ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t k_max_concurrent_connections = 64U;
 constexpr std::size_t k_no_newline = static_cast<std::size_t>(-1);
 
 std::string trim(std::string_view text) {
@@ -43,31 +48,70 @@ std::string trim(std::string_view text) {
   return std::string(text.substr(begin, end - begin));
 }
 
-std::string safe_join(const std::string& root, std::string_view relative) {
+bool has_control_newline(std::string_view text) noexcept {
+  for (const char c : text) {
+    if (c == '\n' || c == '\r' || c == '\0') {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool is_inside_root(const std::string& base_text, const std::string& target_text) noexcept {
+  if (target_text == base_text) {
+    return true;
+  }
+  if (base_text == "/") {
+    return !target_text.empty() && target_text[0] == '/';
+  }
+  return target_text.size() > base_text.size() && target_text.compare(0, base_text.size(), base_text) == 0 &&
+         target_text[base_text.size()] == std::filesystem::path::preferred_separator;
+}
+
+Result<std::string> safe_join(const std::string& root, std::string_view relative, bool clamp_lexical_traversal) {
+  if (has_control_newline(relative)) {
+    return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "path contains invalid control characters"));
+  }
   std::error_code error;
   std::filesystem::path base = std::filesystem::weakly_canonical(std::filesystem::path(root), error);
-  if (error) {
-    base = std::filesystem::absolute(std::filesystem::path(root), error).lexically_normal();
-  }
-  if (base.empty()) {
-    base = std::filesystem::path(".");
+  if (error || base.empty()) {
+    return tl::unexpected(make_error(ErrorOpcode::IoFailure, "cannot resolve served root directory"));
   }
   std::filesystem::path path(relative);
   if (path.is_absolute()) {
     path = path.relative_path();
   }
-  std::filesystem::path joined = (base / path).lexically_normal();
+  const std::filesystem::path joined = (base / path).lexically_normal();
+  const std::string base_text = base.string();
+  const bool lexically_inside = is_inside_root(base_text, joined.string());
+  if (!lexically_inside) {
+    if (clamp_lexical_traversal) {
+      return base_text;
+    }
+    return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "path escapes served root"));
+  }
   std::filesystem::path canonical_target = std::filesystem::weakly_canonical(joined, error);
   if (error) {
-    canonical_target = joined;
+    return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "cannot canonicalize requested path"));
   }
-  const std::string base_text = base.string();
   const std::string target_text = canonical_target.string();
-  const bool inside =
-      target_text == base_text ||
-      (target_text.size() > base_text.size() && target_text.compare(0, base_text.size(), base_text) == 0 &&
-       target_text[base_text.size()] == std::filesystem::path::preferred_separator);
-  return inside ? target_text : base_text;
+  if (!is_inside_root(base_text, target_text)) {
+    return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "path escapes served root via symlink"));
+  }
+  return target_text;
+}
+
+std::string random_dropbox_name() {
+  std::array<std::uint8_t, 16> bytes{};
+  crypto::random_bytes(bytes);
+  static constexpr char k_hex[] = "0123456789abcdef";
+  std::string name = "upload-";
+  name.reserve(7U + 32U);
+  for (const std::uint8_t byte : bytes) {
+    name.push_back(k_hex[(byte >> 4U) & 0x0FU]);
+    name.push_back(k_hex[byte & 0x0FU]);
+  }
+  return name;
 }
 
 bool has_read_access(FileServeMode mode) { return mode == FileServeMode::ReadOnly || mode == FileServeMode::ReadWrite; }
@@ -238,7 +282,11 @@ Result<void> serve_ls(TcpStream& stream, const FileServiceConfig& config, const 
   if (!has_read_access(config.mode)) {
     return write_text(stream, "ERROR read disabled\n");
   }
-  const auto full = safe_join(config.directory, path);
+  const auto full_result = safe_join(config.directory, path, true);
+  if (!full_result) {
+    return write_text(stream, "ERROR invalid path\n");
+  }
+  const std::string& full = *full_result;
   std::string response;
   response.reserve(256U);
   std::uint64_t entries = 0;
@@ -248,20 +296,30 @@ Result<void> serve_ls(TcpStream& stream, const FileServiceConfig& config, const 
       if (entries >= k_max_ls_entries || error) {
         break;
       }
-      entries += 1U;
       const auto name = entry.path().filename().string();
+      if (has_control_newline(name) || name.find('\t') != std::string::npos) {
+        continue;
+      }
+      entries += 1U;
+      std::error_code entry_error;
       std::uint64_t size = 0;
-      const bool is_dir = entry.is_directory(error);
-      if (!is_dir) {
-        size = static_cast<std::uint64_t>(entry.file_size(error));
+      const bool is_dir = entry.is_directory(entry_error);
+      if (!entry_error && !is_dir) {
+        const auto file_sz = entry.file_size(entry_error);
+        if (!entry_error) {
+          size = static_cast<std::uint64_t>(file_sz);
+        }
       }
       fmt::format_to(std::back_inserter(response), "{}\t{}\t{}\t{}\n", name, size, is_dir ? "d" : "f",
                      is_dir ? "1" : "0");
     }
   } else if (std::filesystem::exists(full, error)) {
     const auto name = std::filesystem::path(full).filename().string();
-    const auto size = static_cast<std::uint64_t>(std::filesystem::file_size(full, error));
-    fmt::format_to(std::back_inserter(response), "{}\t{}\tf\t0\n", name, size);
+    if (!has_control_newline(name) && name.find('\t') == std::string::npos) {
+      std::error_code size_error;
+      const auto size = static_cast<std::uint64_t>(std::filesystem::file_size(full, size_error));
+      fmt::format_to(std::back_inserter(response), "{}\t{}\tf\t0\n", name, size_error ? 0ULL : size);
+    }
   } else {
     response = "ERROR not found\n";
   }
@@ -275,26 +333,33 @@ Result<void> serve_get(TcpStream& stream, const FileServiceConfig& config, const
   if (!has_read_access(config.mode)) {
     return write_text(stream, "ERROR read disabled\n");
   }
-  const auto full = safe_join(config.directory, path);
-  std::error_code error;
-  if (!std::filesystem::is_regular_file(full, error)) {
+  const auto full_result = safe_join(config.directory, path, false);
+  if (!full_result) {
+    return write_text(stream, "ERROR invalid path\n");
+  }
+  const std::string& full = *full_result;
+  // Open with O_NOFOLLOW and fstat the opened descriptor to prevent TOCTOU
+  // symlink/file swaps between validation and read.
+  auto opened = open_file(full, O_RDONLY | O_NOFOLLOW, 0U);
+  if (!opened) {
     return write_text(stream, "ERROR not found\n");
   }
-  const auto size = static_cast<std::uint64_t>(std::filesystem::file_size(full, error));
-  if (error) {
-    return write_text(stream, "ERROR stat failed\n");
+  const dojio::FileDescriptor fd = *opened;
+  struct stat st{};
+  if (::fstat(fd.value(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    close_file(fd);
+    return write_text(stream, "ERROR not found\n");
   }
+  const auto size = static_cast<std::uint64_t>(st.st_size);
   detail::log(LogLevel::Debug, "files: server sending \"{}\" ({} bytes)", full, size);
   if (auto header = write_text(stream, fmt::format("SIZE {}\n", size)); !header) {
+    close_file(fd);
     return header;
   }
-  auto opened = open_file(full, O_RDONLY, 0U);
-  if (!opened) {
-    return tl::unexpected(opened.error());
-  }
-  const dojio::FileDescriptor fd = *opened;
-  for (;;) {
-    auto chunk = dojio::effio::read(fd, PmrVector<std::byte>(k_transfer_chunk, resource));
+  std::uint64_t remaining = size;
+  while (remaining > 0U) {
+    const std::size_t to_read = static_cast<std::size_t>(std::min<std::uint64_t>(k_transfer_chunk, remaining));
+    auto chunk = dojio::effio::read(fd, PmrVector<std::byte>(to_read, resource));
     if (!chunk) {
       close_file(fd);
       return tl::unexpected(detail::from_dojio_error(chunk.error(), "cannot read the served file"));
@@ -307,6 +372,7 @@ Result<void> serve_get(TcpStream& stream, const FileServiceConfig& config, const
       close_file(fd);
       return written;
     }
+    remaining -= std::min<std::uint64_t>(remaining, chunk->size);
   }
   close_file(fd);
   return {};
@@ -317,35 +383,60 @@ Result<void> serve_put(TcpStream& stream, StreamReader& reader, const FileServic
   if (!has_write_access(config.mode)) {
     return write_text(stream, "ERROR write disabled\n");
   }
-  const auto full = safe_join(config.directory, path);
-  detail::log(LogLevel::Debug, "files: server receiving \"{}\"", full);
-  if (auto ready = write_text(stream, "READY\n"); !ready) {
-    return ready;
+  std::string full;
+  std::int32_t open_flags = O_WRONLY | O_CREAT | O_NOFOLLOW;
+  if (config.mode == FileServeMode::WriteOnly || config.mode == FileServeMode::WriteOnlyPlus) {
+    // Drop-box hardening (doc/SECURITY.md): in write-only modes, ignore the
+    // sender's filename and store every upload under a fresh server-chosen name
+    // with O_EXCL so existing files cannot be overwritten or probed.
+    const auto root_result = safe_join(config.directory, ".", false);
+    if (!root_result) {
+      return write_text(stream, "ERROR invalid path\n");
+    }
+    full = (std::filesystem::path(*root_result) / random_dropbox_name()).string();
+    open_flags |= O_EXCL;
+  } else {
+    const auto full_result = safe_join(config.directory, path, false);
+    if (!full_result) {
+      return write_text(stream, "ERROR invalid path\n");
+    }
+    full = *full_result;
+    open_flags |= O_TRUNC;
   }
-  auto opened = open_file(full, O_WRONLY | O_CREAT | O_TRUNC, 0644U);
+  detail::log(LogLevel::Debug, "files: server receiving \"{}\"", full);
+  auto opened = open_file(full, open_flags, 0644U);
   if (!opened) {
-    return tl::unexpected(opened.error());
+    return write_text(stream, "ERROR cannot open target\n");
   }
   const dojio::FileDescriptor fd = *opened;
+  const auto cleanup_partial = [&full, fd]() {
+    close_file(fd);
+    std::error_code ec;
+    std::filesystem::remove(full, ec);
+  };
+  if (auto ready = write_text(stream, "READY\n"); !ready) {
+    cleanup_partial();
+    return ready;
+  }
   PmrVector<std::byte> buffer(k_transfer_chunk, resource);
   std::uint64_t total = 0;
   for (;;) {
     auto chunk = reader.read(std::span<std::byte>(buffer.data(), buffer.size()));
     if (!chunk) {
-      close_file(fd);
+      cleanup_partial();
       return tl::unexpected(chunk.error());
     }
     if (*chunk == 0U) {
       break;
     }
     if (total > k_max_upload_size || *chunk > k_max_upload_size - total) {
-      close_file(fd);
+      cleanup_partial();
       return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "upload exceeds the maximum file size"));
     }
     total += *chunk;
     const auto bytes = std::span<const std::byte>(buffer.data(), static_cast<std::size_t>(*chunk));
     if (auto written = detail::file_write_all(fd, bytes); !written) {
-      close_file(fd);
+      cleanup_partial();
       return tl::unexpected(written.error());
     }
   }
@@ -431,6 +522,9 @@ Result<std::string> read_reply_line(StreamReader& reader) {
 Result<CopyStats> download_file(TcpStream& stream, StreamReader& reader, const CpOptions& options,
                                 std::pmr::memory_resource* resource) {
   const std::string& remote_path = options.sources.front();
+  if (has_control_newline(remote_path)) {
+    return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "remote path contains invalid newline character"));
+  }
   detail::log(LogLevel::Debug, "files: client requesting GET \"{}\" -> \"{}\"", remote_path, options.target);
   if (auto sent = write_text(stream, fmt::format("GET {}\n", remote_path)); !sent) {
     return tl::unexpected(sent.error());
@@ -443,6 +537,9 @@ Result<CopyStats> download_file(TcpStream& stream, StreamReader& reader, const C
   if (!size) {
     return tl::unexpected(make_error(ErrorOpcode::IoFailure, "malformed SIZE response"));
   }
+  if (*size > k_max_download_size) {
+    return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "download exceeds the maximum file size"));
+  }
   auto opened = open_file(options.target, O_WRONLY | O_CREAT | O_TRUNC, 0644U);
   if (!opened) {
     return tl::unexpected(opened.error());
@@ -451,7 +548,8 @@ Result<CopyStats> download_file(TcpStream& stream, StreamReader& reader, const C
   PmrVector<std::byte> buffer(k_transfer_chunk, resource);
   std::uint64_t received = 0;
   while (received < *size) {
-    auto chunk = reader.read(std::span<std::byte>(buffer.data(), buffer.size()));
+    const std::size_t to_read = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), *size - received));
+    auto chunk = reader.read(std::span<std::byte>(buffer.data(), to_read));
     if (!chunk) {
       close_file(fd);
       return tl::unexpected(chunk.error());
@@ -473,6 +571,9 @@ Result<CopyStats> download_file(TcpStream& stream, StreamReader& reader, const C
 
 Result<CopyStats> upload_file(TcpStream& stream, StreamReader& reader, const CpOptions& options,
                               std::pmr::memory_resource* resource) {
+  if (has_control_newline(options.target)) {
+    return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "remote target contains invalid newline character"));
+  }
   const std::string& local_path = options.sources.front();
   detail::log(LogLevel::Debug, "files: client uploading \"{}\" -> \"{}\"", local_path, options.target);
   if (auto sent = write_text(stream, fmt::format("PUT {}\n", options.target)); !sent) {
@@ -556,16 +657,32 @@ Result<void> attach_file_service(dojio::effio::Switch& sw, Server& server, FileS
   }
   detail::log(LogLevel::Debug, "files: service listening on tunnel port {}", config.port);
   // The accept loop belongs to sw; each accepted stream is served by its own
-  // fiber forked into the same switch, with the stream and the config captured
-  // by value so no fiber outlives what it references.
-  sw.fork([&sw, listener = std::move(*listener), config, resource]() mutable {
+  // fiber forked into the same switch (bounded by k_max_concurrent_connections),
+  // with the stream and config captured by value so no fiber outlives what it
+  // references.
+  auto active_connections = dojio::SharedValue<std::uint64_t>::make_with_allocator(resource, 0U);
+  sw.fork([&sw, listener = std::move(*listener), config, resource, active_connections]() mutable {
     for (;;) {
       auto accepted = listener.accept_tcp();
       if (!accepted) {
         detail::log(LogLevel::Warn, "files: accept failed: {}", accepted.error().message);
         return;
       }
-      sw.fork([stream = std::move(*accepted), config, resource]() mutable {
+      if (*active_connections >= k_max_concurrent_connections) {
+        detail::log(LogLevel::Warn, "files: rejecting connection (limit {} reached)", k_max_concurrent_connections);
+        accepted->close();
+        continue;
+      }
+      *active_connections += 1U;
+      sw.fork([stream = std::move(*accepted), config, resource, active_connections]() mutable {
+        struct ActiveGuard {
+          dojio::SharedValue<std::uint64_t> count;
+          ~ActiveGuard() {
+            if (*count > 0U) {
+              *count -= 1U;
+            }
+          }
+        } guard{active_connections};
         serve_connection(std::move(stream), config, resource);
       });
     }
@@ -575,6 +692,9 @@ Result<void> attach_file_service(dojio::effio::Switch& sw, Server& server, FileS
 
 Result<PmrVector<RemoteFileEntry>> list_files(Client& client, const LsOptions& options,
                                               std::pmr::memory_resource* resource) {
+  if (has_control_newline(options.remote_path)) {
+    return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "remote path contains invalid newline character"));
+  }
   detail::log(LogLevel::Debug, "files: client requesting LS \"{}\" over the tunnel", options.remote_path);
   auto dialed = client.dial_tcp_port(options.port);
   if (!dialed) {
@@ -602,12 +722,21 @@ Result<PmrVector<RemoteFileEntry>> list_files(Client& client, const LsOptions& o
     if (text.starts_with("ERROR")) {
       return tl::unexpected(make_error(ErrorOpcode::IoFailure, trim(text.substr(5))));
     }
+    if (entries.size() >= k_max_ls_entries) {
+      return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "remote directory listing exceeds entry limit"));
+    }
     // Entry lines are "<name>\t<size>\t<f|d>\t<is_dir>"; the mode and the
     // modification time stay unset, as the server does not report them.
     const auto first = text.find('\t');
+    if (first == std::string::npos) {
+      continue;
+    }
     const auto second = text.find('\t', first + 1U);
+    if (second == std::string::npos) {
+      continue;
+    }
     const auto third = text.find('\t', second + 1U);
-    if (first == std::string::npos || second == std::string::npos || third == std::string::npos) {
+    if (third == std::string::npos) {
       continue;
     }
     RemoteFileEntry entry;

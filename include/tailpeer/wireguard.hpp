@@ -3,7 +3,6 @@
 #include <array>
 #include <cstdint>
 #include <memory_resource>
-#include <optional>
 #include <span>
 
 #include <tailpeer/error.hpp>
@@ -34,6 +33,11 @@ public:
   enum class Role : std::uint8_t { Initiator, Responder };
 
   WireGuardHandshake() = default;
+  ~WireGuardHandshake();
+  WireGuardHandshake(WireGuardHandshake&&) noexcept = default;
+  WireGuardHandshake& operator=(WireGuardHandshake&&) noexcept = default;
+  WireGuardHandshake(const WireGuardHandshake&) = default;
+  WireGuardHandshake& operator=(const WireGuardHandshake&) = default;
 
   static Result<WireGuardHandshake> create_initiator(const NodePrivate& local_private, const NodePublic& peer_public,
                                                      const PresharedKey& preshared_key, std::uint32_t local_index);
@@ -79,9 +83,8 @@ private:
   std::array<std::uint8_t, 32> ephemeral_private_{};
   std::array<std::uint8_t, 32> ephemeral_public_{};
   std::array<std::uint8_t, 32> remote_ephemeral_{};
-  std::array<std::uint8_t, 32> sending_key_{};
-  std::array<std::uint8_t, 32> receiving_key_{};
   std::array<std::uint8_t, 12> last_timestamp_{};
+  bool has_last_timestamp_ = false;
 };
 
 /// Encrypts a plaintext packet into a WireGuard Type 4 transport message.

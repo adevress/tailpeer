@@ -13,6 +13,7 @@
 #include <tailpeer/meow.hpp>
 
 #include "derp_fetch.hpp"
+#include "derp_node_util.hpp"
 #include "host_resolve.hpp"
 #include "log.hpp"
 #include "net_util.hpp"
@@ -26,6 +27,24 @@ namespace tailpeer {
 namespace detail {
 
 constexpr auto k_setup_timeout = std::chrono::seconds{20};
+
+bool is_loopback_host(std::string_view host) noexcept {
+  if (host == "localhost" || host == "::1" || host == "[::1]") {
+    return true;
+  }
+  if (const auto v4 = dojio::Ipv4Endpoint::parse(host, 0U)) {
+    return ((v4->address >> 24U) & 0xFFU) == 127U;
+  }
+  if (const auto v6 = dojio::Ipv6Endpoint::parse(host, 0U)) {
+    for (std::size_t i = 0; i < 15U; i += 1U) {
+      if (v6->address[i] != 0U) {
+        return false;
+      }
+    }
+    return v6->address[15] == 1U;
+  }
+  return false;
+}
 
 class ClientImpl {
 public:
@@ -42,10 +61,29 @@ public:
     info_ = *parsed;
     server_key_ = info_.server_public;
     psk_ = info_.preshared_key;
+    if (server_key_.is_zero()) {
+      return tl::unexpected(make_error(ErrorOpcode::InvalidAddress, "tailcat address has a zero server public key"));
+    }
     if (info_.server_disco_public.is_zero()) {
       return tl::unexpected(
           make_error(ErrorOpcode::InvalidAddress,
                      "legacy tailcat address lacks a separate disco key; regenerate it with an updated server"));
+    }
+    if (psk_.is_zero() && !options_.allow_unencrypted) {
+      return tl::unexpected(
+          make_error(ErrorOpcode::InvalidAddress,
+                     "tailcat address lacks a preshared key; enable allow_unencrypted to permit cleartext tunnels"));
+    }
+    if (!options_.allow_insecure_for_tests) {
+      for (const auto& reg : info_.region) {
+        for (const auto& node : reg.nodes) {
+          if (node.insecure_for_tests && !is_loopback_host(node_transport_host(node))) {
+            return tl::unexpected(
+                make_error(ErrorOpcode::InvalidAddress,
+                           "refusing plaintext insecure_for_tests relay on non-loopback host from address"));
+          }
+        }
+      }
     }
     if (options_.key.is_zero()) {
       key_ = NodePrivate::generate();
@@ -121,18 +159,19 @@ public:
     ms_options.disable_derp_fallback = options_.disable_derp_fallback;
     ms_options.udp_nat_gateway = options_.udp_nat_gateway;
     ms_options.stun_servers = std::move(*stun);
-    magicsock_ = Magicsock::create(key_, ms_options, resource_);
-    auto ms_started = magicsock_->start(sw);
+    magicsock_ = Magicsock(key_, ms_options, resource_);
+    auto ms_started = magicsock_.start(sw);
     if (!ms_started) {
       return tl::unexpected(ms_started.error());
     }
-    magicsock_->add_peer(server_key_, info_.server_disco_public);
+    magicsock_.add_peer(server_key_, info_.server_disco_public);
 
     auto relay = detail::connect_relay(region_, key_, "client", resource_, sw);
     if (!relay) {
       return tl::unexpected(relay.error());
     }
-    relay_ = *relay;
+    relay_ = std::move(*relay);
+    relay_generation_ += 1U;
     ensure_session();
 
     // Meow handshake, with 1s retransmission until the deadline.
@@ -149,6 +188,9 @@ public:
       const auto wait = std::min<std::chrono::nanoseconds>(std::chrono::seconds{1}, deadline - now);
       auto event = dojio::effio::with_timeout(wait, [this] { return relay_->next_event(); });
       if (!event) {
+        if (closed_ || dojio::effio::check_cancelled()) {
+          return tl::unexpected(make_error(ErrorOpcode::Cancelled, "client setup cancelled"));
+        }
         send_meow_ping();
         continue;
       }
@@ -168,7 +210,7 @@ public:
     }
     ready_ = true;
     meowing_ = false;
-    magicsock_->send_call_me_maybe(server_key_);
+    magicsock_.send_call_me_maybe(server_key_);
     return {};
   }
 
@@ -187,23 +229,24 @@ public:
         }
         continue;
       }
+      const std::uint64_t gen = relay_generation_;
       auto event = relay_->next_event();
       if (!event) {
         if (closed_) {
           return;
         }
-        schedule_relay_reconnect(relay_.get(), "DERP relay closed");
+        schedule_relay_reconnect(gen, "DERP relay closed");
         continue;
       }
-      handle_relay_event(std::move(*event));
+      handle_relay_event(std::move(*event), gen);
     }
   }
 
-  void schedule_relay_reconnect(const void* expected_relay, std::string_view reason) {
+  void schedule_relay_reconnect(std::uint64_t expected_generation, std::string_view reason) {
     if (closed_) {
       return;
     }
-    if (expected_relay != nullptr && relay_.get() != expected_relay) {
+    if (expected_generation != 0U && relay_generation_ != expected_generation) {
       return;
     }
     log(LogLevel::Warn, "client: {}; scheduling relay reconnect", reason);
@@ -225,20 +268,18 @@ public:
     const auto now = std::chrono::steady_clock::now();
     if (now < reconnect_not_before_) {
       auto slept = dojio::effio::sleep(reconnect_not_before_ - now);
-      if (!slept && closed_) {
-        return false;
-      }
-      if (closed_) {
+      if (!slept || closed_ || dojio::effio::check_cancelled()) {
         return false;
       }
     }
     log(LogLevel::Info, "client: reconnecting to the DERP relay");
     auto relay = detail::connect_relay(region_, key_, "client", resource_, *inner_switch_);
     if (!relay) {
-      schedule_relay_reconnect(nullptr, relay.error().message);
+      schedule_relay_reconnect(0U, relay.error().message);
       return true;
     }
-    relay_ = *relay;
+    relay_ = std::move(*relay);
+    relay_generation_ += 1U;
     reconnect_attempt_ = 0;
     reconnect_not_before_ = {};
     meowing_ = true;
@@ -246,7 +287,7 @@ public:
     return true;
   }
 
-  void handle_relay_event(RelayEvent event) {
+  void handle_relay_event(RelayEvent event, std::uint64_t generation) {
     if (closed_) {
       return;
     }
@@ -257,7 +298,7 @@ public:
       }
       if (is_disco_payload(event.payload)) {
         if (magicsock_) {
-          magicsock_->handle_derp_packet(server_key_, std::move(event.payload));
+          magicsock_.handle_derp_packet(server_key_, std::move(event.payload));
         }
         return;
       }
@@ -285,7 +326,7 @@ public:
       send_meow_ping();
       return;
     case RelayEvent::Type::Closed:
-      schedule_relay_reconnect(relay_.get(),
+      schedule_relay_reconnect(generation,
                                event.error.message.empty() ? "DERP relay connection closed" : event.error.message);
       return;
     }
@@ -293,7 +334,7 @@ public:
 
   void magicsock_data_loop() {
     while (!closed_) {
-      auto packet = magicsock_->recv_data();
+      auto packet = magicsock_.recv_data();
       if (!packet) {
         break;
       }
@@ -305,7 +346,7 @@ public:
 
   void magicsock_derp_loop() {
     while (!closed_) {
-      auto outbound = magicsock_->recv_derp_outbound();
+      auto outbound = magicsock_.recv_derp_outbound();
       if (!outbound) {
         break;
       }
@@ -319,7 +360,7 @@ public:
     auto last_meow = std::chrono::steady_clock::now();
     while (!closed_) {
       auto slept = dojio::effio::sleep(std::chrono::milliseconds{20});
-      if (!slept && closed_) {
+      if (!slept || closed_ || dojio::effio::check_cancelled()) {
         break;
       }
       const auto now = std::chrono::steady_clock::now();
@@ -343,12 +384,14 @@ public:
     if (session_) {
       return;
     }
-    transport_ = std::make_shared<MagicsockTransport>(magicsock_, server_key_);
-    session_ = std::make_shared<TunnelSession>(*transport_, key_.public_key(), server_key_, psk_, resource_);
+    transport_.emplace(magicsock_, server_key_);
+    std::pmr::polymorphic_allocator<TunnelSession> alloc{resource_};
+    session_ = dojio::BoxPtr<TunnelSession>::make_with_allocator(alloc, *transport_, key_.public_key(), server_key_,
+                                                                 psk_, resource_);
   }
 
   void drop_session_if_no_direct_path() {
-    if (!magicsock_ || magicsock_->peer_state(server_key_) != PeerPathState::DirectActive) {
+    if (!magicsock_ || magicsock_.peer_state(server_key_) != PeerPathState::DirectActive) {
       if (session_) {
         session_->close();
       }
@@ -363,7 +406,7 @@ public:
       ready_ = true;
       meowing_ = false;
       if (magicsock_) {
-        magicsock_->send_call_me_maybe(server_key_);
+        magicsock_.send_call_me_maybe(server_key_);
       }
       ready_event_.notify();
     }
@@ -495,23 +538,28 @@ public:
   Result<void> drain_tcp(std::chrono::nanoseconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (session_ && session_->active_streams() > 0U) {
+      if (closed_ || dojio::effio::check_cancelled()) {
+        return tl::unexpected(make_error(ErrorOpcode::Cancelled, "drain_tcp cancelled"));
+      }
       if (std::chrono::steady_clock::now() >= deadline) {
         return tl::unexpected(make_error(ErrorOpcode::Timeout, "drain_tcp timed out"));
       }
-      static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{10}));
+      if (!dojio::effio::sleep(std::chrono::milliseconds{10})) {
+        return tl::unexpected(make_error(ErrorOpcode::Cancelled, "drain_tcp cancelled"));
+      }
     }
     return {};
   }
 
   [[nodiscard]] PeerPathState server_path_state() const {
-    return magicsock_ ? magicsock_->peer_state(server_key_) : PeerPathState::NoPath;
+    return magicsock_ ? magicsock_.peer_state(server_key_) : PeerPathState::NoPath;
   }
 
   [[nodiscard]] std::optional<IpEndpoint> server_direct_endpoint() const {
-    return magicsock_ ? magicsock_->active_endpoint(server_key_) : std::nullopt;
+    return magicsock_ ? magicsock_.active_endpoint(server_key_) : std::nullopt;
   }
 
-  [[nodiscard]] MagicsockStats magicsock_stats() const { return magicsock_ ? magicsock_->stats() : MagicsockStats{}; }
+  [[nodiscard]] MagicsockStats magicsock_stats() const { return magicsock_ ? magicsock_.stats() : MagicsockStats{}; }
 
   [[nodiscard]] NodePublic public_key() const noexcept { return key_.public_key(); }
   [[nodiscard]] bool ready() const noexcept { return ready_; }
@@ -528,7 +576,7 @@ public:
     session_.reset();
     transport_.reset();
     if (magicsock_) {
-      magicsock_->close();
+      magicsock_.close();
     }
     if (relay_) {
       relay_->close();
@@ -548,10 +596,11 @@ public:
   NodePrivate key_{};
   NodePublic server_key_{};
   PresharedKey psk_{};
-  MagicsockPtr magicsock_;
-  std::shared_ptr<DerpRelayClient> relay_;
-  std::shared_ptr<MagicsockTransport> transport_;
-  std::shared_ptr<TunnelSession> session_;
+  Magicsock magicsock_;
+  std::optional<DerpRelayClient> relay_;
+  std::optional<MagicsockTransport> transport_;
+  dojio::BoxPtr<TunnelSession> session_;
+  std::uint64_t relay_generation_ = 0;
 
   dojio::effio::Switch* inner_switch_ = nullptr;
   std::uint32_t reconnect_attempt_ = 0;
@@ -583,12 +632,9 @@ Result<Client> Client::connect(dojio::effio::Switch& sw, ClientOptions options, 
   auto self = impl;
   sw.fork([self]() mutable { self->run_runtime(self); });
 
-  const std::uint64_t seen = impl->setup_event_.generation();
-  while (!impl->setup_done_) {
-    auto waited = impl->setup_event_.wait_since(seen);
-    if (!waited) {
-      return tl::unexpected(waited.error());
-    }
+  if (auto waited = detail::wait_until(impl->setup_event_, [&impl] { return impl->setup_done_; }); !waited) {
+    impl->close();
+    return tl::unexpected(waited.error());
   }
   if (!impl->setup_result_.has_value() || !impl->setup_result_->has_value()) {
     return tl::unexpected(impl->setup_result_.has_value() ? impl->setup_result_->error()
@@ -606,22 +652,59 @@ Client::~Client() {
 Client::Client(Client&&) noexcept = default;
 Client& Client::operator=(Client&&) noexcept = default;
 
-Result<PingResult> Client::ping(std::chrono::nanoseconds timeout) { return impl_->ping(timeout); }
-Result<DiscoPingResult> Client::disco_ping(std::chrono::nanoseconds timeout) { return impl_->disco_ping(timeout); }
+Result<PingResult> Client::ping(std::chrono::nanoseconds timeout) {
+  if (!impl_) {
+    return tl::unexpected(make_error(ErrorOpcode::Closed, "client handle is empty"));
+  }
+  return impl_->ping(timeout);
+}
+Result<DiscoPingResult> Client::disco_ping(std::chrono::nanoseconds timeout) {
+  if (!impl_) {
+    return tl::unexpected(make_error(ErrorOpcode::Closed, "client handle is empty"));
+  }
+  return impl_->disco_ping(timeout);
+}
 Result<TcpStream> Client::dial_tcp_port(std::uint16_t port, std::chrono::nanoseconds timeout) {
+  if (!impl_) {
+    return tl::unexpected(make_error(ErrorOpcode::Closed, "client handle is empty"));
+  }
   return impl_->dial_tcp_port(port, timeout);
 }
 Result<TcpStream> Client::dial_tcp(IpEndpoint dst, std::chrono::nanoseconds timeout) {
+  if (!impl_) {
+    return tl::unexpected(make_error(ErrorOpcode::Closed, "client handle is empty"));
+  }
   return impl_->dial_tcp(std::move(dst), timeout);
 }
-Result<UdpFlow> Client::dial_udp_port(std::uint16_t port) { return impl_->dial_udp_port(port); }
-Result<UdpFlow> Client::dial_udp(IpEndpoint dst) { return impl_->dial_udp(std::move(dst)); }
-Result<void> Client::drain_tcp(std::chrono::nanoseconds timeout) { return impl_->drain_tcp(timeout); }
-NodePublic Client::public_key() const noexcept { return impl_->public_key(); }
-bool Client::ready() const noexcept { return impl_->ready(); }
-PeerPathState Client::server_path_state() const { return impl_->server_path_state(); }
-std::optional<IpEndpoint> Client::server_direct_endpoint() const { return impl_->server_direct_endpoint(); }
-MagicsockStats Client::magicsock_stats() const { return impl_->magicsock_stats(); }
-void Client::close() { impl_->close(); }
+Result<UdpFlow> Client::dial_udp_port(std::uint16_t port) {
+  if (!impl_) {
+    return tl::unexpected(make_error(ErrorOpcode::Closed, "client handle is empty"));
+  }
+  return impl_->dial_udp_port(port);
+}
+Result<UdpFlow> Client::dial_udp(IpEndpoint dst) {
+  if (!impl_) {
+    return tl::unexpected(make_error(ErrorOpcode::Closed, "client handle is empty"));
+  }
+  return impl_->dial_udp(std::move(dst));
+}
+Result<void> Client::drain_tcp(std::chrono::nanoseconds timeout) {
+  if (!impl_) {
+    return tl::unexpected(make_error(ErrorOpcode::Closed, "client handle is empty"));
+  }
+  return impl_->drain_tcp(timeout);
+}
+NodePublic Client::public_key() const noexcept { return impl_ ? impl_->public_key() : NodePublic{}; }
+bool Client::ready() const noexcept { return impl_ && impl_->ready(); }
+PeerPathState Client::server_path_state() const { return impl_ ? impl_->server_path_state() : PeerPathState::NoPath; }
+std::optional<IpEndpoint> Client::server_direct_endpoint() const {
+  return impl_ ? impl_->server_direct_endpoint() : std::nullopt;
+}
+MagicsockStats Client::magicsock_stats() const { return impl_ ? impl_->magicsock_stats() : MagicsockStats{}; }
+void Client::close() {
+  if (impl_) {
+    impl_->close();
+  }
+}
 
 } // namespace tailpeer

@@ -135,6 +135,7 @@ public:
     }
     closed_ = true;
     if (listen_fd_.value() >= 0) {
+      static_cast<void>(::shutdown(listen_fd_.value(), SHUT_RDWR));
       ::close(listen_fd_.value());
       listen_fd_ = dojio::FileDescriptor{};
     }
@@ -142,9 +143,8 @@ public:
       stun_->close();
     }
     for (auto& connection : connections_) {
-      if (connection && !connection->closed_) {
-        connection->closed_ = true;
-        connection->outbound_.close();
+      if (connection) {
+        close_connection(connection);
       }
     }
   }
@@ -184,6 +184,7 @@ private:
                                                DerpFrameType::ServerKey, encode_derp_server_key(key_.public_key())))));
     DerpFrameParser parser;
     PmrVector<std::uint8_t> handshake_buf(4096);
+    std::vector<DerpFrame> post_handshake_frames;
     bool handshook = false;
     while (!handshook && !closed_ && !connection->closed_) {
       auto got =
@@ -198,6 +199,10 @@ private:
         return;
       }
       for (auto& frame : *frames) {
+        if (handshook) {
+          post_handshake_frames.push_back(std::move(frame));
+          continue;
+        }
         if (frame.type == DerpFrameType::ClientInfo) {
           auto info = decode_derp_client_info(key_, frame.payload);
           if (!info) {
@@ -217,7 +222,7 @@ private:
           }
           connection->ready_ = true;
           handshook = true;
-          break;
+          continue;
         }
         if (frame.type == DerpFrameType::Ping) {
           connection->outbound_.push(encode_derp_frame(DerpFrameType::Pong, frame.payload));
@@ -228,9 +233,13 @@ private:
       close_connection(connection);
       return;
     }
+    for (const auto& frame : post_handshake_frames) {
+      handle_frame(connection, frame);
+    }
 
     std::shared_ptr<TestRelay> self = shared_from_this();
-    dojio::effio::Switch::run([self, connection](dojio::effio::Switch& cs) {
+    auto shared_parser = std::make_shared<DerpFrameParser>(std::move(parser));
+    dojio::effio::Switch::run([self, connection, shared_parser](dojio::effio::Switch& cs) {
       dojio::effio::Switch* sw = &cs;
       cs.fork([connection, sw] {
         while (!connection->closed_) {
@@ -244,8 +253,7 @@ private:
         }
         sw->cancel();
       });
-      cs.fork([self, connection, sw] {
-        DerpFrameParser reader_parser;
+      cs.fork([self, connection, sw, shared_parser] {
         PmrVector<std::uint8_t> buffer(16384);
         while (!connection->closed_) {
           auto got = detail::read_some(connection->fd_, std::span<std::uint8_t>(buffer.data(), buffer.size()));
@@ -253,7 +261,7 @@ private:
             break;
           }
           auto frames =
-              reader_parser.feed(std::span<const std::uint8_t>(buffer.data(), static_cast<std::size_t>(*got)));
+              shared_parser->feed(std::span<const std::uint8_t>(buffer.data(), static_cast<std::size_t>(*got)));
           if (!frames) {
             break;
           }
@@ -303,8 +311,10 @@ private:
 
   void route(const std::shared_ptr<ClientConnection>& source, const NodePublic& dest, PmrVector<std::uint8_t> payload) {
     std::shared_ptr<ClientConnection> target;
-    for (const auto& connection : connections_) {
-      if (connection && connection->ready_ && connection->key_ == dest) {
+    // Prefer the most recently connected ready peer if a reconnect overlapped.
+    for (auto it = connections_.rbegin(); it != connections_.rend(); ++it) {
+      const auto& connection = *it;
+      if (connection && connection->ready_ && !connection->closed_ && connection->key_ == dest) {
         target = connection;
         break;
       }

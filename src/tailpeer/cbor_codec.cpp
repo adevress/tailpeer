@@ -1,6 +1,5 @@
 #include "cbor_codec.hpp"
 
-#include <cstring>
 #include <limits>
 
 namespace tailpeer::cbor {
@@ -224,7 +223,12 @@ Result<bool> Reader::is_null() {
 
 bool Reader::next_is_null() const noexcept { return pos_ < data_.size() && data_[pos_] == 0xF6U; }
 
-Result<void> Reader::skip() {
+Result<void> Reader::skip() { return skip_depth(0U); }
+
+Result<void> Reader::skip_depth(std::uint32_t depth) {
+  if (depth >= k_max_skip_depth) {
+    return tl::unexpected(cbor_error("CBOR nesting depth exceeded"));
+  }
   const auto value = peek();
   if (!value) {
     return tl::unexpected(value.error());
@@ -248,7 +252,7 @@ Result<void> Reader::skip() {
     return {};
   case 4U:
     for (std::uint64_t i = 0; i < *length; i += 1) {
-      const auto result = skip();
+      const auto result = skip_depth(depth + 1U);
       if (!result) {
         return result;
       }
@@ -259,7 +263,7 @@ Result<void> Reader::skip() {
       return tl::unexpected(cbor_error("CBOR map length overflow"));
     }
     for (std::uint64_t i = 0; i < *length * 2U; i += 1) {
-      const auto result = skip();
+      const auto result = skip_depth(depth + 1U);
       if (!result) {
         return result;
       }

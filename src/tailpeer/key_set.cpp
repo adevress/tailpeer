@@ -6,6 +6,9 @@ namespace tailpeer {
 
 Result<KeySet> KeySet::parse(std::string_view text) {
   KeySet set;
+  if (text.empty() || text == "none") {
+    return set;
+  }
   std::size_t start = 0;
   while (start <= text.size()) {
     const std::size_t comma = text.find(',', start);

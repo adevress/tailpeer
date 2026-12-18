@@ -9,6 +9,7 @@
 #include <tailpeer/error.hpp>
 #include <tailpeer/key.hpp>
 #include <tailpeer/pmr.hpp>
+#include <tailpeer/secure_zero.hpp>
 
 namespace tailpeer::crypto {
 
@@ -18,8 +19,17 @@ void ensure_initialized();
 
 void random_bytes(std::span<std::uint8_t> out);
 
+/// Securely overwrites sensitive bytes in memory (forwards to tailpeer::secure_zero).
+inline void zeroize(std::span<std::uint8_t> bytes) noexcept { tailpeer::secure_zero(bytes); }
+
+/// Precondition: private_key.size() == 32.
 Digest32 x25519_public(std::span<const std::uint8_t> private_key);
+/// Precondition: private_key.size() == 32 && public_key.size() == 32.
+/// Returns an all-zero digest when X25519 fails (e.g. low-order point).
 Digest32 x25519_shared(std::span<const std::uint8_t> private_key, std::span<const std::uint8_t> public_key);
+/// Checked variant returning InvalidArgument on size mismatch or low-order point.
+[[nodiscard]] Result<Digest32> x25519_shared_checked(std::span<const std::uint8_t> private_key,
+                                                     std::span<const std::uint8_t> public_key);
 
 Digest32 hmac_sha256(std::span<const std::uint8_t> key, std::span<const std::uint8_t> data);
 Digest32 blake2s(std::span<const std::uint8_t> data);

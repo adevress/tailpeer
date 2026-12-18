@@ -63,6 +63,24 @@ void install_diagnostics(bool verbose) {
   });
 }
 
+std::optional<std::uint16_t> parse_port(std::string_view text) noexcept {
+  std::uint32_t port = 0;
+  const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), port);
+  if (ec != std::errc{} || ptr != text.data() + text.size() || port > 65535U) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint16_t>(port);
+}
+
+std::optional<std::int64_t> parse_positive_int(std::string_view text) noexcept {
+  std::int64_t value = 0;
+  const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (ec != std::errc{} || ptr != text.data() + text.size() || value <= 0) {
+    return std::nullopt;
+  }
+  return value;
+}
+
 std::optional<IpEndpoint> parse_nat_gateway_env() {
   const char* env = std::getenv("TAILPEER_NAT_GATEWAY");
   if (env == nullptr || env[0] == '\0') {
@@ -167,9 +185,9 @@ int main(int argc, char** argv) {
   }
 
   int exit_code = 0;
-  std::shared_ptr<Server> keep_server;
-  std::shared_ptr<StunServer> keep_stun;
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
+    std::shared_ptr<Server> keep_server;
+    std::shared_ptr<StunServer> keep_stun;
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       if (command == "ping") {
         if (argc < 3) {
@@ -190,7 +208,13 @@ int main(int argc, char** argv) {
           if (flag == "--debug-path") {
             debug_path = true;
           } else if (flag == "--timeout" && i + 1 < argc) {
-            timeout = std::chrono::seconds{std::atoi(argv[i + 1])};
+            const auto secs = parse_positive_int(argv[i + 1]);
+            if (!secs) {
+              fmt::print(stderr, "invalid --timeout value: {}\n", argv[i + 1]);
+              exit_code = 1;
+              return;
+            }
+            timeout = std::chrono::seconds{*secs};
             i += 1;
           }
         }
@@ -235,8 +259,13 @@ int main(int argc, char** argv) {
           exit_code = 1;
           return;
         }
-        const auto port = static_cast<std::uint16_t>(std::atoi(argv[2]));
-        auto stun = StunServer::start(sw, port);
+        const auto port = parse_port(argv[2]);
+        if (!port) {
+          fmt::print(stderr, "invalid stun port: {}\n", argv[2]);
+          exit_code = 1;
+          return;
+        }
+        auto stun = StunServer::start(sw, *port);
         if (!stun) {
           fmt::print(stderr, "{}\n", stun.error().message);
           exit_code = 1;
@@ -270,7 +299,13 @@ int main(int argc, char** argv) {
             options.derp_map_url = argv[index + 1];
             index += 1;
           } else if (!files_mode && flag == "--port" && index + 1 < argc) {
-            echo_port = static_cast<std::uint16_t>(std::atoi(argv[index + 1]));
+            const auto parsed_port = parse_port(argv[index + 1]);
+            if (!parsed_port) {
+              fmt::print(stderr, "invalid --port value: {}\n", argv[index + 1]);
+              exit_code = 1;
+              return;
+            }
+            echo_port = *parsed_port;
             index += 1;
           } else if (files_mode && !flag.starts_with("-")) {
             directory = argv[index];
@@ -295,6 +330,8 @@ int main(int argc, char** argv) {
           auto parsed_config = services::FileServiceConfig::parse(directory);
           if (!parsed_config) {
             fmt::print(stderr, "{}\n", parsed_config.error().message);
+            server->close();
+            sw.cancel();
             exit_code = 1;
             return;
           }
@@ -302,6 +339,8 @@ int main(int argc, char** argv) {
           auto attached = services::attach_file_service(sw, *server, config);
           if (!attached) {
             fmt::print(stderr, "{}\n", attached.error().message);
+            server->close();
+            sw.cancel();
             exit_code = 1;
             return;
           }
@@ -328,19 +367,36 @@ int main(int argc, char** argv) {
         auto listener = server->listen_tcp(echo_port);
         if (!listener) {
           fmt::print(stderr, "{}\n", listener.error().message);
+          server->close();
+          sw.cancel();
           exit_code = 1;
           return;
         }
         fmt::print(stderr, "server address: {}\n", server->tailcat_addr().str());
         auto listener_state = std::make_shared<Listener>(std::move(*listener));
+        auto active_echo = std::make_shared<std::uint64_t>(0U);
+        constexpr std::uint64_t k_max_echo_connections = 64U;
         dojio::effio::Switch* sw_ptr = &sw;
-        sw.fork([listener_state, server, sw_ptr] {
+        sw.fork([listener_state, server, sw_ptr, active_echo] {
           while (true) {
             auto accepted = listener_state->accept_tcp();
             if (!accepted) {
               return;
             }
-            sw_ptr->fork([stream = std::move(*accepted)]() mutable {
+            if (*active_echo >= k_max_echo_connections) {
+              accepted->close();
+              continue;
+            }
+            *active_echo += 1U;
+            sw_ptr->fork([stream = std::move(*accepted), active_echo]() mutable {
+              struct Guard {
+                std::shared_ptr<std::uint64_t> count;
+                ~Guard() {
+                  if (*count > 0U) {
+                    *count -= 1U;
+                  }
+                }
+              } guard{active_echo};
               std::vector<std::byte> buffer(16 * 1024);
               while (true) {
                 auto read = stream.read(buffer);
@@ -415,9 +471,21 @@ int main(int argc, char** argv) {
             exit_code = 1;
             return;
           } else if (flag == "-P" && index + 1 < argc) {
-            port = static_cast<std::uint16_t>(std::atoi(argv[++index]));
+            const auto parsed_port = parse_port(argv[++index]);
+            if (!parsed_port) {
+              fmt::print(stderr, "invalid -P port: {}\n", argv[index]);
+              exit_code = 1;
+              return;
+            }
+            port = *parsed_port;
           } else if (flag.starts_with("-P") && flag.size() > 2) {
-            port = static_cast<std::uint16_t>(std::atoi(std::string(flag.substr(2)).c_str()));
+            const auto parsed_port = parse_port(flag.substr(2));
+            if (!parsed_port) {
+              fmt::print(stderr, "invalid -P port: {}\n", flag.substr(2));
+              exit_code = 1;
+              return;
+            }
+            port = *parsed_port;
           } else {
             break;
           }
@@ -458,7 +526,13 @@ int main(int argc, char** argv) {
           options.sources.push_back(source_path.empty() ? "." : std::move(source_path));
           std::filesystem::path local_target(target_arg);
           if (std::filesystem::is_directory(local_target)) {
-            local_target /= std::filesystem::path(options.sources.front()).filename();
+            const auto fname = std::filesystem::path(options.sources.front()).filename();
+            if (fname.empty() || fname == "." || fname == "..") {
+              fmt::print(stderr, "invalid remote filename for directory target\n");
+              exit_code = 1;
+              return;
+            }
+            local_target /= fname;
           }
           options.target = local_target.string();
         }
@@ -472,6 +546,8 @@ int main(int argc, char** argv) {
         auto stats = services::copy_files(client, options);
         if (!stats) {
           fmt::print(stderr, "{}\n", stats.error().message);
+          client.close();
+          sw.cancel();
           exit_code = 1;
           return;
         }
@@ -491,7 +567,13 @@ int main(int argc, char** argv) {
         client_options.udp_nat_gateway = parse_nat_gateway_env();
         services::SendOptions options;
         if (argc >= 4) {
-          options.port = static_cast<std::uint16_t>(std::atoi(argv[3]));
+          const auto parsed_port = parse_port(argv[3]);
+          if (!parsed_port) {
+            fmt::print(stderr, "invalid port: {}\n", argv[3]);
+            exit_code = 1;
+            return;
+          }
+          options.port = *parsed_port;
         }
         auto client_result = Client::connect(sw, client_options);
         if (!client_result) {
@@ -503,6 +585,8 @@ int main(int argc, char** argv) {
         auto stats = services::send_stream(client, options);
         if (!stats) {
           fmt::print(stderr, "{}\n", stats.error().message);
+          client.close();
+          sw.cancel();
           exit_code = 1;
           return;
         }
@@ -550,6 +634,8 @@ int main(int argc, char** argv) {
         auto stats = services::recv_stream(*server, options);
         if (!stats) {
           fmt::print(stderr, "{}\n", stats.error().message);
+          server->close();
+          sw.cancel();
           exit_code = 1;
           return;
         }

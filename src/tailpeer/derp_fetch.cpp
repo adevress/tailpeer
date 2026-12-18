@@ -13,7 +13,6 @@
 #include <dojio/error.hpp>
 #include <dojio/fiber.hpp>
 #include <dojio/result.hpp>
-#include <dojio/timer.hpp>
 #include <fmt/format.h>
 
 #include <kiwaii/http/client.hpp>
@@ -29,6 +28,7 @@ namespace {
 /// Hard cap on a fetched DERP map body; the real map is a few KiB. The kiwaii
 /// client rejects larger bodies before they are buffered.
 constexpr std::uint64_t k_max_derp_map_body = 8U * 1024U * 1024U;
+constexpr std::size_t k_max_cache_entries = 64U;
 
 struct RawCacheEntry {
   std::string body;
@@ -60,6 +60,16 @@ std::optional<RawCacheEntry> cache_get(const std::string& key) {
 
 void cache_put(const std::string& key, std::string body, std::string etag) {
   std::lock_guard<std::mutex> lock(g_cache_mutex);
+  if (g_cache.find(key) == g_cache.end() && g_cache.size() >= k_max_cache_entries) {
+    // Evict the oldest entry so the global cache stays bounded.
+    auto oldest = g_cache.begin();
+    for (auto it = g_cache.begin(); it != g_cache.end(); ++it) {
+      if (it->second.fetched_at < oldest->second.fetched_at) {
+        oldest = it;
+      }
+    }
+    g_cache.erase(oldest);
+  }
   g_cache[key] = RawCacheEntry{std::move(body), std::move(etag), std::chrono::steady_clock::now()};
 }
 

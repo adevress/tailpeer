@@ -601,3 +601,31 @@ TEST_CASE("a Degraded direct path keeps sending heartbeats") {
   REQUIRE(run.has_value());
   CHECK(degraded_ok);
 }
+
+TEST_CASE("Magicsock never promotes a peer from a DERP-relayed Disco Pong") {
+  PeerPathState state_after = PeerPathState::DirectActive;
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
+    const auto options = test_options();
+    const auto key_a = NodePrivate::generate();
+    const auto key_b = NodePrivate::generate();
+    auto ms_a = Magicsock::create(key_a, options);
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      REQUIRE(ms_a->start(sw).has_value());
+      ms_a->add_peer(key_b.public_key(), key_b.disco_public_key());
+
+      // Craft a valid Disco Pong with a reachable loopback source and feed it over DERP.
+      DiscoTxId tx{};
+      tx[0] = 0x42U;
+      auto pong = encode_disco_pong(disco_private_for_node(key_b), key_a.disco_public_key(), tx,
+                                    to_v6(IpEndpoint{dojio::Ipv4Endpoint::loopback(5555)}));
+      REQUIRE(pong.has_value());
+      ms_a->handle_derp_packet(key_b.public_key(), std::move(*pong));
+      state_after = ms_a->peer_state(key_b.public_key());
+      CHECK_FALSE(ms_a->active_endpoint(key_b.public_key()).has_value());
+      ms_a->close();
+      sw.cancel();
+    });
+  });
+  REQUIRE(run.has_value());
+  CHECK(state_after == PeerPathState::NoPath);
+}

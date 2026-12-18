@@ -323,3 +323,97 @@ TEST_CASE("send_stream and recv_stream pipe bytes over the tunnel") {
   REQUIRE(run.has_value());
   CHECK(read_file(output_path) == payload);
 }
+
+TEST_CASE("file service write-only mode prevents overwriting existing files and rejects symlink escapes") {
+  const auto parent = make_temp_dir("wo_symlink_parent");
+  const auto root = parent / "root";
+  std::filesystem::create_directories(root);
+  write_file(root / "precious.txt", "do-not-overwrite");
+  write_file(parent / "outside.txt", "outside-secret");
+  std::filesystem::create_symlink(parent / "outside.txt", root / "escape_link");
+  const auto local_upload = parent / "new_upload.txt";
+  write_file(local_upload, "attacker-payload");
+
+  // 1. WriteOnly mode must store under a server-chosen filename without overwriting precious.txt.
+  auto run_wo = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      auto relay = test_support::TestRelay::create(sw);
+      REQUIRE(relay != nullptr);
+      ServerOptions server_options;
+      server_options.region = relay->region();
+      auto server_result = Server::start(sw, server_options);
+      REQUIRE(server_result.has_value());
+      Server server = std::move(*server_result);
+      services::FileServiceConfig config;
+      config.directory = root.string();
+      config.mode = services::FileServeMode::WriteOnly;
+      REQUIRE(services::attach_file_service(sw, server, config).has_value());
+
+      ClientOptions client_options;
+      client_options.server = server.tailcat_addr();
+      auto client_result = Client::connect(sw, client_options);
+      REQUIRE(client_result.has_value());
+      Client client = std::move(*client_result);
+
+      services::CpOptions upload;
+      upload.direction = services::CopyDirection::Upload;
+      upload.sources.push_back(local_upload.string());
+      upload.target = "precious.txt";
+      auto stats = services::copy_files(client, upload);
+      REQUIRE(stats.has_value());
+      CHECK(read_file(root / "precious.txt") == "do-not-overwrite");
+
+      // Newline protocol injection in path must be rejected client-side.
+      services::CpOptions injected = upload;
+      injected.target = "evil.txt\nGET secret.txt";
+      CHECK_FALSE(services::copy_files(client, injected).has_value());
+
+      client.close();
+      server.close();
+      sw.cancel();
+    });
+  });
+  REQUIRE(run_wo.has_value());
+
+  // 2. ReadWrite mode must reject symlink pointing outside the served root.
+  auto run_symlink = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      auto relay = test_support::TestRelay::create(sw);
+      REQUIRE(relay != nullptr);
+      ServerOptions server_options;
+      server_options.region = relay->region();
+      auto server_result = Server::start(sw, server_options);
+      REQUIRE(server_result.has_value());
+      Server server = std::move(*server_result);
+      services::FileServiceConfig config;
+      config.directory = root.string();
+      config.mode = services::FileServeMode::ReadWrite;
+      REQUIRE(services::attach_file_service(sw, server, config).has_value());
+
+      ClientOptions client_options;
+      client_options.server = server.tailcat_addr();
+      auto client_result = Client::connect(sw, client_options);
+      REQUIRE(client_result.has_value());
+      Client client = std::move(*client_result);
+
+      services::CpOptions download;
+      download.direction = services::CopyDirection::Download;
+      download.sources.push_back("escape_link");
+      download.target = (parent / "stolen_link.txt").string();
+      CHECK_FALSE(services::copy_files(client, download).has_value());
+      CHECK_FALSE(std::filesystem::exists(parent / "stolen_link.txt"));
+
+      services::CpOptions upload;
+      upload.direction = services::CopyDirection::Upload;
+      upload.sources.push_back(local_upload.string());
+      upload.target = "escape_link";
+      CHECK_FALSE(services::copy_files(client, upload).has_value());
+      CHECK(read_file(parent / "outside.txt") == "outside-secret");
+
+      client.close();
+      server.close();
+      sw.cancel();
+    });
+  });
+  REQUIRE(run_symlink.has_value());
+}

@@ -1,7 +1,6 @@
 #include <tailpeer/disco.hpp>
 
 #include <algorithm>
-#include <cstring>
 
 #include "crypto.hpp"
 
@@ -203,10 +202,12 @@ Result<DiscoCallMeMaybe> decode_disco_call_me_maybe(std::span<const std::uint8_t
   if (body.size() % 18U != 0U) {
     return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "malformed call-me-maybe endpoints"));
   }
+  constexpr std::size_t k_max_call_me_maybe_endpoints = 256U;
+  const std::size_t count = std::min<std::size_t>(body.size() / 18U, k_max_call_me_maybe_endpoints);
   DiscoCallMeMaybe message(resource);
-  message.endpoints.reserve(body.size() / 18U);
-  for (std::size_t offset = 0; offset < body.size(); offset += 18U) {
-    message.endpoints.push_back(read_addr(body.subspan(offset, 18), true));
+  message.endpoints.reserve(count);
+  for (std::size_t i = 0; i < count; i += 1U) {
+    message.endpoints.push_back(read_addr(body.subspan(i * 18U, 18U), true));
   }
   return message;
 }

@@ -7,7 +7,6 @@
 #include <string>
 #include <string_view>
 
-#include <dojio/dojio_memory.hpp>
 #include <dojio/fiber.hpp>
 
 #include <tailpeer/client.hpp>
@@ -62,8 +61,8 @@ struct CopyStats {
   std::uint64_t bytes_copied = 0;
 };
 
-/// Attaches the SFTP v3 file service to server on config.port and forks its
-/// accept loop (and one fiber per connection) into sw.
+/// Attaches the tailpeer line-protocol file service (LS/GET/PUT) to server on
+/// config.port and forks its accept loop (and bounded connection fibers) into sw.
 [[nodiscard]] Result<void> attach_file_service(dojio::effio::Switch& sw, Server& server, FileServiceConfig config,
                                                std::pmr::memory_resource* resource = default_resource());
 
