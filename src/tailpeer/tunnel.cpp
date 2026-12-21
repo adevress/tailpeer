@@ -16,6 +16,8 @@
 
 #include <fmt/format.h>
 
+#include <dojio/contracts.hpp>
+
 #include "crypto.hpp"
 #include "endian.hpp"
 #include "log.hpp"
@@ -133,8 +135,9 @@ Result<TunnelFrame> decode_tunnel_frame(std::span<const std::uint8_t> bytes, std
 TunnelSession::TunnelSession(PacketTransport& transport, NodePublic local_key, NodePublic remote_key, PresharedKey psk,
                              std::pmr::memory_resource* resource)
     : transport_(&transport), resource_(resource), local_key_(local_key), remote_key_(remote_key), psk_(psk),
-      send_epoch_(random_epoch()), authenticated_(psk.is_zero()), streams_(resource), flows_(resource),
-      tcp_listeners_(resource), udp_listeners_(resource) {
+      send_epoch_(random_epoch()), streams_(resource), flows_(resource), tcp_listeners_(resource),
+      udp_listeners_(resource) {
+  dojio::enforce_precondition(!psk_.is_zero());
   send_key_ = derive_session_key(psk_, local_key_, remote_key_, send_epoch_);
   id_direction_bit_ = local_key_ < remote_key_ ? 0x80000000U : 0U;
 }
@@ -307,85 +310,82 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     return;
   }
   PmrVector<std::uint8_t> plaintext = std::move(payload);
-  if (!psk_.is_zero()) {
-    // Wire format: u64 session epoch, u64 counter in the clear, then the AEAD
-    // ciphertext. Each session derives a subkey from the PSK and the full
-    // 64-bit epoch; the nonce is the monotonic packet counter under that key, so
-    // a recreated session cannot reuse a nonce, while a lost or reordered
-    // datagram cannot desynchronise the two ends (an implicit counter would).
-    if (plaintext.size() < 16U + k_aead_tag_size) {
-      return;
-    }
-    const std::uint64_t epoch = read_be64(plaintext, 0);
-    const std::uint64_t counter = read_be64(plaintext, 8);
-    if (epoch == 0U) {
-      return;
-    }
-    const bool same_epoch = recv_epoch_valid_ && epoch == recv_epoch_;
-    if (!same_epoch && is_retired_epoch(epoch)) {
-      return; // replay of a previously retired session epoch
-    }
-    // Replay protection only applies within the current epoch. A forged header
-    // must not be able to reset the window: nothing is mutated before the AEAD
-    // tag over the clear header verifies below.
-    if (same_epoch) {
-      if (counter <= recv_highest_counter_ && recv_highest_counter_ - counter >= 64U) {
-        return; // older than the replay window
-      }
-      if (counter <= recv_highest_counter_ &&
-          ((recv_counter_bitmap_ >> (recv_highest_counter_ - counter)) & 1U) != 0U) {
-        return; // duplicate
-      }
-    }
-    const std::array<std::uint8_t, 32> epoch_key =
-        same_epoch ? recv_key_ : derive_session_key(psk_, remote_key_, local_key_, epoch);
-    const auto nonce = make_nonce(counter);
-    const auto header = std::span<const std::uint8_t>(plaintext).subspan(0, 16);
-    // The 16-byte epoch||counter header is bound as associated data: flipping
-    // any of its bits (including the epoch high bits) makes the tag fail.
-    auto decrypted = crypto::chacha20poly1305_decrypt(
-        epoch_key, nonce, std::span<const std::uint8_t>(plaintext).subspan(16), header, resource_);
-    if (!decrypted) {
-      return;
-    }
-    authenticated_ = true;
-    if (!same_epoch) {
-      // Authenticated new session epoch: the peer recreated its session and its
-      // counter space restarted, so the old replay window is replaced and the
-      // old epoch is retired against later cross-epoch replays.
-      const bool replaced_epoch = recv_epoch_valid_;
-      if (replaced_epoch) {
-        retire_epoch(recv_epoch_);
-      }
-      recv_epoch_ = epoch;
-      recv_key_ = epoch_key;
-      recv_epoch_valid_ = true;
-      recv_highest_counter_ = counter;
-      recv_counter_bitmap_ = 1U;
-      if (replaced_epoch) {
-        // The peer recreated its session: every stream/flow of the old epoch is
-        // gone, and stream ids restart in the new epoch.
-        for (auto& [id, stream] : streams_) {
-          (void)id;
-          stream->on_reset();
-        }
-        streams_.clear();
-        for (auto& [id, flow] : flows_) {
-          (void)id;
-          flow->on_reset();
-        }
-        flows_.clear();
-      }
-    } else if (counter > recv_highest_counter_) {
-      const auto shift = counter - recv_highest_counter_;
-      recv_counter_bitmap_ = shift >= 64U ? 0U : (recv_counter_bitmap_ << shift);
-      recv_counter_bitmap_ |= 1U;
-      recv_highest_counter_ = counter;
-    } else {
-      recv_counter_bitmap_ |= std::uint64_t{1} << (recv_highest_counter_ - counter);
-    }
-    plaintext = std::move(*decrypted);
+  // Wire format: u64 session epoch, u64 counter in the clear, then the AEAD
+  // ciphertext. Each session derives a subkey from the PSK and the full
+  // 64-bit epoch; the nonce is the monotonic packet counter under that key, so
+  // a recreated session cannot reuse a nonce, while a lost or reordered
+  // datagram cannot desynchronise the two ends (an implicit counter would).
+  if (plaintext.size() < 16U + k_aead_tag_size) {
+    return;
   }
+  const std::uint64_t epoch = read_be64(plaintext, 0);
+  const std::uint64_t counter = read_be64(plaintext, 8);
+  if (epoch == 0U) {
+    return;
+  }
+  const bool same_epoch = recv_epoch_valid_ && epoch == recv_epoch_;
+  if (!same_epoch && is_retired_epoch(epoch)) {
+    return; // replay of a previously retired session epoch
+  }
+  // Replay protection only applies within the current epoch. A forged header
+  // must not be able to reset the window: nothing is mutated before the AEAD
+  // tag over the clear header verifies below.
+  if (same_epoch) {
+    if (counter <= recv_highest_counter_ && recv_highest_counter_ - counter >= 64U) {
+      return; // older than the replay window
+    }
+    if (counter <= recv_highest_counter_ && ((recv_counter_bitmap_ >> (recv_highest_counter_ - counter)) & 1U) != 0U) {
+      return; // duplicate
+    }
+  }
+  const std::array<std::uint8_t, 32> epoch_key =
+      same_epoch ? recv_key_ : derive_session_key(psk_, remote_key_, local_key_, epoch);
+  const auto nonce = make_nonce(counter);
+  const auto header = std::span<const std::uint8_t>(plaintext).subspan(0, 16);
+  // The 16-byte epoch||counter header is bound as associated data: flipping
+  // any of its bits (including the epoch high bits) makes the tag fail.
+  auto decrypted = crypto::chacha20poly1305_decrypt(
+      epoch_key, nonce, std::span<const std::uint8_t>(plaintext).subspan(16), header, resource_);
+  if (!decrypted) {
+    return;
+  }
+  authenticated_ = true;
+  if (!same_epoch) {
+    // Authenticated new session epoch: the peer recreated its session and its
+    // counter space restarted, so the old replay window is replaced and the
+    // old epoch is retired against later cross-epoch replays.
+    const bool replaced_epoch = recv_epoch_valid_;
+    if (replaced_epoch) {
+      retire_epoch(recv_epoch_);
+    }
+    recv_epoch_ = epoch;
+    recv_key_ = epoch_key;
+    recv_epoch_valid_ = true;
+    recv_highest_counter_ = counter;
+    recv_counter_bitmap_ = 1U;
+    if (replaced_epoch) {
+      // The peer recreated its session: every stream/flow of the old epoch is
+      // gone, and stream ids restart in the new epoch.
+      for (auto& [id, stream] : streams_) {
+        (void)id;
+        stream->on_reset();
+      }
+      streams_.clear();
+      for (auto& [id, flow] : flows_) {
+        (void)id;
+        flow->on_reset();
+      }
+      flows_.clear();
+    }
+  } else if (counter > recv_highest_counter_) {
+    const auto shift = counter - recv_highest_counter_;
+    recv_counter_bitmap_ = shift >= 64U ? 0U : (recv_counter_bitmap_ << shift);
+    recv_counter_bitmap_ |= 1U;
+    recv_highest_counter_ = counter;
+  } else {
+    recv_counter_bitmap_ |= std::uint64_t{1} << (recv_highest_counter_ - counter);
+  }
+  plaintext = std::move(*decrypted);
   const auto frame = decode_tunnel_frame(plaintext, resource_);
   if (!frame) {
     return;
@@ -541,31 +541,29 @@ void TunnelSession::send_wire(PmrVector<std::uint8_t> bytes) {
   if (closed_) {
     return;
   }
-  if (!psk_.is_zero()) {
-    if (send_counter_ == std::numeric_limits<std::uint64_t>::max()) {
-      // Never wrap an AEAD nonce under the same session key.
-      close();
-      return;
-    }
-    const std::uint64_t epoch = send_epoch_;
-    const std::uint64_t counter = send_counter_;
-    send_counter_ += 1U;
-    const auto nonce = make_nonce(counter);
-    // The clear epoch||counter header is authenticated as associated data.
-    std::array<std::uint8_t, 16> header{};
-    for (std::size_t i = 0; i < 8U; i += 1U) {
-      const auto shift = static_cast<std::uint32_t>(8U * (7U - i));
-      header[i] = static_cast<std::uint8_t>((epoch >> shift) & 0xFFU);
-      header[8U + i] = static_cast<std::uint8_t>((counter >> shift) & 0xFFU);
-    }
-    auto encrypted = crypto::chacha20poly1305_encrypt(send_key_, nonce, bytes, header, resource_);
-    // Prepend the session epoch and counter in the clear.
-    PmrVector<std::uint8_t> framed(resource_);
-    framed.reserve(header.size() + encrypted.size());
-    framed.insert(framed.end(), header.begin(), header.end());
-    framed.insert(framed.end(), encrypted.begin(), encrypted.end());
-    bytes = std::move(framed);
+  if (send_counter_ == std::numeric_limits<std::uint64_t>::max()) {
+    // Never wrap an AEAD nonce under the same session key.
+    close();
+    return;
   }
+  const std::uint64_t epoch = send_epoch_;
+  const std::uint64_t counter = send_counter_;
+  send_counter_ += 1U;
+  const auto nonce = make_nonce(counter);
+  // The clear epoch||counter header is authenticated as associated data.
+  std::array<std::uint8_t, 16> header{};
+  for (std::size_t i = 0; i < 8U; i += 1U) {
+    const auto shift = static_cast<std::uint32_t>(8U * (7U - i));
+    header[i] = static_cast<std::uint8_t>((epoch >> shift) & 0xFFU);
+    header[8U + i] = static_cast<std::uint8_t>((counter >> shift) & 0xFFU);
+  }
+  auto encrypted = crypto::chacha20poly1305_encrypt(send_key_, nonce, bytes, header, resource_);
+  // Prepend the session epoch and counter in the clear.
+  PmrVector<std::uint8_t> framed(resource_);
+  framed.reserve(header.size() + encrypted.size());
+  framed.insert(framed.end(), header.begin(), header.end());
+  framed.insert(framed.end(), encrypted.begin(), encrypted.end());
+  bytes = std::move(framed);
   // The path-selection rule lives in the transport: magicsock sends direct over
   // UDP when the hole-punched path is active and falls back to DERP otherwise.
   // A failed send is not fatal: the reliable stream layer retransmits, and the

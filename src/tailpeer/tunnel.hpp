@@ -132,7 +132,7 @@ public:
   [[nodiscard]] dojio::Ipv6Endpoint remote_ula() const noexcept { return tc_addr_for_key(remote_key_); }
   [[nodiscard]] bool closed() const noexcept { return closed_; }
   /// True once at least one authenticated tunnel frame has been received from
-  /// the peer (or immediately when PSK encryption is disabled).
+  /// the peer.
   [[nodiscard]] bool authenticated() const noexcept { return authenticated_; }
   [[nodiscard]] std::uint64_t active_streams() const noexcept;
   [[nodiscard]] std::uint64_t active_flows() const noexcept;

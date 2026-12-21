@@ -24,6 +24,12 @@ using namespace tailpeer;
 
 namespace {
 
+using MagicsockPtr = dojio::SharedValue<Magicsock>;
+
+MagicsockPtr make_magicsock(const NodePrivate& key, const MagicsockOptions& options = {}) {
+  return MagicsockPtr::make_with_allocator(default_resource(), key, options, default_resource());
+}
+
 MagicsockOptions test_options() {
   MagicsockOptions options;
   options.heartbeat_interval = std::chrono::milliseconds{100};
@@ -155,8 +161,8 @@ TEST_CASE("two magicsock instances hole-punch over real UDP and data flows direc
     const auto key_b = NodePrivate::generate();
     const NodePublic pub_a = key_a.public_key();
     const NodePublic pub_b = key_b.public_key();
-    auto ms_a = Magicsock::create(key_a, test_options());
-    auto ms_b = Magicsock::create(key_b, test_options());
+    auto ms_a = make_magicsock(key_a, test_options());
+    auto ms_b = make_magicsock(key_b, test_options());
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       REQUIRE(ms_a->start(sw).has_value());
       REQUIRE(ms_b->start(sw).has_value());
@@ -231,7 +237,7 @@ TEST_CASE("magicsock discovers its reflexive address via a mock STUN server") {
       REQUIRE(stun_result.has_value());
       stun = std::make_shared<StunServer>(std::move(*stun_result));
       options.stun_servers = {dojio::Ipv4Endpoint::loopback(stun->port())};
-      ms = Magicsock::create(key, options);
+      ms = make_magicsock(key, options);
       REQUIRE(ms->start(sw).has_value());
       REQUIRE(ms->udp4_port().has_value());
       REQUIRE(wait_for(sw, [&] { return ms->stats().stun_responses >= 1U; }, std::chrono::seconds{5}));
@@ -259,8 +265,8 @@ TEST_CASE("direct path demotes on silence and traffic falls back to DERP") {
     const auto key_b = NodePrivate::generate();
     const NodePublic pub_a = key_a.public_key();
     const NodePublic pub_b = key_b.public_key();
-    auto ms_a = Magicsock::create(key_a, test_options());
-    auto ms_b = Magicsock::create(key_b, test_options());
+    auto ms_a = make_magicsock(key_a, test_options());
+    auto ms_b = make_magicsock(key_b, test_options());
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       REQUIRE(ms_a->start(sw).has_value());
       REQUIRE(ms_b->start(sw).has_value());
@@ -388,8 +394,8 @@ TEST_CASE("a late direct Ping rescues a punch after the probe window expired") {
     const NodePublic pub_b = key_b.public_key();
     MagicsockOptions a_options = test_options();
     a_options.probe_rounds = 1;
-    auto ms_a = Magicsock::create(key_a, a_options);
-    auto ms_b = Magicsock::create(key_b, test_options());
+    auto ms_a = make_magicsock(key_a, a_options);
+    auto ms_b = make_magicsock(key_b, test_options());
     std::vector<MagicsockDerpOutbound> held_to_b;
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       REQUIRE(ms_a->start(sw).has_value());
@@ -456,8 +462,8 @@ TEST_CASE("heartbeat keeps a re-punched direct path alive") {
     const NodePublic pub_a = key_a.public_key();
     const NodePublic pub_b = key_b.public_key();
     const auto options = test_options();
-    auto ms_a = Magicsock::create(key_a, options);
-    MagicsockPtr ms_b = Magicsock::create(key_b, options);
+    auto ms_a = make_magicsock(key_a, options);
+    MagicsockPtr ms_b = make_magicsock(key_b, options);
     MagicsockPtr retired_b;
     auto b_holder = std::make_shared<MagicsockPtr>(ms_b);
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
@@ -494,7 +500,7 @@ TEST_CASE("heartbeat keeps a re-punched direct path alive") {
       *b_holder = MagicsockPtr{};
       REQUIRE(wait_for(
           sw, [&] { return ms_a->peer_state(pub_b) != PeerPathState::DirectActive; }, std::chrono::seconds{5}));
-      auto revived = Magicsock::create(key_b, options);
+      auto revived = make_magicsock(key_b, options);
       REQUIRE(revived->start(sw).has_value());
       revived->add_peer(pub_a, key_a.disco_public_key());
       *b_holder = revived;
@@ -541,8 +547,8 @@ TEST_CASE("probing caps the endpoints pinged per round") {
     const NodePublic pub_b = key_b.public_key();
     MagicsockOptions a_options = test_options();
     a_options.probe_rounds = 1;
-    auto ms_a = Magicsock::create(key_a, a_options);
-    auto peer = Magicsock::create(key_b, test_options());
+    auto ms_a = make_magicsock(key_a, a_options);
+    auto peer = make_magicsock(key_b, test_options());
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       REQUIRE(ms_a->start(sw).has_value());
       ms_a->add_peer(pub_b, peer->disco_public());
@@ -575,8 +581,8 @@ TEST_CASE("a Degraded direct path keeps sending heartbeats") {
     const auto key_b = NodePrivate::generate();
     const NodePublic pub_a = key_a.public_key();
     const NodePublic pub_b = key_b.public_key();
-    auto ms_a = Magicsock::create(key_a, options);
-    auto ms_b = Magicsock::create(key_b, options);
+    auto ms_a = make_magicsock(key_a, options);
+    auto ms_b = make_magicsock(key_b, options);
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       REQUIRE(ms_a->start(sw).has_value());
       REQUIRE(ms_b->start(sw).has_value());
@@ -608,7 +614,7 @@ TEST_CASE("Magicsock never promotes a peer from a DERP-relayed Disco Pong") {
     const auto options = test_options();
     const auto key_a = NodePrivate::generate();
     const auto key_b = NodePrivate::generate();
-    auto ms_a = Magicsock::create(key_a, options);
+    auto ms_a = make_magicsock(key_a, options);
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       REQUIRE(ms_a->start(sw).has_value());
       ms_a->add_peer(key_b.public_key(), key_b.disco_public_key());
@@ -628,4 +634,51 @@ TEST_CASE("Magicsock never promotes a peer from a DERP-relayed Disco Pong") {
   });
   REQUIRE(run.has_value());
   CHECK(state_after == PeerPathState::NoPath);
+}
+
+TEST_CASE("replayed disco control messages are dropped before touching path state") {
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
+    const auto key_a = NodePrivate::generate();
+    const auto key_b = NodePrivate::generate();
+    const NodePublic pub_b = key_b.public_key();
+    auto ms_a = make_magicsock(key_a, test_options());
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      REQUIRE(ms_a->start(sw).has_value());
+      ms_a->add_peer(pub_b, key_b.disco_public_key());
+
+      const std::vector<dojio::Ipv6Endpoint> endpoints = {dojio::Ipv6Endpoint::loopback(4321)};
+      auto call_me_maybe = encode_disco_call_me_maybe(disco_private_for_node(key_b), key_a.disco_public_key(),
+                                                      endpoints, default_resource());
+      REQUIRE(call_me_maybe.has_value());
+      const PmrVector<std::uint8_t> captured_copy(call_me_maybe->begin(), call_me_maybe->end(), default_resource());
+      ms_a->handle_derp_packet(pub_b, std::move(*call_me_maybe));
+      const auto first = ms_a->stats();
+      CHECK(first.call_me_maybe_received == 1U);
+      CHECK(first.disco_replays_dropped == 0U);
+
+      PmrVector<std::uint8_t> replayed(captured_copy.begin(), captured_copy.end(), default_resource());
+      ms_a->handle_derp_packet(pub_b, std::move(replayed));
+      const auto second = ms_a->stats();
+      CHECK(second.call_me_maybe_received == 1U);
+      CHECK(second.disco_replays_dropped == 1U);
+
+      auto ping = encode_disco_ping(disco_private_for_node(key_b), key_a.disco_public_key(), pub_b, DiscoTxId{},
+                                    default_resource());
+      REQUIRE(ping.has_value());
+      const PmrVector<std::uint8_t> ping_copy(ping->begin(), ping->end(), default_resource());
+      ms_a->handle_derp_packet(pub_b, std::move(*ping));
+      const auto third = ms_a->stats();
+      CHECK(third.disco_pings_received == 1U);
+      CHECK(third.disco_replays_dropped == 1U);
+
+      PmrVector<std::uint8_t> ping_replay(ping_copy.begin(), ping_copy.end(), default_resource());
+      ms_a->handle_derp_packet(pub_b, std::move(ping_replay));
+      const auto fourth = ms_a->stats();
+      CHECK(fourth.disco_pings_received == 1U);
+      CHECK(fourth.disco_replays_dropped == 2U);
+      ms_a->close();
+      sw.cancel();
+    });
+  });
+  REQUIRE(run.has_value());
 }

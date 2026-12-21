@@ -2,18 +2,20 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cstdint>
 #include <cstring>
-#include <filesystem>
-#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <dojio/dojio_memory.hpp>
 #include <dojio/fiber.hpp>
@@ -35,6 +37,11 @@ constexpr std::uint64_t k_max_upload_size = 1024ULL * 1024ULL * 1024ULL;
 constexpr std::uint64_t k_max_download_size = 1024ULL * 1024ULL * 1024ULL;
 constexpr std::uint64_t k_max_concurrent_connections = 64U;
 constexpr std::size_t k_no_newline = static_cast<std::size_t>(-1);
+constexpr std::size_t k_max_path_components = 128U;
+constexpr std::size_t k_ls_flush_threshold = 16U * 1024U;
+constexpr std::int32_t k_dir_open_flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+constexpr std::int32_t k_read_open_flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+constexpr std::int32_t k_write_open_flags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
 
 std::string trim(std::string_view text) {
   std::size_t begin = 0;
@@ -57,48 +64,106 @@ bool has_control_newline(std::string_view text) noexcept {
   return false;
 }
 
-bool is_inside_root(const std::string& base_text, const std::string& target_text) noexcept {
-  if (target_text == base_text) {
-    return true;
+/// Owns a regular descriptor outside the dojio operation lifetime. Closing is
+/// synchronous in the destructor so returning from a suspended fiber never leaves
+/// a descriptor open; filesystem operations themselves still go through dojio.
+class OwnedFd {
+public:
+  OwnedFd() noexcept = default;
+  explicit OwnedFd(dojio::FileDescriptor fd) noexcept : fd_(fd) {}
+  OwnedFd(const OwnedFd&) = delete;
+  OwnedFd& operator=(const OwnedFd&) = delete;
+  OwnedFd(OwnedFd&& other) noexcept : fd_(std::exchange(other.fd_, dojio::FileDescriptor{})) {}
+  OwnedFd& operator=(OwnedFd&& other) noexcept {
+    if (this != &other) {
+      reset();
+      fd_ = std::exchange(other.fd_, dojio::FileDescriptor{});
+    }
+    return *this;
   }
-  if (base_text == "/") {
-    return !target_text.empty() && target_text[0] == '/';
-  }
-  return target_text.size() > base_text.size() && target_text.compare(0, base_text.size(), base_text) == 0 &&
-         target_text[base_text.size()] == std::filesystem::path::preferred_separator;
-}
+  ~OwnedFd() { reset(); }
 
-Result<std::string> safe_join(const std::string& root, std::string_view relative, bool clamp_lexical_traversal) {
-  if (has_control_newline(relative)) {
+  void reset() noexcept {
+    if (fd_) {
+      static_cast<void>(::close(fd_.value()));
+      fd_ = dojio::FileDescriptor{};
+    }
+  }
+
+  [[nodiscard]] dojio::FileDescriptor get() const noexcept { return fd_; }
+  [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(fd_); }
+  [[nodiscard]] dojio::FileDescriptor release() noexcept {
+    const dojio::FileDescriptor fd = fd_;
+    fd_ = dojio::FileDescriptor{};
+    return fd;
+  }
+
+private:
+  dojio::FileDescriptor fd_{};
+};
+
+/// Splits a wire path into lexical components rooted at the served directory.
+/// ".." can never escape the root: reader modes clamp the traversal to the root
+/// (preserving LS ".." -> root), write modes reject it. All later filesystem
+/// access is descriptor-relative and opens every component with O_NOFOLLOW.
+Result<std::vector<std::string>> parse_relative_path(std::string_view path, bool clamp_lexical_traversal) {
+  if (has_control_newline(path)) {
     return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "path contains invalid control characters"));
   }
-  std::error_code error;
-  std::filesystem::path base = std::filesystem::weakly_canonical(std::filesystem::path(root), error);
-  if (error || base.empty()) {
-    return tl::unexpected(make_error(ErrorOpcode::IoFailure, "cannot resolve served root directory"));
-  }
-  std::filesystem::path path(relative);
-  if (path.is_absolute()) {
-    path = path.relative_path();
-  }
-  const std::filesystem::path joined = (base / path).lexically_normal();
-  const std::string base_text = base.string();
-  const bool lexically_inside = is_inside_root(base_text, joined.string());
-  if (!lexically_inside) {
-    if (clamp_lexical_traversal) {
-      return base_text;
+  std::vector<std::string> components;
+  std::size_t begin = 0;
+  while (begin <= path.size()) {
+    const std::size_t slash = path.find('/', begin);
+    const std::size_t end = slash == std::string_view::npos ? path.size() : slash;
+    const std::string_view component = path.substr(begin, end - begin);
+    if (component.empty() || component == ".") {
+      // Skip empty and "." components.
+    } else if (component == "..") {
+      if (components.empty()) {
+        if (clamp_lexical_traversal) {
+          return std::vector<std::string>{};
+        }
+        return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "path escapes served root"));
+      }
+      components.pop_back();
+    } else {
+      if (components.size() >= k_max_path_components) {
+        return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "path has too many components"));
+      }
+      components.emplace_back(component);
     }
-    return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "path escapes served root"));
+    if (slash == std::string_view::npos) {
+      break;
+    }
+    begin = slash + 1U;
   }
-  std::filesystem::path canonical_target = std::filesystem::weakly_canonical(joined, error);
-  if (error) {
-    return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "cannot canonicalize requested path"));
+  return components;
+}
+
+Result<OwnedFd> open_root_directory(const std::string& directory) {
+  auto opened = dojio::effio::open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (!opened) {
+    return tl::unexpected(detail::from_dojio_error(opened.error(), "cannot open served root directory"));
   }
-  const std::string target_text = canonical_target.string();
-  if (!is_inside_root(base_text, target_text)) {
-    return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "path escapes served root via symlink"));
+  return OwnedFd{opened->fd};
+}
+
+Result<OwnedFd> open_directory_chain(OwnedFd current, std::span<const std::string> components) {
+  for (const auto& component : components) {
+    auto opened = dojio::effio::open_at(current.get(), component, k_dir_open_flags, 0U);
+    if (!opened) {
+      return tl::unexpected(detail::from_dojio_error(opened.error(), "cannot open served directory component"));
+    }
+    current = OwnedFd{opened->fd};
   }
-  return target_text;
+  return current;
+}
+
+Result<OwnedFd> open_parent_directory(OwnedFd root, const std::vector<std::string>& components) {
+  if (components.empty()) {
+    return root;
+  }
+  return open_directory_chain(std::move(root), std::span<const std::string>(components.data(), components.size() - 1U));
 }
 
 std::string random_dropbox_name() {
@@ -159,18 +224,12 @@ std::optional<std::uint64_t> parse_size_header(std::string_view header) {
   return parse_uint(digits);
 }
 
-Result<dojio::FileDescriptor> open_file(std::string_view path, std::int32_t flags, std::uint32_t mode) {
-  auto opened = dojio::effio::open(path, flags, mode);
+Result<OwnedFd> open_local_file(std::string_view path, std::int32_t flags, std::uint32_t mode) {
+  auto opened = dojio::effio::open_at(dojio::FileDescriptor{dojio::k_at_fdcwd}, path, flags, mode);
   if (!opened) {
     return tl::unexpected(detail::from_dojio_error(opened.error(), fmt::format("cannot open \"{}\"", path)));
   }
-  return opened->fd;
-}
-
-void close_file(dojio::FileDescriptor fd) {
-  if (fd) {
-    static_cast<void>(dojio::effio::close(fd));
-  }
+  return OwnedFd{opened->fd};
 }
 
 /// Closes a client tunnel stream when the operation returns, so the peer's
@@ -192,8 +251,8 @@ private:
 /// bounded by k_max_line_length.
 class StreamReader {
 public:
-  StreamReader(TcpStream stream, std::pmr::memory_resource* resource)
-      : stream_(std::move(stream)), buffer_(k_read_buffer_size, resource) {}
+  StreamReader(TcpStream& stream, std::pmr::memory_resource* resource)
+      : stream_(stream), buffer_(k_read_buffer_size, resource) {}
 
   StreamReader(const StreamReader&) = delete;
   StreamReader& operator=(const StreamReader&) = delete;
@@ -264,7 +323,7 @@ private:
 
   [[nodiscard]] const char* text() const noexcept { return reinterpret_cast<const char*>(buffer_.data()); }
 
-  TcpStream stream_;
+  TcpStream& stream_;
   PmrVector<std::byte> buffer_;
   std::size_t begin_ = 0;
   std::size_t end_ = 0;
@@ -278,54 +337,132 @@ private:
 //   PUT <path>\n  -> "READY\n" followed by raw bytes up to FIN, then "OK\n".
 // ---------------------------------------------------------------------------
 
-Result<void> serve_ls(TcpStream& stream, const FileServiceConfig& config, const std::string& path) {
+/// Streams LS response lines in bounded chunks so a large directory listing is
+/// never staged in memory as one string.
+class LsResponseWriter {
+public:
+  explicit LsResponseWriter(TcpStream& stream) : stream_(stream) { buffer_.reserve(k_ls_flush_threshold + 512U); }
+
+  Result<void> append(std::string_view text) {
+    buffer_.append(text);
+    if (buffer_.size() >= k_ls_flush_threshold) {
+      return flush();
+    }
+    return {};
+  }
+
+  Result<void> flush() {
+    if (buffer_.empty()) {
+      return {};
+    }
+    if (auto written = write_text(stream_, buffer_); !written) {
+      return written;
+    }
+    buffer_.clear();
+    return {};
+  }
+
+private:
+  TcpStream& stream_;
+  std::string buffer_;
+};
+
+Result<void> serve_ls(TcpStream& stream, const FileServiceConfig& config, const std::string& path,
+                      std::pmr::memory_resource* resource) {
   if (!has_read_access(config.mode)) {
     return write_text(stream, "ERROR read disabled\n");
   }
-  const auto full_result = safe_join(config.directory, path, true);
-  if (!full_result) {
+  auto components = parse_relative_path(path, true);
+  if (!components) {
     return write_text(stream, "ERROR invalid path\n");
   }
-  const std::string& full = *full_result;
-  std::string response;
-  response.reserve(256U);
+  auto root = open_root_directory(config.directory);
+  if (!root) {
+    return write_text(stream, "ERROR invalid path\n");
+  }
+  OwnedFd target;
+  if (components->empty()) {
+    target = std::move(*root);
+  } else {
+    auto parent = open_parent_directory(std::move(*root), *components);
+    if (!parent) {
+      return write_text(stream, "ERROR invalid path\n");
+    }
+    auto opened = dojio::effio::open_at(parent->get(), components->back(), k_read_open_flags, 0U);
+    if (!opened) {
+      return write_text(stream, "ERROR not found\n");
+    }
+    target = OwnedFd{opened->fd};
+  }
+  const auto stat_result = dojio::effio::fstat(target.get());
+  if (!stat_result) {
+    return write_text(stream, "ERROR not found\n");
+  }
+  LsResponseWriter writer(stream);
   std::uint64_t entries = 0;
-  std::error_code error;
-  if (std::filesystem::is_directory(full, error)) {
-    for (const auto& entry : std::filesystem::directory_iterator(full, error)) {
-      if (entries >= k_max_ls_entries || error) {
+  const bool is_directory = S_ISDIR(stat_result->st_mode);
+  if (is_directory) {
+    const dojio::FileDescriptor dir_fd = target.get();
+    dojio::DirHandle handle{target.release(), resource};
+    dojio::effio::DirStream dir_stream{std::move(handle), dojio::ReaddirOptions{}, resource};
+    for (;;) {
+      auto next = dir_stream.next();
+      if (!next) {
+        if (auto flushed = writer.flush(); !flushed) {
+          return flushed;
+        }
+        return write_text(stream, "ERROR listing failed\n");
+      }
+      if (!next->has_value()) {
         break;
       }
-      const auto name = entry.path().filename().string();
+      if (entries >= k_max_ls_entries) {
+        break;
+      }
+      const dojio::DirEntry entry = **next;
+      const std::string name(entry.name);
       if (has_control_newline(name) || name.find('\t') != std::string::npos) {
         continue;
       }
       entries += 1U;
-      std::error_code entry_error;
+      bool entry_is_dir = entry.type == dojio::DirEntryType::Directory;
       std::uint64_t size = 0;
-      const bool is_dir = entry.is_directory(entry_error);
-      if (!entry_error && !is_dir) {
-        const auto file_sz = entry.file_size(entry_error);
-        if (!entry_error) {
-          size = static_cast<std::uint64_t>(file_sz);
+      if (entry.type != dojio::DirEntryType::Symlink) {
+        auto child = dojio::effio::open_at(dir_fd, name, k_read_open_flags, 0U);
+        if (child) {
+          OwnedFd child_fd{child->fd};
+          auto child_stat = dojio::effio::fstat(child_fd.get());
+          if (child_stat) {
+            entry_is_dir = S_ISDIR(child_stat->st_mode);
+            if (!entry_is_dir && S_ISREG(child_stat->st_mode) && child_stat->st_size >= 0) {
+              size = static_cast<std::uint64_t>(child_stat->st_size);
+            }
+          }
         }
       }
-      fmt::format_to(std::back_inserter(response), "{}\t{}\t{}\t{}\n", name, size, is_dir ? "d" : "f",
-                     is_dir ? "1" : "0");
+      if (auto appended = writer.append(
+              fmt::format("{}\t{}\t{}\t{}\n", name, size, entry_is_dir ? "d" : "f", entry_is_dir ? "1" : "0"));
+          !appended) {
+        return appended;
+      }
     }
-  } else if (std::filesystem::exists(full, error)) {
-    const auto name = std::filesystem::path(full).filename().string();
+  } else if (S_ISREG(stat_result->st_mode) && !components->empty()) {
+    entries = 1U;
+    const std::string& name = components->back();
     if (!has_control_newline(name) && name.find('\t') == std::string::npos) {
-      std::error_code size_error;
-      const auto size = static_cast<std::uint64_t>(std::filesystem::file_size(full, size_error));
-      fmt::format_to(std::back_inserter(response), "{}\t{}\tf\t0\n", name, size_error ? 0ULL : size);
+      const std::uint64_t size = stat_result->st_size >= 0 ? static_cast<std::uint64_t>(stat_result->st_size) : 0U;
+      if (auto appended = writer.append(fmt::format("{}\t{}\tf\t0\n", name, size)); !appended) {
+        return appended;
+      }
     }
   } else {
-    response = "ERROR not found\n";
+    return write_text(stream, "ERROR not found\n");
   }
-  response += "END\n";
-  detail::log(LogLevel::Debug, "files: server listing \"{}\" -> {} entries", full, entries);
-  return write_text(stream, response);
+  if (auto appended = writer.append("END\n"); !appended) {
+    return appended;
+  }
+  detail::log(LogLevel::Debug, "files: server listing \"{}\" -> {} entries", path, entries);
+  return writer.flush();
 }
 
 Result<void> serve_get(TcpStream& stream, const FileServiceConfig& config, const std::string& path,
@@ -333,48 +470,52 @@ Result<void> serve_get(TcpStream& stream, const FileServiceConfig& config, const
   if (!has_read_access(config.mode)) {
     return write_text(stream, "ERROR read disabled\n");
   }
-  const auto full_result = safe_join(config.directory, path, false);
-  if (!full_result) {
+  auto components = parse_relative_path(path, false);
+  if (!components || components->empty()) {
     return write_text(stream, "ERROR invalid path\n");
   }
-  const std::string& full = *full_result;
-  // Open with O_NOFOLLOW and fstat the opened descriptor to prevent TOCTOU
-  // symlink/file swaps between validation and read.
-  auto opened = open_file(full, O_RDONLY | O_NOFOLLOW, 0U);
+  auto root = open_root_directory(config.directory);
+  if (!root) {
+    return write_text(stream, "ERROR invalid path\n");
+  }
+  auto parent = open_parent_directory(std::move(*root), *components);
+  if (!parent) {
+    return write_text(stream, "ERROR not found\n");
+  }
+  auto opened = dojio::effio::open_at(parent->get(), components->back(), k_read_open_flags, 0U);
   if (!opened) {
     return write_text(stream, "ERROR not found\n");
   }
-  const dojio::FileDescriptor fd = *opened;
-  struct stat st{};
-  if (::fstat(fd.value(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
-    close_file(fd);
+  OwnedFd file{opened->fd};
+  const auto stat_result = dojio::effio::fstat(file.get());
+  if (!stat_result || !S_ISREG(stat_result->st_mode) || stat_result->st_size < 0) {
     return write_text(stream, "ERROR not found\n");
   }
-  const auto size = static_cast<std::uint64_t>(st.st_size);
-  detail::log(LogLevel::Debug, "files: server sending \"{}\" ({} bytes)", full, size);
+  const auto size = static_cast<std::uint64_t>(stat_result->st_size);
+  detail::log(LogLevel::Debug, "files: server sending \"{}\" ({} bytes)", path, size);
   if (auto header = write_text(stream, fmt::format("SIZE {}\n", size)); !header) {
-    close_file(fd);
     return header;
   }
   std::uint64_t remaining = size;
+  PmrVector<std::byte> buffer(k_transfer_chunk, resource);
   while (remaining > 0U) {
     const std::size_t to_read = static_cast<std::size_t>(std::min<std::uint64_t>(k_transfer_chunk, remaining));
-    auto chunk = dojio::effio::read(fd, PmrVector<std::byte>(to_read, resource));
-    if (!chunk) {
-      close_file(fd);
-      return tl::unexpected(detail::from_dojio_error(chunk.error(), "cannot read the served file"));
+    buffer.resize(to_read);
+    auto read_result = dojio::effio::read(file.get(), std::move(buffer));
+    if (!read_result) {
+      return tl::unexpected(detail::from_dojio_error(read_result.error(), "cannot read the served file"));
     }
-    if (chunk->size == 0U) {
+    const std::uint64_t count = read_result->size;
+    buffer = std::move(read_result->buffer);
+    if (count == 0U) {
       break;
     }
-    const auto bytes = std::span<const std::byte>(chunk->buffer.data(), static_cast<std::size_t>(chunk->size));
+    const auto bytes = std::span<const std::byte>(buffer.data(), static_cast<std::size_t>(count));
     if (auto written = stream.write(bytes); !written) {
-      close_file(fd);
       return written;
     }
-    remaining -= std::min<std::uint64_t>(remaining, chunk->size);
+    remaining -= std::min<std::uint64_t>(remaining, count);
   }
-  close_file(fd);
   return {};
 }
 
@@ -383,36 +524,46 @@ Result<void> serve_put(TcpStream& stream, StreamReader& reader, const FileServic
   if (!has_write_access(config.mode)) {
     return write_text(stream, "ERROR write disabled\n");
   }
-  std::string full;
-  std::int32_t open_flags = O_WRONLY | O_CREAT | O_NOFOLLOW;
+  auto root = open_root_directory(config.directory);
+  if (!root) {
+    return write_text(stream, "ERROR invalid path\n");
+  }
+  OwnedFd parent;
+  std::string leaf;
+  std::int32_t open_flags = k_write_open_flags;
   if (config.mode == FileServeMode::WriteOnly || config.mode == FileServeMode::WriteOnlyPlus) {
-    // Drop-box hardening (doc/SECURITY.md): in write-only modes, ignore the
-    // sender's filename and store every upload under a fresh server-chosen name
-    // with O_EXCL so existing files cannot be overwritten or probed.
-    const auto root_result = safe_join(config.directory, ".", false);
-    if (!root_result) {
-      return write_text(stream, "ERROR invalid path\n");
-    }
-    full = (std::filesystem::path(*root_result) / random_dropbox_name()).string();
+    // Drop-box hardening: write-only modes ignore the sender's filename and
+    // create every upload under a fresh server-chosen name with O_EXCL.
+    parent = std::move(*root);
+    leaf = random_dropbox_name();
     open_flags |= O_EXCL;
   } else {
-    const auto full_result = safe_join(config.directory, path, false);
-    if (!full_result) {
+    auto components = parse_relative_path(path, false);
+    if (!components || components->empty()) {
       return write_text(stream, "ERROR invalid path\n");
     }
-    full = *full_result;
+    auto opened_parent = open_parent_directory(std::move(*root), *components);
+    if (!opened_parent) {
+      return write_text(stream, "ERROR invalid path\n");
+    }
+    parent = std::move(*opened_parent);
+    leaf = components->back();
     open_flags |= O_TRUNC;
   }
-  detail::log(LogLevel::Debug, "files: server receiving \"{}\"", full);
-  auto opened = open_file(full, open_flags, 0644U);
+  detail::log(LogLevel::Debug, "files: server receiving \"{}\"", leaf);
+  auto opened = dojio::effio::open_at(parent.get(), leaf, open_flags, 0644U);
   if (!opened) {
     return write_text(stream, "ERROR cannot open target\n");
   }
-  const dojio::FileDescriptor fd = *opened;
-  const auto cleanup_partial = [&full, fd]() {
-    close_file(fd);
-    std::error_code ec;
-    std::filesystem::remove(full, ec);
+  OwnedFd file{opened->fd};
+  const auto stat_result = dojio::effio::fstat(file.get());
+  if (!stat_result || !S_ISREG(stat_result->st_mode)) {
+    file.reset();
+    return write_text(stream, "ERROR cannot open target\n");
+  }
+  const auto cleanup_partial = [&file, &parent, &leaf]() {
+    file.reset();
+    static_cast<void>(dojio::effio::unlink_at(parent.get(), leaf, 0U));
   };
   if (auto ready = write_text(stream, "READY\n"); !ready) {
     cleanup_partial();
@@ -435,19 +586,19 @@ Result<void> serve_put(TcpStream& stream, StreamReader& reader, const FileServic
     }
     total += *chunk;
     const auto bytes = std::span<const std::byte>(buffer.data(), static_cast<std::size_t>(*chunk));
-    if (auto written = detail::file_write_all(fd, bytes); !written) {
+    if (auto written = detail::file_write_all(file.get(), bytes); !written) {
       cleanup_partial();
       return tl::unexpected(written.error());
     }
   }
-  close_file(fd);
+  file.reset();
   return write_text(stream, "OK\n");
 }
 
 Result<void> serve_request(TcpStream& stream, StreamReader& reader, const FileServiceConfig& config,
                            const std::string& request, std::pmr::memory_resource* resource) {
   if (request.starts_with("LS ")) {
-    return serve_ls(stream, config, trim(request.substr(3)));
+    return serve_ls(stream, config, trim(request.substr(3)), resource);
   }
   if (request.starts_with("GET ")) {
     return serve_get(stream, config, trim(request.substr(4)), resource);
@@ -519,11 +670,32 @@ Result<std::string> read_reply_line(StreamReader& reader) {
   return text;
 }
 
+std::string make_partial_target_path(std::string_view target) {
+  const std::size_t slash = target.rfind('/');
+  const std::string directory =
+      slash == std::string_view::npos ? std::string{} : std::string(target.substr(0, slash + 1U));
+  const std::string base =
+      slash == std::string_view::npos ? std::string(target) : std::string(target.substr(slash + 1U));
+  std::array<std::uint8_t, 8> bytes{};
+  crypto::random_bytes(bytes);
+  static constexpr char k_hex[] = "0123456789abcdef";
+  std::string suffix;
+  suffix.reserve(bytes.size() * 2U);
+  for (const std::uint8_t byte : bytes) {
+    suffix.push_back(k_hex[(byte >> 4U) & 0x0FU]);
+    suffix.push_back(k_hex[byte & 0x0FU]);
+  }
+  return directory + "." + base + ".tailpeer-" + suffix + ".part";
+}
+
 Result<CopyStats> download_file(TcpStream& stream, StreamReader& reader, const CpOptions& options,
                                 std::pmr::memory_resource* resource) {
   const std::string& remote_path = options.sources.front();
   if (has_control_newline(remote_path)) {
     return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "remote path contains invalid newline character"));
+  }
+  if (options.target.empty() || options.target.back() == '/') {
+    return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "download target must name a file"));
   }
   detail::log(LogLevel::Debug, "files: client requesting GET \"{}\" -> \"{}\"", remote_path, options.target);
   if (auto sent = write_text(stream, fmt::format("GET {}\n", remote_path)); !sent) {
@@ -540,32 +712,43 @@ Result<CopyStats> download_file(TcpStream& stream, StreamReader& reader, const C
   if (*size > k_max_download_size) {
     return tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "download exceeds the maximum file size"));
   }
-  auto opened = open_file(options.target, O_WRONLY | O_CREAT | O_TRUNC, 0644U);
+  const std::string temp_path = make_partial_target_path(options.target);
+  auto opened = open_local_file(temp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644U);
   if (!opened) {
     return tl::unexpected(opened.error());
   }
-  const dojio::FileDescriptor fd = *opened;
+  OwnedFd file = std::move(*opened);
+  const auto cleanup_partial = [&temp_path]() { static_cast<void>(dojio::effio::unlink(temp_path)); };
   PmrVector<std::byte> buffer(k_transfer_chunk, resource);
   std::uint64_t received = 0;
   while (received < *size) {
     const std::size_t to_read = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), *size - received));
     auto chunk = reader.read(std::span<std::byte>(buffer.data(), to_read));
     if (!chunk) {
-      close_file(fd);
+      file.reset();
+      cleanup_partial();
       return tl::unexpected(chunk.error());
     }
     if (*chunk == 0U) {
-      close_file(fd);
+      file.reset();
+      cleanup_partial();
       return tl::unexpected(make_error(ErrorOpcode::Closed, "connection closed mid-transfer"));
     }
     const auto bytes = std::span<const std::byte>(buffer.data(), static_cast<std::size_t>(*chunk));
-    if (auto written = detail::file_write_all(fd, bytes); !written) {
-      close_file(fd);
+    if (auto written = detail::file_write_all(file.get(), bytes); !written) {
+      file.reset();
+      cleanup_partial();
       return tl::unexpected(written.error());
     }
     received += *chunk;
   }
-  close_file(fd);
+  file.reset();
+  if (::rename(temp_path.c_str(), options.target.c_str()) != 0) {
+    cleanup_partial();
+    return tl::unexpected(make_error(ErrorOpcode::IoFailure,
+                                     fmt::format("cannot move downloaded file to \"{}\": {}", options.target, errno),
+                                     errno));
+  }
   return CopyStats{.files_copied = 1, .bytes_copied = received};
 }
 
@@ -586,29 +769,31 @@ Result<CopyStats> upload_file(TcpStream& stream, StreamReader& reader, const CpO
   if (*ready != "READY") {
     return tl::unexpected(make_error(ErrorOpcode::IoFailure, "unexpected server reply"));
   }
-  auto opened = open_file(local_path, O_RDONLY, 0U);
+  auto opened = open_local_file(local_path, O_RDONLY | O_CLOEXEC, 0U);
   if (!opened) {
     return tl::unexpected(opened.error());
   }
-  const dojio::FileDescriptor fd = *opened;
+  OwnedFd file = std::move(*opened);
   std::uint64_t bytes_sent = 0;
+  PmrVector<std::byte> buffer(k_transfer_chunk, resource);
   for (;;) {
-    auto chunk = dojio::effio::read(fd, PmrVector<std::byte>(k_transfer_chunk, resource));
+    buffer.resize(k_transfer_chunk);
+    auto chunk = dojio::effio::read(file.get(), std::move(buffer));
     if (!chunk) {
-      close_file(fd);
       return tl::unexpected(detail::from_dojio_error(chunk.error(), "cannot read the local source"));
     }
-    if (chunk->size == 0U) {
+    const std::uint64_t count = chunk->size;
+    buffer = std::move(chunk->buffer);
+    if (count == 0U) {
       break;
     }
-    const auto bytes = std::span<const std::byte>(chunk->buffer.data(), static_cast<std::size_t>(chunk->size));
+    const auto bytes = std::span<const std::byte>(buffer.data(), static_cast<std::size_t>(count));
     if (auto written = stream.write(bytes); !written) {
-      close_file(fd);
       return tl::unexpected(written.error());
     }
-    bytes_sent += chunk->size;
+    bytes_sent += count;
   }
-  close_file(fd);
+  file.reset();
   if (auto closed = stream.close_write(); !closed) {
     return tl::unexpected(closed.error());
   }

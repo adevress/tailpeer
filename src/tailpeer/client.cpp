@@ -69,10 +69,8 @@ public:
           make_error(ErrorOpcode::InvalidAddress,
                      "legacy tailcat address lacks a separate disco key; regenerate it with an updated server"));
     }
-    if (psk_.is_zero() && !options_.allow_unencrypted) {
-      return tl::unexpected(
-          make_error(ErrorOpcode::InvalidAddress,
-                     "tailcat address lacks a preshared key; enable allow_unencrypted to permit cleartext tunnels"));
+    if (psk_.is_zero()) {
+      return tl::unexpected(make_error(ErrorOpcode::InvalidAddress, "tailcat address lacks a preshared key"));
     }
     if (!options_.allow_insecure_for_tests) {
       for (const auto& reg : info_.region) {

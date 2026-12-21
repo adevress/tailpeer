@@ -29,8 +29,6 @@ struct ClientOptions {
   std::string derp_map_url{};
   std::optional<DerpMap> derp_map{};
   bool disable_derp_fallback = false;
-  /// UNSAFE: allows connecting to an address that omits a preshared key (cleartext tunnel).
-  bool allow_unencrypted = false;
   /// UNSAFE: allows plaintext `insecure_for_tests` relay nodes on non-loopback hosts.
   bool allow_insecure_for_tests = false;
   /// Test hook: userspace NAT gateway for UDP traffic (see MagicsockOptions).

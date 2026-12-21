@@ -225,8 +225,8 @@ Where each is used:
   frame bearing the new epoch has been authenticated. Decryption
   failure → frame silently dropped. Even though the DERP server terminates TCP,
   it only sees ciphertext; metadata (which node keys talk, sizes, timing) is
-  visible to it. With a zero PSK (`--psk=false` equivalent) this inner layer is
-  skipped (`if (!psk_.is_zero())`).
+  visible to it. An address without a preshared key is rejected: the tunnel is
+  never run in cleartext mode.
 - **Disco / NAT hole-punching (codec)** — envelope
   `"TS💬" + sender DiscoPublic + 24B nonce + crypto_box(...)` where the box key
   is `HSalsa20(0, X25519(my_disco_priv, peer_disco_pub))` (`disco.cpp`

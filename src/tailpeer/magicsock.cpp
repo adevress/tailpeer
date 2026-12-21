@@ -43,6 +43,21 @@ bool same_ipv6_endpoint(const dojio::Ipv6Endpoint& a, const dojio::Ipv6Endpoint&
 constexpr std::size_t k_max_candidates = 32;
 /// Bound on in-flight Disco Ping transaction ids tracked at once.
 constexpr std::size_t k_max_outstanding_probes = 1024;
+/// Replay protection for authenticated Disco control messages. A Disco envelope
+/// has a random 24-byte nonce; remembering recent (peer, nonce) pairs rejects
+/// duplicates replayed by the relay or an on-path attacker while keeping memory
+/// bounded. The time window bounds how long a captured message stays rejected.
+constexpr auto k_disco_replay_window = std::chrono::minutes{2};
+constexpr std::size_t k_max_disco_replay_entries = 4096;
+using DiscoReplayKey = std::array<std::uint8_t, k_key_size + k_disco_nonce_size>;
+
+DiscoReplayKey make_disco_replay_key(const NodePublic& peer, const DiscoNonce& nonce) noexcept {
+  DiscoReplayKey key{};
+  const auto peer_raw = peer.raw();
+  std::copy(peer_raw.begin(), peer_raw.end(), key.begin());
+  std::copy(nonce.begin(), nonce.end(), key.begin() + static_cast<std::ptrdiff_t>(k_key_size));
+  return key;
+}
 
 template <typename Container> bool contains_endpoint(const Container& container, const dojio::Ipv6Endpoint& endpoint) {
   return std::any_of(container.begin(), container.end(), [&endpoint](const dojio::Ipv6Endpoint& candidate) {
@@ -287,6 +302,11 @@ private:
     std::chrono::steady_clock::time_point started{};
   };
 
+  struct DiscoReplayEntry {
+    DiscoReplayKey key{};
+    std::chrono::steady_clock::time_point received_at{};
+  };
+
   void recv_loop(dojio::FileDescriptor fd);
   void timer_loop();
   void run_due_work(std::chrono::steady_clock::time_point now);
@@ -309,6 +329,9 @@ private:
   void add_endpoint_mapping(const NodePublic& peer, dojio::Ipv6Endpoint endpoint, bool verified = false);
   void expire_probes(std::chrono::steady_clock::time_point now);
   void expire_stun_probes(std::chrono::steady_clock::time_point now);
+  void expire_disco_replays(std::chrono::steady_clock::time_point now);
+  [[nodiscard]] bool record_disco_nonce(const NodePublic& peer, const DiscoNonce& nonce,
+                                        std::chrono::steady_clock::time_point now);
   [[nodiscard]] std::chrono::steady_clock::time_point next_wakeup() const noexcept;
   void send_udp(PmrVector<std::uint8_t> packet, IpEndpoint target);
   [[nodiscard]] PmrVector<std::uint8_t> acquire_send_buffer();
@@ -340,6 +363,8 @@ private:
   PmrMap<dojio::Ipv6Endpoint, NodePublic> endpoint_index_;
   PmrMap<DiscoTxId, ProbeEntry> outstanding_;
   PmrMap<StunTxId, StunProbe> stun_pending_;
+  PmrMap<DiscoReplayKey, std::chrono::steady_clock::time_point> disco_replay_index_;
+  PmrDeque<DiscoReplayEntry> disco_replay_order_;
   PmrVector<dojio::Ipv6Endpoint> endpoints_;
   PmrVector<dojio::Ipv6Endpoint> advertised_;
   PmrVector<PmrVector<std::uint8_t>> send_free_;
@@ -362,8 +387,9 @@ detail::MagicsockImpl::MagicsockImpl(NodePrivate node_key, MagicsockOptions opti
                                      std::pmr::memory_resource* resource)
     : resource_(resource), node_key_(std::move(node_key)), disco_private_(disco_private_for_node(node_key_)),
       options_(std::move(options)), stun_servers_(resource), peers_(resource), disco_index_(resource),
-      endpoint_index_(resource), outstanding_(resource), stun_pending_(resource), endpoints_(resource),
-      advertised_(resource), send_free_(resource), data_inbox_(resource, 1024U), derp_outbox_(resource, 4096U),
+      endpoint_index_(resource), outstanding_(resource), stun_pending_(resource), disco_replay_index_(resource),
+      disco_replay_order_(resource), endpoints_(resource), advertised_(resource), send_free_(resource),
+      data_inbox_(resource, 1024U), derp_outbox_(resource, 4096U),
       next_stun_(std::chrono::steady_clock::time_point::max()) {
   stun_servers_.reserve(options_.stun_servers.size());
   for (const auto& server : options_.stun_servers) {
@@ -468,6 +494,8 @@ void detail::MagicsockImpl::close() {
   wake_timer();
   outstanding_.clear();
   stun_pending_.clear();
+  disco_replay_index_.clear();
+  disco_replay_order_.clear();
   if (fd4_) {
     static_cast<void>(::shutdown(fd4_.value(), SHUT_RDWR));
   }
@@ -571,6 +599,29 @@ detail::MagicsockImpl::PeerState* detail::MagicsockImpl::find_peer(const NodePub
 const detail::MagicsockImpl::PeerState* detail::MagicsockImpl::find_peer(const NodePublic& peer) const {
   const auto it = peers_.find(peer);
   return it != peers_.end() ? &it->second : nullptr;
+}
+
+void detail::MagicsockImpl::expire_disco_replays(std::chrono::steady_clock::time_point now) {
+  while (!disco_replay_order_.empty() && now - disco_replay_order_.front().received_at > k_disco_replay_window) {
+    disco_replay_index_.erase(disco_replay_order_.front().key);
+    disco_replay_order_.pop_front();
+  }
+}
+
+bool detail::MagicsockImpl::record_disco_nonce(const NodePublic& peer, const DiscoNonce& nonce,
+                                               std::chrono::steady_clock::time_point now) {
+  expire_disco_replays(now);
+  const DiscoReplayKey key = make_disco_replay_key(peer, nonce);
+  if (disco_replay_index_.find(key) != disco_replay_index_.end()) {
+    return false;
+  }
+  while (disco_replay_index_.size() >= k_max_disco_replay_entries && !disco_replay_order_.empty()) {
+    disco_replay_index_.erase(disco_replay_order_.front().key);
+    disco_replay_order_.pop_front();
+  }
+  disco_replay_index_.emplace(key, now);
+  disco_replay_order_.push_back(DiscoReplayEntry{key, now});
+  return true;
 }
 
 bool detail::MagicsockImpl::fresh(const PeerState& state) const noexcept {
@@ -679,6 +730,10 @@ void detail::MagicsockImpl::handle_disco_udp(std::span<const std::uint8_t> packe
   if (!envelope) {
     return;
   }
+  if (!record_disco_nonce(peer, envelope->nonce, std::chrono::steady_clock::now())) {
+    stats_.disco_replays_dropped += 1U;
+    return;
+  }
   handle_disco_message(peer, envelope->plaintext, source);
 }
 
@@ -699,6 +754,10 @@ void detail::MagicsockImpl::handle_derp_packet(const NodePublic& peer, PmrVector
   }
   const auto envelope = decode_disco_envelope(disco_private_, disco, payload, resource_);
   if (!envelope) {
+    return;
+  }
+  if (!record_disco_nonce(peer, envelope->nonce, std::chrono::steady_clock::now())) {
+    stats_.disco_replays_dropped += 1U;
     return;
   }
   handle_disco_message(peer, envelope->plaintext, std::nullopt);
@@ -1435,6 +1494,8 @@ void detail::MagicsockImpl::handle_stun_packet(std::span<const std::uint8_t> pac
 // ---------------------------------------------------------------------------
 // Magicsock Pimpl facade
 // ---------------------------------------------------------------------------
+
+Magicsock::Magicsock() noexcept = default;
 
 Magicsock::Magicsock(NodePrivate node_key, MagicsockOptions options, std::pmr::memory_resource* resource) {
   std::pmr::polymorphic_allocator<detail::MagicsockImpl> allocator{resource};

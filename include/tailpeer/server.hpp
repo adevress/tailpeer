@@ -25,8 +25,6 @@ namespace tailpeer {
 struct ServerOptions {
   NodePrivate key{};
   PresharedKey preshared_key{};
-  /// UNSAFE: disables the tunnel AEAD layer entirely (plaintext tunnel).
-  bool disable_preshared_key = false;
   bool hybrid = false;
   std::optional<DerpRegion> region{};
   std::optional<DerpMap> derp_map{};

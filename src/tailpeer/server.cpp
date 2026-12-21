@@ -141,9 +141,7 @@ public:
     } else {
       key_ = options_.key;
     }
-    if (options_.disable_preshared_key) {
-      psk_ = PresharedKey{};
-    } else if (options_.preshared_key.is_zero()) {
+    if (options_.preshared_key.is_zero()) {
       psk_ = PresharedKey::generate();
     } else {
       psk_ = options_.preshared_key;
@@ -210,8 +208,8 @@ public:
     ms_options.disable_derp_fallback = options_.disable_derp_fallback;
     ms_options.udp_nat_gateway = options_.udp_nat_gateway;
     ms_options.stun_servers = std::move(*stun);
-    magicsock_ = Magicsock::create(key_, ms_options, resource_);
-    auto started = magicsock_->start(sw);
+    magicsock_ = Magicsock(key_, ms_options, resource_);
+    auto started = magicsock_.start(sw);
     if (!started) {
       return tl::unexpected(started.error());
     }
@@ -219,7 +217,7 @@ public:
     if (!relay) {
       return tl::unexpected(relay.error());
     }
-    relay_ = *relay;
+    relay_ = std::move(*relay);
     return {};
   }
 
@@ -243,7 +241,7 @@ public:
         if (closed_) {
           return;
         }
-        schedule_relay_reconnect(relay_.get(), "DERP relay closed");
+        schedule_relay_reconnect((relay_ ? &*relay_ : nullptr), "DERP relay closed");
         continue;
       }
       handle_relay_event(std::move(*event));
@@ -254,7 +252,7 @@ public:
     if (closed_) {
       return;
     }
-    if (expected_relay != nullptr && relay_.get() != expected_relay) {
+    if (expected_relay != nullptr && (relay_ ? &*relay_ : nullptr) != expected_relay) {
       return;
     }
     log(LogLevel::Warn, "server: {}; scheduling relay reconnect", reason);
@@ -283,7 +281,7 @@ public:
       schedule_relay_reconnect(nullptr, relay.error().message);
       return true;
     }
-    relay_ = *relay;
+    relay_ = std::move(*relay);
     reconnect_attempt_ = 0;
     reconnect_not_before_ = {};
     log(LogLevel::Info, "server: DERP relay reconnected (region {})", region_.region_id);
@@ -303,14 +301,14 @@ public:
         log(LogLevel::Debug, "server: relay has no path to peer {} yet", event.peer.to_string());
         return;
       }
-      if (magicsock_ && magicsock_->peer_state(event.peer) == PeerPathState::DirectActive) {
+      if (magicsock_ && magicsock_.peer_state(event.peer) == PeerPathState::DirectActive) {
         return;
       }
       disconnect_client(event.peer);
       return;
     }
     case RelayEvent::Type::Closed:
-      schedule_relay_reconnect(relay_.get(),
+      schedule_relay_reconnect((relay_ ? &*relay_ : nullptr),
                                event.error.message.empty() ? "DERP relay connection closed" : event.error.message);
       return;
     }
@@ -319,7 +317,7 @@ public:
   void on_relay_packet(const NodePublic& source, PmrVector<std::uint8_t> payload) {
     if (is_disco_payload(payload)) {
       if (magicsock_) {
-        magicsock_->handle_derp_packet(source, std::move(payload));
+        magicsock_.handle_derp_packet(source, std::move(payload));
       }
       return;
     }
@@ -405,8 +403,8 @@ public:
     sessions_[source] = session;
     session_activity_[source] = std::chrono::steady_clock::now();
     if (magicsock_) {
-      magicsock_->add_peer(source, meow->disco_public);
-      magicsock_->send_call_me_maybe(source);
+      magicsock_.add_peer(source, meow->disco_public);
+      magicsock_.send_call_me_maybe(source);
     }
     send_meowed(source);
   }
@@ -419,7 +417,7 @@ public:
 
   void magicsock_data_loop() {
     while (!closed_) {
-      auto packet = magicsock_->recv_data();
+      auto packet = magicsock_.recv_data();
       if (!packet) {
         break;
       }
@@ -433,7 +431,7 @@ public:
 
   void magicsock_derp_loop() {
     while (!closed_) {
-      auto outbound = magicsock_->recv_derp_outbound();
+      auto outbound = magicsock_.recv_derp_outbound();
       if (!outbound) {
         break;
       }
@@ -472,14 +470,14 @@ public:
 
   void close_non_direct_sessions() {
     for (auto it = sessions_.begin(); it != sessions_.end();) {
-      const bool direct = magicsock_ && magicsock_->peer_state(it->first) == PeerPathState::DirectActive;
+      const bool direct = magicsock_ && magicsock_.peer_state(it->first) == PeerPathState::DirectActive;
       if (direct) {
         ++it;
         continue;
       }
       it->second->close();
       if (magicsock_) {
-        magicsock_->remove_peer(it->first);
+        magicsock_.remove_peer(it->first);
       }
       transports_.erase(it->first);
       session_activity_.erase(it->first);
@@ -502,7 +500,7 @@ public:
     if (closed_) {
       return tl::unexpected(make_error(ErrorOpcode::Closed, "server closed"));
     }
-    auto listener = std::make_shared<TunnelListener>(port, resource_);
+    auto listener = dojio::SharedValue<TunnelListener>::make_with_allocator(resource_, port, resource_);
     if (udp) {
       if (const auto existing = udp_listeners_.find(port); existing != udp_listeners_.end()) {
         existing->second->close();
@@ -521,7 +519,7 @@ public:
       }
     }
     log(LogLevel::Debug, "server: listening on tunnel {} port {}", udp ? "UDP" : "TCP", port);
-    return Listener(listener);
+    return Listener(dojio::SharedValue<ListenerState>(std::move(listener)));
   }
 
   bool disconnect_client(const NodePublic& client_key) {
@@ -534,7 +532,7 @@ public:
     transports_.erase(client_key);
     session_activity_.erase(client_key);
     if (magicsock_) {
-      magicsock_->remove_peer(client_key);
+      magicsock_.remove_peer(client_key);
     }
     return true;
   }
@@ -574,10 +572,10 @@ public:
   }
 
   [[nodiscard]] PeerPathState peer_path_state(const NodePublic& client_key) const {
-    return magicsock_ ? magicsock_->peer_state(client_key) : PeerPathState::NoPath;
+    return magicsock_ ? magicsock_.peer_state(client_key) : PeerPathState::NoPath;
   }
 
-  [[nodiscard]] MagicsockStats magicsock_stats() const { return magicsock_ ? magicsock_->stats() : MagicsockStats{}; }
+  [[nodiscard]] MagicsockStats magicsock_stats() const { return magicsock_ ? magicsock_.stats() : MagicsockStats{}; }
 
   [[nodiscard]] Addr tailcat_addr_value() const { return addr_; }
   [[nodiscard]] dojio::Ipv6Endpoint local_ula_value() const noexcept { return tc_addr_for_key(key_.public_key()); }
@@ -603,7 +601,7 @@ public:
     session_activity_.clear();
     transports_.clear();
     if (magicsock_) {
-      magicsock_->close();
+      magicsock_.close();
     }
     if (relay_) {
       relay_->close();
@@ -620,13 +618,13 @@ public:
   PresharedKey psk_{};
   DerpRegion region_;
   Addr addr_{};
-  MagicsockPtr magicsock_;
-  std::shared_ptr<DerpRelayClient> relay_;
+  Magicsock magicsock_;
+  std::optional<DerpRelayClient> relay_;
   PmrMap<NodePublic, std::shared_ptr<TunnelSession>> sessions_;
   PmrMap<NodePublic, std::chrono::steady_clock::time_point> session_activity_;
   PmrMap<NodePublic, std::shared_ptr<MagicsockTransport>> transports_;
-  PmrMap<std::uint16_t, std::shared_ptr<TunnelListener>> tcp_listeners_;
-  PmrMap<std::uint16_t, std::shared_ptr<TunnelListener>> udp_listeners_;
+  PmrMap<std::uint16_t, dojio::SharedValue<TunnelListener>> tcp_listeners_;
+  PmrMap<std::uint16_t, dojio::SharedValue<TunnelListener>> udp_listeners_;
   PmrMap<NodePublic, bool> allowed_;
   bool has_policy_ = false;
 

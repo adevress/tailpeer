@@ -23,6 +23,10 @@ using namespace tailpeer;
 
 namespace {
 
+dojio::SharedValue<detail::TunnelListener> make_test_listener(std::uint16_t port) {
+  return dojio::SharedValue<detail::TunnelListener>::make(port);
+}
+
 constexpr std::size_t k_transfer_chunk = 16U * 1024U;
 constexpr std::size_t k_transfer_total = 256U * 1024U;
 
@@ -300,7 +304,7 @@ void run_transfer_test(LossyLink::Config config_a, LossyLink::Config config_b, b
     auto session_b = std::make_shared<detail::TunnelSession>(*link_b, key_b.public_key(), key_a.public_key(), psk);
     *holder_a = session_a;
     *holder_b = session_b;
-    auto listener = std::make_shared<detail::TunnelListener>(1234);
+    auto listener = make_test_listener(1234);
     session_b->register_listener(1234, listener);
     std::vector<std::byte> received;
     bool writer_done = false;
@@ -432,7 +436,7 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
     auto link_b = std::make_shared<DirectLink>();
     link_b->set_peer(peer_a);
     auto server = std::make_shared<detail::TunnelSession>(*link_b, key_b.public_key(), key_a.public_key(), psk);
-    auto server_listener = std::make_shared<detail::TunnelListener>(1234);
+    auto server_listener = make_test_listener(1234);
     server->register_tcp_listener(1234, server_listener);
     *server_holder = server;
     auto drain_server = [&] {
@@ -507,7 +511,7 @@ TEST_CASE("a forged tunnel epoch cannot reset replay protection") {
     auto link_b = std::make_shared<DirectLink>();
     link_b->set_peer(peer_a);
     auto server = std::make_shared<detail::TunnelSession>(*link_b, key_b.public_key(), key_a.public_key(), psk);
-    auto server_listener = std::make_shared<detail::TunnelListener>(1234);
+    auto server_listener = make_test_listener(1234);
     server->register_udp_listener(1234, server_listener);
     *server_holder = server;
 
@@ -675,7 +679,7 @@ TEST_CASE("a replayed packet from a retired session epoch is rejected") {
     auto link_b = std::make_shared<DirectLink>();
     link_b->set_peer(peer_a);
     auto server = std::make_shared<detail::TunnelSession>(*link_b, key_b.public_key(), key_a.public_key(), psk);
-    auto listener = std::make_shared<detail::TunnelListener>(1234);
+    auto listener = make_test_listener(1234);
     server->register_listener(1234, listener);
     *server_holder = server;
 
@@ -710,9 +714,12 @@ TEST_CASE("a replayed packet from a retired session epoch is rejected") {
 
     // Replaying the old epoch OpenTcp frame must not create a stream.
     server->handle_payload(PmrVector<std::uint8_t>(first_packet.begin(), first_packet.end()));
-    auto replay_accept =
-        dojio::effio::with_timeout(std::chrono::milliseconds{80}, [&] { return listener->accept_tcp(); });
-    replayed_open = replay_accept.has_value() && replay_accept->has_value();
+    std::optional<Result<TcpStream>> replay_accept;
+    auto replay_wait = dojio::effio::with_timeout(std::chrono::milliseconds{80}, [&]() -> Result<void> {
+      replay_accept = listener->accept_tcp();
+      return {};
+    });
+    replayed_open = replay_wait.has_value() && replay_accept.has_value() && replay_accept->has_value();
     client1->close();
     client2->close();
     server->close();
@@ -787,7 +794,7 @@ TEST_CASE("TunnelSession rejects reflected packets without resetting active stre
     *peer_a = session_a;
     *peer_b = session_b;
 
-    auto listener = std::make_shared<detail::TunnelListener>(1234);
+    auto listener = make_test_listener(1234);
     session_b->register_tcp_listener(1234, listener);
 
     auto stream_a = session_a->open_tcp(1234);
@@ -836,7 +843,7 @@ TEST_CASE("TunnelStream ignores 0-byte DataSeq and handles overlapping out-of-or
     *peer_a = session_a;
     *peer_b = session_b;
 
-    auto listener = std::make_shared<detail::TunnelListener>(2000);
+    auto listener = make_test_listener(2000);
     session_b->register_tcp_listener(2000, listener);
     auto client_stream = session_a->open_tcp(2000);
     REQUIRE(client_stream.has_value());
@@ -910,7 +917,7 @@ TEST_CASE("Client rejects insecure non-loopback address and zero PSK by default,
         rejected_insecure = !res.has_value();
       });
     }
-    // 2. Reject zero PSK unless allow_unencrypted is explicitly opted in.
+    // 2. Reject an address with a zero/missing PSK unconditionally.
     {
       const auto srv = NodePrivate::generate();
       ConnInfo info;

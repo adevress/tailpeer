@@ -69,6 +69,7 @@ struct MagicsockStats {
   std::uint64_t disco_pongs_received = 0;
   std::uint64_t call_me_maybe_sent = 0;
   std::uint64_t call_me_maybe_received = 0;
+  std::uint64_t disco_replays_dropped = 0;
   std::uint64_t stun_requests_sent = 0;
   std::uint64_t stun_responses = 0;
   std::uint64_t data_packets_received = 0;
@@ -98,7 +99,7 @@ class MagicsockImpl;
 /// fiber on the owning scheduler.
 class Magicsock {
 public:
-  Magicsock() noexcept = default;
+  Magicsock() noexcept;
   explicit Magicsock(NodePrivate node_key, MagicsockOptions options = {},
                      std::pmr::memory_resource* resource = default_resource());
 

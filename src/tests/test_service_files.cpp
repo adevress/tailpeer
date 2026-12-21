@@ -417,3 +417,85 @@ TEST_CASE("file service write-only mode prevents overwriting existing files and 
   });
   REQUIRE(run_symlink.has_value());
 }
+
+TEST_CASE("file service refuses symlinked parent directories and keeps paths descriptor-relative") {
+  const auto parent = make_temp_dir("symlink_parent_dir");
+  const auto root = parent / "root";
+  const auto outside = parent / "outside";
+  std::filesystem::create_directories(root);
+  std::filesystem::create_directories(outside);
+  write_file(outside / "secret.txt", "outside-secret");
+  write_file(root / "inside.txt", "inside");
+  std::filesystem::create_directory_symlink(outside, root / "linkdir");
+  const auto local_upload = parent / "payload.txt";
+  write_file(local_upload, "should-not-escape");
+
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      auto relay = test_support::TestRelay::create(sw);
+      REQUIRE(relay != nullptr);
+      ServerOptions server_options;
+      server_options.region = relay->region();
+      auto server_result = Server::start(sw, server_options);
+      REQUIRE(server_result.has_value());
+      Server server = std::move(*server_result);
+      services::FileServiceConfig config;
+      config.directory = root.string();
+      config.mode = services::FileServeMode::ReadWrite;
+      REQUIRE(services::attach_file_service(sw, server, config).has_value());
+      ClientOptions client_options;
+      client_options.server = server.tailcat_addr();
+      auto client_result = Client::connect(sw, client_options);
+      REQUIRE(client_result.has_value());
+      Client client = std::move(*client_result);
+
+      services::LsOptions ls;
+      ls.remote_path = "linkdir";
+      auto entries = services::list_files(client, ls);
+      CHECK_FALSE(entries.has_value());
+
+      services::CpOptions download;
+      download.direction = services::CopyDirection::Download;
+      download.sources.push_back("linkdir/secret.txt");
+      download.target = (parent / "stolen.txt").string();
+      CHECK_FALSE(services::copy_files(client, download).has_value());
+      CHECK_FALSE(std::filesystem::exists(parent / "stolen.txt"));
+
+      services::CpOptions upload;
+      upload.direction = services::CopyDirection::Upload;
+      upload.sources.push_back(local_upload.string());
+      upload.target = "linkdir/escape.txt";
+      CHECK_FALSE(services::copy_files(client, upload).has_value());
+      CHECK_FALSE(std::filesystem::exists(outside / "escape.txt"));
+
+      // A normal nested directory still resolves component by component.
+      std::filesystem::create_directories(root / "sub");
+      write_file(root / "sub" / "nested.txt", "nested");
+      services::LsOptions nested_ls;
+      nested_ls.remote_path = "sub";
+      auto nested_entries = services::list_files(client, nested_ls);
+      REQUIRE(nested_entries.has_value());
+      REQUIRE(find_entry(*nested_entries, "nested.txt") != nullptr);
+
+      // Downloads land via a temporary sibling and replace a symlink instead of
+      // writing through it.
+      const auto outside_target = parent / "outside_target.txt";
+      write_file(outside_target, "keep-outside");
+      const auto symlink_target = root / "download-link";
+      std::filesystem::create_symlink(outside_target, symlink_target);
+      services::CpOptions download_through_link;
+      download_through_link.direction = services::CopyDirection::Download;
+      download_through_link.sources.push_back("inside.txt");
+      download_through_link.target = symlink_target.string();
+      auto stats = services::copy_files(client, download_through_link);
+      REQUIRE(stats.has_value());
+      CHECK(read_file(outside_target) == "keep-outside");
+      CHECK(read_file(symlink_target) == "inside");
+
+      client.close();
+      server.close();
+      sw.cancel();
+    });
+  });
+  REQUIRE(run.has_value());
+}

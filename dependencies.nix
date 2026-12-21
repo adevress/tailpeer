@@ -35,11 +35,11 @@
 let
   inherit (pkgs) lib;
 
-  # dojio main: the effect-handler (effio) / fiber API tailpeer is built on.
+  # dojio v0.8.0: the effect-handler (effio) / fiber API tailpeer is built on.
   # Its own repository ships the Nix recipe imported below.
   dojio_src = builtins.fetchTarball {
-    url = "https://github.com/radiostreams/dojio/archive/40e21a014e6d09da8d178468f43d6d98e3bced0d.tar.gz";
-    sha256 = "sha256-0z5FAP/qOfRmi28Z0PTraZgw1Yeo3/TWSawLnxtlkZY=";
+    url = "https://github.com/radiostreams/dojio/archive/a2173c3026fe954fe6697f016355d509eee308ef.tar.gz";
+    sha256 = "sha256-05ZiC2ooPqcKRNzI/5fx4jgukfCoCQG3jfF7UG3UZcw=";
   };
 
   # kiwaii kiwaii-effect-api branch: the direct-style effio HTTP/DNS/TLS

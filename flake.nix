@@ -4,11 +4,11 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
-    # dojio main: the effect-handler (effio) / fiber runtime tailpeer is built
+    # dojio v0.8.0: the effect-handler (effio) / fiber runtime tailpeer is built
     # on. Its own repository ships the Nix recipe used to build the binary
     # dependency.
     dojio = {
-      url = "github:radiostreams/dojio/40e21a014e6d09da8d178468f43d6d98e3bced0d";
+      url = "github:radiostreams/dojio/a2173c3026fe954fe6697f016355d509eee308ef";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
