@@ -9,12 +9,11 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <variant>
 #include <vector>
 
-#include <dojio/ring_engine.hpp>
-#include <dojio/timer.hpp>
+#include <dojio/fiber.hpp>
 #include <fmt/format.h>
+
 #include <tailpeer/addr.hpp>
 #include <tailpeer/client.hpp>
 #include <tailpeer/diagnostics.hpp>
@@ -30,46 +29,19 @@ using namespace tailpeer;
 void print_usage() {
   fmt::print("usage:\n"
              "  tailpeer parse <tc-address>\n"
-             "  tailpeer tool ping <tc-address> [--debug-path]\n"
+             "  tailpeer tool ping <tc-address> [--debug-path] [--timeout <seconds>]\n"
              "  tailpeer tool stun <port>\n"
-             "  tailpeer serve [--region <id>] [--derp-map <url>] [--derp-map-url <url>]\n"
+             "  tailpeer serve [--port <port>] [--region <id>] [--derp-map <url>] [--derp-map-url <url>]\n"
              "  tailpeer serve files [<directory>] [--region <id>] [--derp-map <url>]\n"
              "  tailpeer ls [-l] <tc-address>[:path]\n"
-             "  tailpeer cp [-r] [-p] [-P <port>] <source> <target>\n"
+             "  tailpeer cp [-P <port>] <source> <target>\n"
              "  tailpeer pipe send <tc-address> [port]\n"
              "  tailpeer pipe recv [port]\n"
              "\n"
-             "--verbose (or TAILPEER_VERBOSE=1) traces every tunnel setup phase for both\n"
-             "the client and the server: DERP relay connection, Meow handshake, endpoint\n"
-             "advertisement, UDP hole punching (STUN/Disco Ping-Pong), path promotion and\n"
-             "the file-service queries. Diagnostics go to stderr.\n"
-             "\n"
-             "serve and serve files use the same public DERP map as tailcat\n"
-             "(https://tailcat.dev/derpmap.json): the server picks a relay region (lowest\n"
-             "STUN latency by default), embeds that region in the tailcat address and\n"
-             "connects outbound to the relay. Pick a specific region with --region <id>;\n"
-             "--derp-map <url> uses another JSON DERP map.\n"
-             "\n"
-             "--debug-path (or TAILPEER_DEBUG_PATH=1) is an internal debug flag: after the\n"
-             "operation it waits for the UDP hole punch and prints a machine-readable line\n"
-             "  path=direct-udp|derp endpoint=<ip:port> state=<...> direct_sends=<n> ...\n");
+             "--verbose (or TAILPEER_VERBOSE=1) enables debug tracing on stderr.\n"
+             "Commands are direct-style fibers on dojio::effio; there are no callbacks.\n");
 }
 
-int run_engine_until_done(dojio::RingEngine& engine, std::chrono::seconds timeout) {
-  bool done = false;
-  engine.submit(dojio::Timer{timeout}, [&done, &engine](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
-    if (!done) {
-      fmt::print(stderr, "operation timed out\n");
-      r.request_stop();
-    }
-  });
-  engine.process(dojio::RingEngine::ProcessMode::Forever);
-  done = true;
-  return 0;
-}
-
-/// First positional argument (skipping --flags) in argv[2..].
-/// True when --verbose is present on the command line or TAILPEER_VERBOSE is set.
 bool verbose_enabled(int argc, char** argv) {
   for (int i = 0; i < argc; i += 1) {
     if (std::strcmp(argv[i], "--verbose") == 0) {
@@ -80,14 +52,10 @@ bool verbose_enabled(int argc, char** argv) {
   return env != nullptr && std::strcmp(env, "0") != 0;
 }
 
-/// Routes tailpeer diagnostics to stderr. Always installed so that warnings and
-/// errors reach the user; --verbose lowers the threshold to LogLevel::Debug.
 void install_diagnostics(bool verbose) {
   set_log_level(verbose ? LogLevel::Debug : LogLevel::Warn);
   const auto start = std::chrono::steady_clock::now();
   set_log_handler([start](LogLevel level, std::string_view message) {
-    // Relative timestamps make the ordering of tunnel phases and hole-punch
-    // attempts readable (e.g. "how long did promotion take?").
     const auto elapsed =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
     const double seconds = static_cast<double>(elapsed.count()) / 1000.0;
@@ -95,83 +63,78 @@ void install_diagnostics(bool verbose) {
   });
 }
 
+std::optional<std::uint16_t> parse_port(std::string_view text) noexcept {
+  std::uint32_t port = 0;
+  const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), port);
+  if (ec != std::errc{} || ptr != text.data() + text.size() || port > 65535U) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint16_t>(port);
+}
+
+std::optional<std::int64_t> parse_positive_int(std::string_view text) noexcept {
+  std::int64_t value = 0;
+  const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (ec != std::errc{} || ptr != text.data() + text.size() || value <= 0) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+std::optional<IpEndpoint> parse_nat_gateway_env() {
+  const char* env = std::getenv("TAILPEER_NAT_GATEWAY");
+  if (env == nullptr || env[0] == '\0') {
+    return std::nullopt;
+  }
+  const std::string_view text(env);
+  const auto colon = text.rfind(':');
+  if (colon == std::string_view::npos) {
+    return std::nullopt;
+  }
+  const auto host = text.substr(0, colon);
+  const auto port_text = text.substr(colon + 1);
+  std::uint32_t port = 0;
+  const auto [ptr, ec] = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port);
+  if (ec != std::errc{} || ptr != port_text.data() + port_text.size() || port > 65535U) {
+    return std::nullopt;
+  }
+  auto parsed = dojio::Ipv4Endpoint::parse(host, static_cast<std::uint16_t>(port));
+  if (!parsed) {
+    return std::nullopt;
+  }
+  return IpEndpoint{*parsed};
+}
+
 std::string_view first_positional(int argc, char** argv, int from = 2) {
   for (int i = from; i < argc; i += 1) {
-    if (argv[i][0] != '-') {
-      return argv[i];
+    const std::string_view arg = argv[i];
+    if (arg == "--timeout" || arg == "--region" || arg == "--derp-map" || arg == "--derp-map-url" || arg == "-P") {
+      i += 1;
+      continue;
+    }
+    if (!arg.starts_with('-')) {
+      return arg;
     }
   }
   return {};
 }
 
-/// True when --debug-path is present on the command line or TAILPEER_DEBUG_PATH is set.
-bool debug_path_enabled(int argc, char** argv) {
-  for (int i = 0; i < argc; i += 1) {
-    if (std::strcmp(argv[i], "--debug-path") == 0) {
-      return true;
-    }
-  }
-  const char* env = std::getenv("TAILPEER_DEBUG_PATH");
-  return env != nullptr && std::strcmp(env, "0") != 0;
-}
-
-const char* path_state_name(PeerPathState state) {
-  switch (state) {
-  case PeerPathState::NoPath:
-    return "NoPath";
-  case PeerPathState::Probing:
-    return "Probing";
-  case PeerPathState::DirectActive:
-    return "DirectActive";
-  case PeerPathState::Degraded:
-    return "Degraded";
-  }
-  return "?";
-}
-
-/// Prints the internal debug line describing which path carries the data.
 void print_path_debug(const Client& client) {
   const auto state = client.server_path_state();
-  const auto stats = client.magicsock_stats();
   const auto endpoint = client.server_direct_endpoint();
-  fmt::print("path={} endpoint={} state={} direct_sends={} derp_fallback_sends={} derp_fallback_dropped={} "
-             "udp_packets_sent={} udp_packets_received={} disco_pings_sent={} disco_pongs_received={} "
-             "stun_responses={}\n",
-             state == PeerPathState::DirectActive ? "direct-udp" : "derp",
-             endpoint ? endpoint_to_string(*endpoint) : std::string("-"), path_state_name(state), stats.direct_sends,
-             stats.derp_fallback_sends, stats.derp_fallback_dropped, stats.udp_packets_sent, stats.udp_packets_received,
-             stats.disco_pings_sent, stats.disco_pongs_received, stats.stun_responses);
-}
-
-/// Waits (on the ring) until the direct UDP path is active or the deadline passes,
-/// then runs `next`.
-void wait_punch_then(dojio::RingEngine& engine, const std::shared_ptr<Client>& client,
-                     std::chrono::steady_clock::time_point deadline, std::function<void(dojio::RingEngine&)> next) {
-  if (client->server_path_state() == PeerPathState::DirectActive || std::chrono::steady_clock::now() >= deadline) {
-    next(engine);
-    return;
-  }
-  engine.submit(dojio::Timer{std::chrono::milliseconds{100}},
-                [&engine, client, deadline, next = std::move(next)](dojio::RingEngine&,
-                                                                    dojio::Result<dojio::TimeoutResult>) mutable {
-                  wait_punch_then(engine, client, deadline, std::move(next));
-                });
-}
-
-/// Waits for the hole punch, prints the debug path line, and stops the engine.
-void report_path_when_punched(dojio::RingEngine& engine, const std::shared_ptr<Client>& client,
-                              std::chrono::steady_clock::time_point deadline) {
-  wait_punch_then(engine, client, deadline, [engine_ptr = &engine, client](dojio::RingEngine&) {
-    print_path_debug(*client);
-    engine_ptr->request_stop();
-  });
+  const auto stats = client.magicsock_stats();
+  const char* path = state == PeerPathState::DirectActive ? "direct-udp" : "derp";
+  const std::string endpoint_text = endpoint ? endpoint_to_string(*endpoint) : "none";
+  fmt::print("path={} endpoint={} state={} direct_sends={} derp_fallback_sends={} stun_responses={} "
+             "call_me_maybe_received={}\n",
+             path, endpoint_text, to_string(state), stats.direct_sends, stats.derp_fallback_sends, stats.stun_responses,
+             stats.call_me_maybe_received);
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
   install_diagnostics(verbose_enabled(argc, argv));
-  // Drop --verbose so the per-subcommand positional parsing stays unchanged.
   std::vector<char*> filtered;
   filtered.reserve(static_cast<std::size_t>(argc));
   for (int i = 0; i < argc; i += 1) {
@@ -186,10 +149,6 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // Commands are grouped by family: `tool <name>` for standalone wire tools and
-  // `pipe <direction>` for raw stdin/stdout streaming. The group word is dropped
-  // from argv so that the per-command positional parsing below (argv[2]..) is
-  // shared by every command.
   if (std::string_view(argv[1]) == "tool" || std::string_view(argv[1]) == "pipe") {
     const std::string_view group = argv[1];
     if (argc < 3) {
@@ -225,358 +184,473 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  auto engine_result = dojio::RingEngine::create();
-  if (!engine_result) {
-    fmt::print(stderr, "failed to create RingEngine\n");
+  int exit_code = 0;
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
+    std::shared_ptr<Server> keep_server;
+    std::shared_ptr<StunServer> keep_stun;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      if (command == "ping") {
+        if (argc < 3) {
+          print_usage();
+          exit_code = 1;
+          return;
+        }
+        const std::string_view addr_arg = first_positional(argc, argv);
+        if (addr_arg.empty()) {
+          print_usage();
+          exit_code = 1;
+          return;
+        }
+        bool debug_path = false;
+        auto timeout = std::chrono::seconds{15};
+        for (int i = 2; i < argc; i += 1) {
+          const std::string_view flag = argv[i];
+          if (flag == "--debug-path") {
+            debug_path = true;
+          } else if (flag == "--timeout" && i + 1 < argc) {
+            const auto secs = parse_positive_int(argv[i + 1]);
+            if (!secs) {
+              fmt::print(stderr, "invalid --timeout value: {}\n", argv[i + 1]);
+              exit_code = 1;
+              return;
+            }
+            timeout = std::chrono::seconds{*secs};
+            i += 1;
+          }
+        }
+        ClientOptions options;
+        options.server = Addr{std::string(addr_arg)};
+        options.udp_nat_gateway = parse_nat_gateway_env();
+        auto client_result = Client::connect(sw, options);
+        if (!client_result) {
+          fmt::print(stderr, "{}\n", client_result.error().message);
+          exit_code = 1;
+          return;
+        }
+        Client client = std::move(*client_result);
+        auto ping_result = dojio::effio::with_timeout(timeout, [&] { return client.ping(timeout); });
+        if (!ping_result) {
+          fmt::print(stderr, "operation timed out\n");
+          exit_code = 1;
+          return;
+        }
+        if (!*ping_result) {
+          fmt::print(stderr, "{}\n", (*ping_result).error().message);
+          exit_code = 1;
+          return;
+        }
+        fmt::print("ping: {} us\n",
+                   std::chrono::duration_cast<std::chrono::microseconds>((*ping_result)->latency).count());
+        if (debug_path) {
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{4};
+          while (client.server_path_state() != PeerPathState::DirectActive &&
+                 std::chrono::steady_clock::now() < deadline) {
+            static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{20}));
+          }
+          print_path_debug(client);
+        }
+        client.close();
+        return;
+      }
+
+      if (command == "stun") {
+        if (argc < 3) {
+          print_usage();
+          exit_code = 1;
+          return;
+        }
+        const auto port = parse_port(argv[2]);
+        if (!port) {
+          fmt::print(stderr, "invalid stun port: {}\n", argv[2]);
+          exit_code = 1;
+          return;
+        }
+        auto stun = StunServer::start(sw, *port);
+        if (!stun) {
+          fmt::print(stderr, "{}\n", stun.error().message);
+          exit_code = 1;
+          return;
+        }
+        keep_stun = std::make_shared<StunServer>(std::move(*stun));
+        fmt::print(stderr, "stun: listening on 0.0.0.0:{}\n", keep_stun->port());
+        return;
+      }
+
+      if (command == "serve") {
+        const bool files_mode = argc >= 3 && std::string_view(argv[2]) == "files";
+        ServerOptions options;
+        options.udp_nat_gateway = parse_nat_gateway_env();
+        std::uint16_t echo_port = 1234;
+        std::string directory = ".";
+        for (int index = files_mode ? 3 : 2; index < argc; index += 1) {
+          const std::string_view flag = argv[index];
+          if (flag == "--region" && index + 1 < argc) {
+            const std::string_view value = argv[index + 1];
+            std::int64_t region_id = 0;
+            const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), region_id);
+            if (ec != std::errc{} || ptr != value.data() + value.size()) {
+              fmt::print(stderr, "invalid --region value: {}\n", value);
+              exit_code = 1;
+              return;
+            }
+            options.region_id = region_id;
+            index += 1;
+          } else if ((flag == "--derp-map" || flag == "--derp-map-url") && index + 1 < argc) {
+            options.derp_map_url = argv[index + 1];
+            index += 1;
+          } else if (!files_mode && flag == "--port" && index + 1 < argc) {
+            const auto parsed_port = parse_port(argv[index + 1]);
+            if (!parsed_port) {
+              fmt::print(stderr, "invalid --port value: {}\n", argv[index + 1]);
+              exit_code = 1;
+              return;
+            }
+            echo_port = *parsed_port;
+            index += 1;
+          } else if (files_mode && !flag.starts_with("-")) {
+            directory = argv[index];
+          } else {
+            fmt::print(stderr, "unknown serve{} option: {}\n", files_mode ? " files" : "", flag);
+            print_usage();
+            exit_code = 1;
+            return;
+          }
+        }
+
+        auto server_result = Server::start(sw, options);
+        if (!server_result) {
+          fmt::print(stderr, "{}\n", server_result.error().message);
+          exit_code = 1;
+          return;
+        }
+        keep_server = std::make_shared<Server>(std::move(*server_result));
+        auto server = keep_server;
+
+        if (files_mode) {
+          auto parsed_config = services::FileServiceConfig::parse(directory);
+          if (!parsed_config) {
+            fmt::print(stderr, "{}\n", parsed_config.error().message);
+            server->close();
+            sw.cancel();
+            exit_code = 1;
+            return;
+          }
+          services::FileServiceConfig config = std::move(*parsed_config);
+          auto attached = services::attach_file_service(sw, *server, config);
+          if (!attached) {
+            fmt::print(stderr, "{}\n", attached.error().message);
+            server->close();
+            sw.cancel();
+            exit_code = 1;
+            return;
+          }
+          const char* mode_name = "read-only";
+          switch (config.mode) {
+          case services::FileServeMode::ReadOnly:
+            mode_name = "read-only";
+            break;
+          case services::FileServeMode::ReadWrite:
+            mode_name = "read-write";
+            break;
+          case services::FileServeMode::WriteOnly:
+            mode_name = "write-only";
+            break;
+          case services::FileServeMode::WriteOnlyPlus:
+            mode_name = "write-only+";
+            break;
+          }
+          fmt::print(stderr, "serving {} {}\nserver address: {}\n", config.directory, mode_name,
+                     server->tailcat_addr().str());
+          return;
+        }
+
+        auto listener = server->listen_tcp(echo_port);
+        if (!listener) {
+          fmt::print(stderr, "{}\n", listener.error().message);
+          server->close();
+          sw.cancel();
+          exit_code = 1;
+          return;
+        }
+        fmt::print(stderr, "server address: {}\n", server->tailcat_addr().str());
+        auto listener_state = std::make_shared<Listener>(std::move(*listener));
+        auto active_echo = std::make_shared<std::uint64_t>(0U);
+        constexpr std::uint64_t k_max_echo_connections = 64U;
+        dojio::effio::Switch* sw_ptr = &sw;
+        sw.fork([listener_state, server, sw_ptr, active_echo] {
+          while (true) {
+            auto accepted = listener_state->accept_tcp();
+            if (!accepted) {
+              return;
+            }
+            if (*active_echo >= k_max_echo_connections) {
+              accepted->close();
+              continue;
+            }
+            *active_echo += 1U;
+            sw_ptr->fork([stream = std::move(*accepted), active_echo]() mutable {
+              struct Guard {
+                std::shared_ptr<std::uint64_t> count;
+                ~Guard() {
+                  if (*count > 0U) {
+                    *count -= 1U;
+                  }
+                }
+              } guard{active_echo};
+              std::vector<std::byte> buffer(16 * 1024);
+              while (true) {
+                auto read = stream.read(buffer);
+                if (!read || *read == 0) {
+                  static_cast<void>(stream.close_write());
+                  return;
+                }
+                if (!stream.write(std::span<const std::byte>(buffer.data(), static_cast<std::size_t>(*read)))) {
+                  stream.close();
+                  return;
+                }
+              }
+            });
+          }
+        });
+        return;
+      }
+
+      if (command == "ls") {
+        bool long_format = false;
+        int index = 2;
+        if (index < argc && std::strcmp(argv[index], "-l") == 0) {
+          long_format = true;
+          index += 1;
+        }
+        if (index >= argc) {
+          print_usage();
+          exit_code = 1;
+          return;
+        }
+        std::string host;
+        std::string path;
+        if (!services::split_remote_arg(argv[index], host, path)) {
+          host = argv[index];
+          path = ".";
+        }
+        if (path.empty()) {
+          path = ".";
+        }
+        ClientOptions client_options;
+        client_options.server = Addr{host};
+        client_options.udp_nat_gateway = parse_nat_gateway_env();
+        auto client_result = Client::connect(sw, client_options);
+        if (!client_result) {
+          fmt::print(stderr, "{}\n", client_result.error().message);
+          exit_code = 1;
+          return;
+        }
+        Client client = std::move(*client_result);
+        services::LsOptions options;
+        options.remote_path = path;
+        auto entries = services::list_files(client, options);
+        if (!entries) {
+          fmt::print(stderr, "{}\n", entries.error().message);
+          exit_code = 1;
+          return;
+        }
+        for (const auto& entry : *entries) {
+          fmt::print("{}\n", services::format_ls_entry(entry, long_format));
+        }
+        client.close();
+        return;
+      }
+
+      if (command == "cp") {
+        std::uint16_t port = services::k_default_files_port;
+        int index = 2;
+        for (; index < argc; ++index) {
+          const std::string_view flag = argv[index];
+          if (flag == "-r" || flag == "-p") {
+            fmt::print(stderr, "cp option {} is not supported\n", flag);
+            exit_code = 1;
+            return;
+          } else if (flag == "-P" && index + 1 < argc) {
+            const auto parsed_port = parse_port(argv[++index]);
+            if (!parsed_port) {
+              fmt::print(stderr, "invalid -P port: {}\n", argv[index]);
+              exit_code = 1;
+              return;
+            }
+            port = *parsed_port;
+          } else if (flag.starts_with("-P") && flag.size() > 2) {
+            const auto parsed_port = parse_port(flag.substr(2));
+            if (!parsed_port) {
+              fmt::print(stderr, "invalid -P port: {}\n", flag.substr(2));
+              exit_code = 1;
+              return;
+            }
+            port = *parsed_port;
+          } else {
+            break;
+          }
+        }
+        if (argc - index != 2) {
+          fmt::print(stderr, "cp requires exactly one source and one target\n");
+          exit_code = 1;
+          return;
+        }
+        const std::string_view source_arg = argv[index];
+        const std::string_view target_arg = argv[index + 1];
+        std::string source_host;
+        std::string source_path;
+        std::string target_host;
+        std::string target_path;
+        const bool source_remote = services::split_remote_arg(source_arg, source_host, source_path);
+        const bool target_remote = services::split_remote_arg(target_arg, target_host, target_path);
+        if (source_remote == target_remote) {
+          fmt::print(stderr, "cp needs exactly one remote <tc-address>[:path] argument\n");
+          exit_code = 1;
+          return;
+        }
+        ClientOptions client_options;
+        client_options.udp_nat_gateway = parse_nat_gateway_env();
+        services::CpOptions options;
+        options.port = port;
+        if (target_remote) {
+          options.direction = services::CopyDirection::Upload;
+          client_options.server = Addr{target_host};
+          options.sources.push_back(std::string(source_arg));
+          if (target_path.empty()) {
+            target_path = std::filesystem::path(source_arg).filename().string();
+          }
+          options.target = std::move(target_path);
+        } else {
+          options.direction = services::CopyDirection::Download;
+          client_options.server = Addr{source_host};
+          options.sources.push_back(source_path.empty() ? "." : std::move(source_path));
+          std::filesystem::path local_target(target_arg);
+          if (std::filesystem::is_directory(local_target)) {
+            const auto fname = std::filesystem::path(options.sources.front()).filename();
+            if (fname.empty() || fname == "." || fname == "..") {
+              fmt::print(stderr, "invalid remote filename for directory target\n");
+              exit_code = 1;
+              return;
+            }
+            local_target /= fname;
+          }
+          options.target = local_target.string();
+        }
+        auto client_result = Client::connect(sw, client_options);
+        if (!client_result) {
+          fmt::print(stderr, "{}\n", client_result.error().message);
+          exit_code = 1;
+          return;
+        }
+        Client client = std::move(*client_result);
+        auto stats = services::copy_files(client, options);
+        if (!stats) {
+          fmt::print(stderr, "{}\n", stats.error().message);
+          client.close();
+          sw.cancel();
+          exit_code = 1;
+          return;
+        }
+        fmt::print("copied {} bytes\n", stats->bytes_copied);
+        client.close();
+        return;
+      }
+
+      if (command == "send") {
+        if (argc < 3) {
+          print_usage();
+          exit_code = 1;
+          return;
+        }
+        ClientOptions client_options;
+        client_options.server = Addr{argv[2]};
+        client_options.udp_nat_gateway = parse_nat_gateway_env();
+        services::SendOptions options;
+        if (argc >= 4) {
+          const auto parsed_port = parse_port(argv[3]);
+          if (!parsed_port) {
+            fmt::print(stderr, "invalid port: {}\n", argv[3]);
+            exit_code = 1;
+            return;
+          }
+          options.port = *parsed_port;
+        }
+        auto client_result = Client::connect(sw, client_options);
+        if (!client_result) {
+          fmt::print(stderr, "{}\n", client_result.error().message);
+          exit_code = 1;
+          return;
+        }
+        Client client = std::move(*client_result);
+        auto stats = services::send_stream(client, options);
+        if (!stats) {
+          fmt::print(stderr, "{}\n", stats.error().message);
+          client.close();
+          sw.cancel();
+          exit_code = 1;
+          return;
+        }
+        fmt::print("sent {} bytes\n", stats->bytes);
+        client.close();
+        return;
+      }
+
+      if (command == "recv") {
+        ServerOptions server_options;
+        server_options.udp_nat_gateway = parse_nat_gateway_env();
+        for (int index = 2; index < argc; index += 1) {
+          const std::string_view flag = argv[index];
+          if (flag == "--region" && index + 1 < argc) {
+            const std::string_view value = argv[index + 1];
+            std::int64_t region_id = 0;
+            const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), region_id);
+            if (ec != std::errc{} || ptr != value.data() + value.size()) {
+              fmt::print(stderr, "invalid --region value: {}\n", value);
+              exit_code = 1;
+              return;
+            }
+            server_options.region_id = region_id;
+            index += 1;
+          } else if ((flag == "--derp-map" || flag == "--derp-map-url") && index + 1 < argc) {
+            server_options.derp_map_url = argv[index + 1];
+            index += 1;
+          } else if (!flag.starts_with("-")) {
+            // Legacy positional port argument is accepted and ignored.
+          } else {
+            fmt::print(stderr, "unknown pipe recv option: {}\n", flag);
+            exit_code = 1;
+            return;
+          }
+        }
+        auto server_result = Server::start(sw, server_options);
+        if (!server_result) {
+          fmt::print(stderr, "{}\n", server_result.error().message);
+          exit_code = 1;
+          return;
+        }
+        auto server = std::make_shared<Server>(std::move(*server_result));
+        fmt::print(stderr, "server address: {}\n", server->tailcat_addr().str());
+        services::RecvOptions options;
+        auto stats = services::recv_stream(*server, options);
+        if (!stats) {
+          fmt::print(stderr, "{}\n", stats.error().message);
+          server->close();
+          sw.cancel();
+          exit_code = 1;
+          return;
+        }
+        fmt::print(stderr, "received {} bytes\n", stats->bytes);
+        server->close();
+        return;
+      }
+
+      print_usage();
+      exit_code = 1;
+    });
+  });
+  if (!run) {
+    fmt::print(stderr, "scheduler error: {}\n", run.error().message);
     return 1;
   }
-  auto engine = std::move(*engine_result);
-
-  if (command == "ping") {
-    if (argc < 3) {
-      print_usage();
-      return 1;
-    }
-    const bool debug_path = debug_path_enabled(argc, argv);
-    const auto addr_arg = first_positional(argc, argv);
-    if (addr_arg.empty()) {
-      print_usage();
-      return 1;
-    }
-    ClientOptions options;
-    options.server = Addr{std::string(addr_arg)};
-    auto client_result = Client::create(*engine, options);
-    if (!client_result) {
-      fmt::print(stderr, "{}\n", client_result.error().message);
-      return 1;
-    }
-    auto client = std::shared_ptr<Client>(std::move(*client_result));
-    client->ping([client, debug_path](dojio::RingEngine& r, Result<PingResult> result) {
-      if (!result) {
-        fmt::print(stderr, "{}\n", result.error().message);
-        r.request_stop();
-        return;
-      }
-      fmt::print("ping: {} us\n", std::chrono::duration_cast<std::chrono::microseconds>(result->latency).count());
-      if (debug_path) {
-        // Internal debug flag: wait for the hole punch, then report the data path.
-        report_path_when_punched(r, client, std::chrono::steady_clock::now() + std::chrono::seconds{5});
-      } else {
-        r.request_stop();
-      }
-    });
-    run_engine_until_done(*engine, std::chrono::seconds(15));
-    client->close();
-    return 0;
-  }
-
-  if (command == "stun") {
-    if (argc < 3) {
-      print_usage();
-      return 1;
-    }
-    auto stun_result = StunServer::create(*engine, static_cast<std::uint16_t>(std::stoul(argv[2])));
-    if (!stun_result) {
-      fmt::print(stderr, "{}\n", stun_result.error().message);
-      return 1;
-    }
-    auto stun = std::move(*stun_result);
-    fmt::print(stderr, "stun: listening on 0.0.0.0:{}\n", stun->port());
-    engine->process(dojio::RingEngine::ProcessMode::Forever);
-    stun->close();
-    return 0;
-  }
-
-  if (command == "serve") {
-    const bool files_mode = argc >= 3 && std::string_view(argv[2]) == "files";
-    ServerOptions options;
-    std::string directory = ".";
-    for (int index = files_mode ? 3 : 2; index < argc; index += 1) {
-      const std::string_view flag = argv[index];
-      if (flag == "--region" && index + 1 < argc) {
-        const std::string_view value = argv[++index];
-        std::int64_t region_id = 0;
-        const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), region_id);
-        if (ec != std::errc{} || ptr != value.data() + value.size()) {
-          fmt::print(stderr, "invalid --region value: {}\n", value);
-          return 1;
-        }
-        options.region_id = region_id;
-      } else if ((flag == "--derp-map" || flag == "--derp-map-url") && index + 1 < argc) {
-        options.derp_map_url = argv[++index];
-      } else if (files_mode && !flag.starts_with("-")) {
-        directory = argv[index];
-      } else {
-        fmt::print(stderr, "unknown serve{} option: {}\n", files_mode ? " files" : "", flag);
-        print_usage();
-        return 1;
-      }
-    }
-
-    if (files_mode) {
-      // The CLI always serves read-only; a trailing :ro/:rw/:wo/:wo+ suffix is
-      // accepted for compatibility but ignored.
-      const auto colon = directory.rfind(':');
-      if (colon != std::string::npos) {
-        const auto suffix = directory.substr(colon + 1);
-        if (suffix == "ro" || suffix == "rw" || suffix == "wo" || suffix == "wo+") {
-          directory = directory.substr(0, colon);
-        }
-      }
-      services::FileServiceConfig config;
-      config.directory = directory;
-      config.mode = services::FileServeMode::ReadOnly;
-      auto server_result = Server::create(*engine, options);
-      if (!server_result) {
-        fmt::print(stderr, "{}\n", server_result.error().message);
-        return 1;
-      }
-      auto server = std::shared_ptr<Server>(std::move(*server_result));
-      auto attached = services::attach_file_service(*engine, *server, config);
-      if (!attached) {
-        fmt::print(stderr, "{}\n", attached.error().message);
-        return 1;
-      }
-      server->start([directory](dojio::RingEngine&, Result<Addr> addr) {
-        if (!addr) {
-          fmt::print(stderr, "{}\n", addr.error().message);
-          return;
-        }
-        fmt::print(stderr, "serving {} read-only\nserver address: {}\n", directory, addr->str());
-      });
-      engine->process(dojio::RingEngine::ProcessMode::Forever);
-      server->close();
-      return 0;
-    }
-
-    auto server_result = Server::create(*engine, options);
-    if (!server_result) {
-      fmt::print(stderr, "{}\n", server_result.error().message);
-      return 1;
-    }
-    auto server = std::shared_ptr<Server>(std::move(*server_result));
-    server->set_on_tcp([](dojio::RingEngine&, std::uint16_t, TcpStream stream) {
-      auto stream_state = std::make_shared<TcpStream>(std::move(stream));
-      auto buffer = std::vector<std::byte>(4096);
-      stream_state->read(std::move(buffer), [stream_state](dojio::RingEngine&,
-                                                           Result<dojio::ReadResult<std::vector<std::byte>>> result) {
-        if (!result || result->size == 0) {
-          stream_state->close();
-          return;
-        }
-        auto data = std::move(result->buffer);
-        data.resize(static_cast<std::size_t>(result->size));
-        stream_state->write(std::move(data),
-                            [stream_state](dojio::RingEngine&, Result<dojio::WriteResult<std::vector<std::byte>>> wr) {
-                              if (!wr) {
-                                stream_state->close();
-                                return;
-                              }
-                              stream_state->close_write([](dojio::RingEngine&, Result<void>) {});
-                            });
-      });
-    });
-    server->start([](dojio::RingEngine&, Result<Addr> addr) {
-      if (!addr) {
-        fmt::print(stderr, "{}\n", addr.error().message);
-        return;
-      }
-      fmt::print(stderr, "server address: {}\n", addr->str());
-    });
-    engine->process(dojio::RingEngine::ProcessMode::Forever);
-    server->close();
-    return 0;
-  }
-
-  if (command == "ls") {
-    bool long_format = false;
-    int index = 2;
-    if (index < argc && std::strcmp(argv[index], "-l") == 0) {
-      long_format = true;
-      ++index;
-    }
-    if (index >= argc) {
-      print_usage();
-      return 1;
-    }
-    std::string host;
-    std::string path;
-    if (!services::split_remote_arg(argv[index], host, path)) {
-      host = argv[index];
-      path = ".";
-    }
-    if (path.empty()) {
-      path = ".";
-    }
-    services::LsOptions options;
-    options.client.server = Addr{host};
-    options.remote_path = path;
-    bool done = false;
-    bool ok = true;
-    services::list_files(
-        *engine, options,
-        [&done, &ok, long_format](dojio::RingEngine& r, Result<PmrVector<services::RemoteFileEntry>> entries) {
-          if (!entries) {
-            ok = false;
-            fmt::print(stderr, "{}\n", entries.error().message);
-          } else {
-            for (const auto& entry : *entries) {
-              fmt::print("{}\n", services::format_ls_entry(entry, long_format));
-            }
-          }
-          done = true;
-          r.request_stop();
-        });
-    if (!done) {
-      engine->submit(dojio::Timer{std::chrono::seconds(10)},
-                     [&done, &ok](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
-                       if (!done) {
-                         ok = false;
-                         fmt::print(stderr, "operation timed out\n");
-                         r.request_stop();
-                       }
-                     });
-      engine->process(dojio::RingEngine::ProcessMode::Forever);
-    }
-    return ok ? 0 : 1;
-  }
-
-  if (command == "cp") {
-    bool recursive = false;
-    bool preserve = false;
-    std::uint16_t port = services::k_default_files_port;
-    int index = 2;
-    for (; index < argc; ++index) {
-      const std::string_view flag = argv[index];
-      if (flag == "-r") {
-        recursive = true;
-      } else if (flag == "-p") {
-        preserve = true;
-      } else if (flag == "-P" && index + 1 < argc) {
-        port = static_cast<std::uint16_t>(std::stoul(argv[++index]));
-      } else if (flag.starts_with("-P") && flag.size() > 2) {
-        port = static_cast<std::uint16_t>(std::stoul(std::string(flag.substr(2))));
-      } else {
-        break;
-      }
-    }
-    if (argc - index != 2) {
-      fmt::print(stderr, "cp requires exactly one source and one target\n");
-      return 1;
-    }
-    const std::string_view source_arg = argv[index];
-    const std::string_view target_arg = argv[index + 1];
-    std::string source_host;
-    std::string source_path;
-    std::string target_host;
-    std::string target_path;
-    const bool source_remote = services::split_remote_arg(source_arg, source_host, source_path);
-    const bool target_remote = services::split_remote_arg(target_arg, target_host, target_path);
-    if (source_remote == target_remote) {
-      fmt::print(stderr, "cp needs exactly one remote <tc-address>[:path] argument\n");
-      return 1;
-    }
-    services::CpOptions options;
-    options.port = port;
-    options.recursive = recursive;
-    options.preserve_attrs = preserve;
-    if (target_remote) {
-      options.direction = services::CopyDirection::Upload;
-      options.client.server = Addr{target_host};
-      options.sources.push_back(std::string(source_arg));
-      if (target_path.empty()) {
-        target_path = std::filesystem::path(source_arg).filename().string();
-      }
-      options.target = std::move(target_path);
-    } else {
-      options.direction = services::CopyDirection::Download;
-      options.client.server = Addr{source_host};
-      options.sources.push_back(source_path.empty() ? "." : std::move(source_path));
-      std::filesystem::path local_target(target_arg);
-      if (std::filesystem::is_directory(local_target)) {
-        local_target /= std::filesystem::path(options.sources.front()).filename();
-      }
-      options.target = local_target.string();
-    }
-    bool done = false;
-    bool ok = true;
-    services::copy_files(*engine, options, [&done, &ok](dojio::RingEngine& r, Result<services::CopyStats> stats) {
-      if (!stats) {
-        ok = false;
-        fmt::print(stderr, "{}\n", stats.error().message);
-      } else {
-        fmt::print("copied {} bytes\n", stats->bytes_copied);
-      }
-      done = true;
-      r.request_stop();
-    });
-    if (!done) {
-      engine->submit(dojio::Timer{std::chrono::seconds(30)},
-                     [&done, &ok](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
-                       if (!done) {
-                         ok = false;
-                         fmt::print(stderr, "operation timed out\n");
-                         r.request_stop();
-                       }
-                     });
-      engine->process(dojio::RingEngine::ProcessMode::Forever);
-    }
-    return ok ? 0 : 1;
-  }
-
-  if (command == "send") {
-    if (argc < 3) {
-      print_usage();
-      return 1;
-    }
-    services::SendOptions options;
-    options.client.server = Addr{argv[2]};
-    if (argc >= 4) {
-      options.port = static_cast<std::uint16_t>(std::stoul(argv[3]));
-    }
-    bool done = false;
-    services::send_stream(*engine, options, [&done](dojio::RingEngine& r, Result<services::TransferStats> stats) {
-      if (!stats) {
-        fmt::print(stderr, "{}\n", stats.error().message);
-      } else {
-        fmt::print("sent {} bytes\n", stats->bytes);
-      }
-      done = true;
-      r.request_stop();
-    });
-    engine->submit(dojio::Timer{std::chrono::seconds(30)},
-                   [&done](dojio::RingEngine& r, dojio::Result<dojio::TimeoutResult>) {
-                     if (!done) {
-                       r.request_stop();
-                     }
-                   });
-    engine->process(dojio::RingEngine::ProcessMode::Forever);
-    return 0;
-  }
-
-  if (command == "recv") {
-    services::RecvOptions options;
-    bool done = false;
-    services::recv_stream(
-        *engine, options,
-        [](dojio::RingEngine&, Result<Addr> addr) {
-          if (addr) {
-            fmt::print("server address: {}\n", addr->str());
-          }
-        },
-        [&done](dojio::RingEngine& r, Result<services::TransferStats> stats) {
-          if (!stats) {
-            fmt::print(stderr, "{}\n", stats.error().message);
-          } else {
-            fmt::print("received {} bytes\n", stats->bytes);
-          }
-          done = true;
-          r.request_stop();
-        });
-    engine->process(dojio::RingEngine::ProcessMode::Forever);
-    return 0;
-  }
-
-  print_usage();
-  return 1;
+  return exit_code;
 }

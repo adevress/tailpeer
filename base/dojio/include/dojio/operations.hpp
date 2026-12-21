@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -172,14 +173,15 @@ struct OpenAtOp {
 
 /// Constructs an OpenAtOp operation with open(2) semantics (path relative to the
 /// current working directory).
-inline OpenAtOp open_at(std::string path, std::int32_t flags, std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
-  return OpenAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), flags, mode};
+inline OpenAtOp open_at(std::string_view path, std::int32_t flags,
+                        std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
+  return OpenAtOp{FileDescriptor{k_at_fdcwd}, std::string{path}, flags, mode};
 }
 
 /// Constructs an OpenAtOp operation with openat(2) semantics (path relative to dirfd).
-inline OpenAtOp open_at(FileDescriptor dirfd, std::string path, std::int32_t flags,
+inline OpenAtOp open_at(FileDescriptor dirfd, std::string_view path, std::int32_t flags,
                         std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
-  return OpenAtOp{dirfd, std::move(path), flags, mode};
+  return OpenAtOp{dirfd, std::string{path}, flags, mode};
 }
 
 /// Creates a directory (mkdirat(2) semantics; mkdir(2) when dirfd is AT_FDCWD).
@@ -199,14 +201,14 @@ struct MkdirAtOp {
 
 /// Constructs a MkdirAtOp operation with mkdir(2) semantics (path relative to the
 /// current working directory).
-inline MkdirAtOp mkdir_at(std::string path, std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
-  return MkdirAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), mode};
+inline MkdirAtOp mkdir_at(std::string_view path, std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
+  return MkdirAtOp{FileDescriptor{k_at_fdcwd}, std::string{path}, mode};
 }
 
 /// Constructs a MkdirAtOp operation with mkdirat(2) semantics (path relative to dirfd).
-inline MkdirAtOp mkdir_at(FileDescriptor dirfd, std::string path,
+inline MkdirAtOp mkdir_at(FileDescriptor dirfd, std::string_view path,
                           std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
-  return MkdirAtOp{dirfd, std::move(path), mode};
+  return MkdirAtOp{dirfd, std::string{path}, mode};
 }
 
 /// Removes a file or an empty directory (unlinkat(2) semantics; unlink(2) /
@@ -431,8 +433,8 @@ namespace detail {
 /// POD mirror of struct msghdr (64-bit Linux ABI). The library static_asserts the
 /// layout against the real type (see socket.cpp).
 struct MsgHeader {
-  std::uintptr_t msg_name = 0;      // void* msg_name
-  std::uint32_t msg_namelen = 0;    // socklen_t msg_namelen
+  std::uintptr_t msg_name = 0;   // void* msg_name
+  std::uint32_t msg_namelen = 0; // socklen_t msg_namelen
   std::uint32_t msg_namelen_pad = 0;
   std::uintptr_t msg_iov = 0;       // struct iovec* msg_iov
   std::uint64_t msg_iovlen = 0;     // size_t msg_iovlen
@@ -643,5 +645,16 @@ concept OperationType =
 /// opts in by declaring a `static constexpr bool is_inline = true` tag member.
 template <typename Op>
 concept InlineOperation = std::decay_t<Op>::is_inline;
+
+/// Return value of a multi-produce operation callback.
+///
+/// A multi-produce operation (see ReadDirOp in <dojio/dir.hpp>) invokes its callback
+/// several times, once per produced item. The callback returns Continue to keep the
+/// operation going, or Stop to end it immediately. Single-shot operations ignore the
+/// callback return value.
+enum class OperationAction : std::uint8_t {
+  Stop,     ///< end the operation after the callback returns
+  Continue, ///< keep producing
+};
 
 } // namespace dojio

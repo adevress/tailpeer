@@ -3,6 +3,7 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <variant>
 
 namespace tailpeer {
@@ -72,6 +73,9 @@ private:
   }
 
   Result<JsonValue> parse_value() {
+    if (depth_ >= k_max_json_depth) {
+      return tl::unexpected(fail("JSON nesting depth exceeded"));
+    }
     skip_ws();
     if (pos_ >= text_.size()) {
       return tl::unexpected(fail("unexpected end of JSON"));
@@ -105,6 +109,11 @@ private:
   }
 
   Result<JsonValue> parse_object() {
+    depth_ += 1U;
+    struct DepthGuard {
+      std::uint32_t& depth;
+      ~DepthGuard() { depth -= 1U; }
+    } guard{depth_};
     pos_ += 1;
     JsonObject object(resource_);
     skip_ws();
@@ -149,6 +158,11 @@ private:
   }
 
   Result<JsonValue> parse_array() {
+    depth_ += 1U;
+    struct DepthGuard {
+      std::uint32_t& depth;
+      ~DepthGuard() { depth -= 1U; }
+    } guard{depth_};
     pos_ += 1;
     JsonArray array(resource_);
     skip_ws();
@@ -329,16 +343,27 @@ private:
     return v;
   }
 
+  static constexpr std::uint32_t k_max_json_depth = 64;
+
   std::string_view text_;
   std::pmr::memory_resource* resource_;
   std::size_t pos_ = 0;
+  std::uint32_t depth_ = 0;
 };
 
 std::int64_t json_int(const JsonValue& value, std::int64_t fallback = 0) {
-  if (value.is_number()) {
-    return static_cast<std::int64_t>(value.number());
+  if (!value.is_number()) {
+    return fallback;
   }
-  return fallback;
+  const double n = value.number();
+  // Guard against undefined behavior (float-cast-overflow) when converting an
+  // out-of-range or non-finite double to int64_t.
+  constexpr double k_min = -9223372036854775808.0; // -2^63 (exact in IEEE 754)
+  constexpr double k_max = 9223372036854774784.0;  // largest double strictly < 2^63
+  if (!std::isfinite(n) || n < k_min || n > k_max) {
+    return fallback;
+  }
+  return static_cast<std::int64_t>(n);
 }
 
 std::string json_string(const JsonValue& value, std::string fallback = {}) {
@@ -452,9 +477,10 @@ Result<DerpMap> parse_derp_map_json(std::string_view json, std::pmr::memory_reso
   if (regions->is_object()) {
     for (const auto& [key, value] : regions->object()) {
       std::int64_t id = 0;
-      try {
-        id = std::stoll(key);
-      } catch (...) {
+      const char* first = key.data();
+      const char* last = first + key.size();
+      const auto [ptr, ec] = std::from_chars(first, last, id);
+      if (ec != std::errc{} || ptr != last) {
         id = 0;
       }
       if (value.is_null()) {

@@ -2,23 +2,24 @@
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
-#include <deque>
+#include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
-#include <dojio/operations.hpp>
-#include <dojio/result.hpp>
 #include <fmt/format.h>
 
+#include <dojio/contracts.hpp>
+
 #include "crypto.hpp"
+#include "endian.hpp"
 #include "log.hpp"
 
 namespace {
@@ -29,82 +30,37 @@ constexpr std::size_t k_aead_tag_size = 16U;
 namespace tailpeer::detail {
 namespace {
 
-/// Maps a failed dojio operation to a TailpeerError, keeping the syscall errno
-/// and naming the resource involved ("connect DERP relay to 1.2.3.4:443 failed:
-/// Connection refused (errno 111)") so callers never see a bare "Connection
-/// refused".
-TailpeerError from_dojio(const dojio::ErrorCode& error, std::string_view context, std::string_view target = {}) {
-  std::string message(context);
-  if (!target.empty()) {
-    message += " to ";
-    message += target;
-  }
-  if (const auto* io_error = std::get_if<dojio::IoError>(&error)) {
-    message += " failed: ";
-    message += dojio::detail::describe(error);
-    if (io_error->value < 0) {
-      message += fmt::format(" (errno {})", -io_error->value);
-      return make_error(ErrorOpcode::IoFailure, std::move(message), -io_error->value);
-    }
-    return make_error(ErrorOpcode::IoFailure, std::move(message));
-  }
-  message += " failed: cancelled";
-  return make_error(ErrorOpcode::Cancelled, std::move(message));
-}
+using detail::put_be16;
+using detail::put_be32;
+using detail::put_be64;
+using detail::read_be16;
+using detail::read_be32;
+using detail::read_be64;
 
-void put_u16(PmrVector<std::uint8_t>& out, std::uint16_t value) {
-  out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>(value & 0xFFU));
-}
-
-std::uint16_t read_u16(std::span<const std::uint8_t> data, std::size_t offset) {
-  return static_cast<std::uint16_t>((static_cast<std::uint16_t>(data[offset]) << 8U) |
-                                    static_cast<std::uint16_t>(data[offset + 1U]));
-}
-
-std::uint32_t read_u32(std::span<const std::uint8_t> data, std::size_t offset) {
-  return (static_cast<std::uint32_t>(data[offset]) << 24U) | (static_cast<std::uint32_t>(data[offset + 1U]) << 16U) |
-         (static_cast<std::uint32_t>(data[offset + 2U]) << 8U) | static_cast<std::uint32_t>(data[offset + 3U]);
-}
-
-std::uint64_t read_u64(std::span<const std::uint8_t> data, std::size_t offset) {
-  std::uint64_t value = 0;
-  for (std::size_t i = 0; i < 8U; i += 1U) {
-    value = (value << 8U) | static_cast<std::uint64_t>(data[offset + i]);
-  }
-  return value;
-}
-
-void put_u32(PmrVector<std::uint8_t>& out, std::uint32_t value) {
-  out.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>((value >> 16U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>(value & 0xFFU));
-}
-
-void put_u64(PmrVector<std::uint8_t>& out, std::uint64_t value) {
-  for (std::uint32_t shift = 56U;; shift -= 8U) {
-    out.push_back(static_cast<std::uint8_t>((value >> shift) & 0xFFU));
-    if (shift == 0U) {
-      break;
-    }
-  }
-}
-
-std::array<std::uint8_t, 12> make_nonce(std::uint64_t epoch, std::uint64_t counter) {
+std::array<std::uint8_t, 12> make_nonce(std::uint64_t counter) {
   std::array<std::uint8_t, 12> nonce{};
-  // Low 32 bits of the per-session epoch, then the 64-bit packet counter. The
-  // pair is unique per (session, packet): a recreated session restarts the
-  // counter at 0, so without the epoch the same AEAD nonce would be reused
-  // under the same static PSK.
-  nonce[0] = static_cast<std::uint8_t>((epoch >> 24U) & 0xFFU);
-  nonce[1] = static_cast<std::uint8_t>((epoch >> 16U) & 0xFFU);
-  nonce[2] = static_cast<std::uint8_t>((epoch >> 8U) & 0xFFU);
-  nonce[3] = static_cast<std::uint8_t>(epoch & 0xFFU);
+  // Per-session key uniqueness comes from the derived key (PSK + direction keys
+  // + full epoch); the nonce is the monotonic packet counter in the low 8 bytes.
   for (std::size_t i = 0; i < 8U; i += 1U) {
     nonce[11U - i] = static_cast<std::uint8_t>((counter >> (8U * i)) & 0xFFU);
   }
   return nonce;
+}
+
+/// Derives a direction-bound per-session AEAD key. Mixing sender and receiver
+/// node keys prevents a relay or on-path attacker from reflecting a peer's own
+/// packets back to it to reset streams or retire the remote epoch.
+std::array<std::uint8_t, 32> derive_session_key(const PresharedKey& psk, const NodePublic& sender,
+                                                const NodePublic& receiver, std::uint64_t epoch) {
+  std::array<std::uint8_t, 32U + 32U + 8U> context{};
+  const auto sender_raw = sender.raw();
+  const auto receiver_raw = receiver.raw();
+  std::copy(sender_raw.begin(), sender_raw.end(), context.begin());
+  std::copy(receiver_raw.begin(), receiver_raw.end(), context.begin() + 32);
+  for (std::size_t i = 0; i < 8U; i += 1U) {
+    context[64U + (7U - i)] = static_cast<std::uint8_t>((epoch >> (8U * i)) & 0xFFU);
+  }
+  return crypto::hmac_blake2s(std::span<const std::uint8_t>(psk.raw()), context);
 }
 
 /// A fresh, non-zero per-session epoch.
@@ -116,6 +72,19 @@ std::uint64_t random_epoch() {
     value = (value << 8U) | static_cast<std::uint64_t>(byte);
   }
   return value == 0U ? 1U : value;
+}
+
+std::span<const std::uint8_t> as_u8(std::span<const std::byte> bytes) {
+  return {reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()};
+}
+
+/// Message carried by a stream error; falls back to a generic description when
+/// the failure path did not record one.
+std::string stream_error_message(ErrorOpcode opcode, const std::string& message) {
+  if (!message.empty()) {
+    return message;
+  }
+  return opcode == ErrorOpcode::ConnectionReset ? std::string{"stream reset by peer"} : std::string{"stream closed"};
 }
 
 } // namespace
@@ -147,8 +116,8 @@ Result<TunnelFrame> decode_tunnel_frame(std::span<const std::uint8_t> bytes, std
     return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "tunnel frame too short"));
   }
   const auto type = static_cast<TunnelFrameType>(bytes[0]);
-  const std::uint32_t id = read_u32(bytes, 1);
-  const std::uint32_t length = read_u32(bytes, 5);
+  const std::uint32_t id = read_be32(bytes, 1);
+  const std::uint32_t length = read_be32(bytes, 5);
   if (bytes.size() != 9U + static_cast<std::size_t>(length)) {
     return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "tunnel frame length mismatch"));
   }
@@ -160,358 +129,78 @@ Result<TunnelFrame> decode_tunnel_frame(std::span<const std::uint8_t> bytes, std
 }
 
 // ---------------------------------------------------------------------------
-// AsyncConnection
-// ---------------------------------------------------------------------------
-
-AsyncConnection::AsyncConnection(dojio::RingEngine& ring, dojio::FileDescriptor fd, FrameHandler on_frame,
-                                 CloseHandler on_close, std::pmr::memory_resource* resource)
-    : ring_(ring), fd_(fd), resource_(resource), on_frame_(std::move(on_frame)), on_close_(std::move(on_close)),
-      parser_(resource), write_queue_(resource) {}
-
-AsyncConnection::~AsyncConnection() = default;
-
-void AsyncConnection::start() { read_loop(); }
-
-void AsyncConnection::read_loop() {
-  if (closed_) {
-    return;
-  }
-  // std::uint8_t satisfies dojio::BufferLike, so the recv buffer feeds the
-  // parser directly without a std::byte conversion.
-  auto buffer = PmrVector<std::uint8_t>(64U * 1024U, resource_);
-  ring_.submit(dojio::recv(fd_, std::move(buffer)),
-               [self = shared_from_this()](dojio::RingEngine&,
-                                           dojio::Result<dojio::RecvResult<PmrVector<std::uint8_t>>> result) {
-                 if (self->closed_) {
-                   return;
-                 }
-                 if (!result) {
-                   self->fail();
-                   return;
-                 }
-                 if (result->size == 0) {
-                   self->close();
-                   return;
-                 }
-                 const auto count = static_cast<std::size_t>(result->size);
-                 const auto span = std::span<const std::uint8_t>(result->buffer.data(), count);
-                 auto frames = self->parser_.feed(span);
-                 if (!frames) {
-                   self->fail();
-                   return;
-                 }
-                 for (auto& frame : *frames) {
-                   if (self->closed_) {
-                     return;
-                   }
-                   self->on_frame_(self, std::move(frame));
-                 }
-                 if (!self->closed_) {
-                   self->read_loop();
-                 }
-               });
-}
-
-void AsyncConnection::send_frame(DerpFrameType type, PmrVector<std::uint8_t> payload) {
-  if (closed_) {
-    return;
-  }
-  write_queue_.push_back(encode_derp_frame(type, payload, resource_));
-  if (!writing_) {
-    write_loop();
-  }
-}
-
-void AsyncConnection::write_loop() {
-  if (closed_ || write_queue_.empty()) {
-    writing_ = false;
-    return;
-  }
-  writing_ = true;
-  // Move the queued frame straight into the send operation: no intermediate
-  // std::byte copy, no extra allocation.
-  auto bytes = std::move(write_queue_.front());
-  write_queue_.pop_front();
-  ring_.submit(dojio::send(fd_, std::move(bytes)),
-               [self = shared_from_this()](dojio::RingEngine&,
-                                           dojio::Result<dojio::SendResult<PmrVector<std::uint8_t>>> result) {
-                 if (self->closed_) {
-                   return;
-                 }
-                 if (!result) {
-                   self->fail();
-                   return;
-                 }
-                 const auto sent = static_cast<std::size_t>(result->size);
-                 if (sent < result->buffer.size()) {
-                   // Partial write: drop the sent prefix in place (memmove, no
-                   // allocation) and requeue the remainder.
-                   result->buffer.erase(result->buffer.begin(),
-                                        result->buffer.begin() + static_cast<std::ptrdiff_t>(sent));
-                   self->write_queue_.push_front(std::move(result->buffer));
-                 }
-                 if (!self->write_queue_.empty()) {
-                   self->write_loop();
-                 } else {
-                   self->writing_ = false;
-                 }
-               });
-}
-
-void AsyncConnection::close() {
-  if (closed_) {
-    return;
-  }
-  closed_ = true;
-  if (fd_) {
-    ::close(fd_.value());
-  }
-  if (on_close_) {
-    on_close_(shared_from_this());
-  }
-}
-
-void AsyncConnection::fail() { close(); }
-
-// ---------------------------------------------------------------------------
-// DerpConnection
-// ---------------------------------------------------------------------------
-
-DerpConnection::DerpConnection(dojio::RingEngine& ring, std::shared_ptr<AsyncConnection> connection, bool is_server,
-                               NodePrivate local_key, NodePublic expected_remote, PresharedKey psk,
-                               std::pmr::memory_resource* resource)
-    : ring_(ring), resource_(resource), connection_(std::move(connection)), is_server_(is_server),
-      local_key_(local_key), expected_remote_(expected_remote), psk_(psk), remote_key_(expected_remote) {}
-
-DerpConnection::~DerpConnection() = default;
-
-void DerpConnection::start() {
-  connection_->on_frame_ = [self = shared_from_this()](std::shared_ptr<AsyncConnection>, DerpFrame frame) {
-    self->handle_frame(std::move(frame));
-  };
-  connection_->on_close_ = [self = shared_from_this()](std::shared_ptr<AsyncConnection>) {
-    if (self->on_close_) {
-      self->on_close_(self);
-    }
-  };
-  log(LogLevel::Debug, "derp: {} connection starting, sending ServerKey handshake",
-      is_server_ ? "server side" : "client side");
-  if (is_server_) {
-    connection_->send_frame(DerpFrameType::ServerKey, encode_derp_server_key(local_key_.public_key(), resource_));
-  }
-  connection_->start();
-}
-
-void DerpConnection::handle_frame(DerpFrame frame) {
-  if (frame.type == DerpFrameType::KeepAlive) {
-    return;
-  }
-  if (frame.type == DerpFrameType::Ping) {
-    connection_->send_frame(DerpFrameType::Pong, frame.payload);
-    return;
-  }
-  if (frame.type == DerpFrameType::Pong) {
-    return;
-  }
-  if (frame.type == DerpFrameType::NotePreferred) {
-    // Relay-side only: home-relay announcement from the connecting peer.
-    note_preferred_received_ = true;
-    return;
-  }
-  if (frame.type == DerpFrameType::ServerKey) {
-    if (is_server_) {
-      return;
-    }
-    const auto key = parse_derp_server_key(frame.payload);
-    if (!key) {
-      close();
-      return;
-    }
-    if (!expected_remote_.is_zero() && *key != expected_remote_) {
-      close();
-      return;
-    }
-    remote_key_ = *key;
-    const auto info =
-        encode_derp_client_info(local_key_, remote_key_, R"({"version":2,"canAckPings":true})", resource_);
-    if (!info) {
-      close();
-      return;
-    }
-    log(LogLevel::Debug, "derp: ServerKey verified ({})", key->to_string());
-    connection_->send_frame(DerpFrameType::ClientInfo, *info);
-    return;
-  }
-  if (frame.type == DerpFrameType::ClientInfo) {
-    if (!is_server_) {
-      return;
-    }
-    const auto info = decode_derp_client_info(local_key_, frame.payload, resource_);
-    if (!info) {
-      close();
-      return;
-    }
-    remote_key_ = info->client;
-    const auto server_info =
-        encode_derp_server_info(local_key_, remote_key_, R"({"version":2,"canAckPings":true})", resource_);
-    if (!server_info) {
-      close();
-      return;
-    }
-    connection_->send_frame(DerpFrameType::ServerInfo, *server_info);
-    ready_ = true;
-    log(LogLevel::Debug, "derp: client {} authenticated, relay session ready", remote_key_.to_string());
-    if (on_ready_) {
-      on_ready_(shared_from_this(), remote_key_);
-    }
-    return;
-  }
-  if (frame.type == DerpFrameType::ServerInfo) {
-    if (is_server_) {
-      return;
-    }
-    const auto info = decode_derp_server_info(local_key_, remote_key_, frame.payload, resource_);
-    if (!info) {
-      close();
-      return;
-    }
-    ready_ = true;
-    log(LogLevel::Debug, "derp: relay session ready (server {})", remote_key_.to_string());
-    if (on_ready_) {
-      on_ready_(shared_from_this(), remote_key_);
-    }
-    return;
-  }
-  if (frame.type == DerpFrameType::SendPacket) {
-    if (!is_server_) {
-      return;
-    }
-    const auto packet = decode_derp_packet(frame.payload, resource_);
-    if (!packet) {
-      close();
-      return;
-    }
-    if (on_relay_) {
-      // Real relay behaviour: forward the packet to its destination key, with
-      // this connection's authenticated client as the source.
-      on_relay_(remote_key_, packet->first, std::move(packet->second));
-      return;
-    }
-    if (is_meow_packet(packet->second)) {
-      const auto meow = parse_meow_ping(packet->second);
-      log(LogLevel::Debug, "derp: MeowPing received from client {}",
-          meow ? meow->node_public.to_string() : std::string("<malformed>"));
-      if (meow && on_meow_) {
-        on_meow_(shared_from_this(), *meow);
-      }
-      send_meowed();
-      return;
-    }
-    if (on_packet_) {
-      on_packet_(shared_from_this(), packet->second);
-    }
-    return;
-  }
-  if (frame.type == DerpFrameType::RecvPacket) {
-    if (is_server_) {
-      return;
-    }
-    const auto packet = decode_derp_packet(frame.payload, resource_);
-    if (!packet) {
-      close();
-      return;
-    }
-    if (is_meowed_packet(packet->second)) {
-      log(LogLevel::Debug, "derp: Meowed acknowledged by server, Meow handshake complete");
-      if (on_meowed_) {
-        on_meowed_(shared_from_this());
-      }
-      return;
-    }
-    if (on_packet_) {
-      on_packet_(shared_from_this(), packet->second);
-    }
-    return;
-  }
-}
-
-void DerpConnection::send_meowed() {
-  if (is_server_) {
-    send_packet(encode_meowed(resource_));
-  }
-}
-
-void DerpConnection::send_packet(PmrVector<std::uint8_t> payload) {
-  if (is_server_) {
-    send_packet_from(local_key_.public_key(), std::move(payload));
-  } else {
-    connection_->send_frame(DerpFrameType::SendPacket, encode_derp_packet(expected_remote_, payload, resource_));
-  }
-}
-
-void DerpConnection::send_packet_from(const NodePublic& source, PmrVector<std::uint8_t> payload) {
-  if (!is_server_) {
-    return;
-  }
-  connection_->send_frame(DerpFrameType::RecvPacket, encode_derp_packet(source, payload, resource_));
-}
-
-void DerpConnection::send_peer_gone(const NodePublic& peer, std::uint8_t reason) {
-  if (!is_server_) {
-    return;
-  }
-  PmrVector<std::uint8_t> payload(resource_);
-  const auto raw = peer.raw();
-  payload.insert(payload.end(), raw.begin(), raw.end());
-  payload.push_back(reason);
-  connection_->send_frame(DerpFrameType::PeerGone, std::move(payload));
-}
-
-void DerpConnection::send_ping(std::array<std::uint8_t, 8> payload) {
-  connection_->send_frame(DerpFrameType::Ping, encode_derp_ping(payload, resource_));
-}
-
-void DerpConnection::close() {
-  if (connection_) {
-    connection_->close();
-  }
-}
-
-// ---------------------------------------------------------------------------
 // TunnelSession
 // ---------------------------------------------------------------------------
 
-TunnelSession::TunnelSession(dojio::RingEngine& ring, std::shared_ptr<DerpConnection> connection, NodePublic local_key,
-                             NodePublic remote_key, PresharedKey psk, std::pmr::memory_resource* resource)
-    : TunnelSession(ring, std::make_shared<DerpTransport>(std::move(connection)), local_key, remote_key, psk,
-                    resource) {}
-
-TunnelSession::TunnelSession(dojio::RingEngine& ring, std::shared_ptr<PacketTransport> transport, NodePublic local_key,
-                             NodePublic remote_key, PresharedKey psk, std::pmr::memory_resource* resource)
-    : ring_(ring), resource_(resource), transport_(std::move(transport)), local_key_(local_key),
-      remote_key_(remote_key), psk_(psk), send_epoch_(random_epoch()), streams_(resource), flows_(resource),
-      listeners_(resource) {}
-
-TunnelSession::~TunnelSession() = default;
-
-void TunnelSession::set_handlers(TcpHandler on_tcp, UdpHandler on_udp, TcpForwardHandler on_tcp_forward,
-                                 UdpForwardHandler on_udp_forward) {
-  on_tcp_ = std::move(on_tcp);
-  on_udp_ = std::move(on_udp);
-  on_tcp_forward_ = std::move(on_tcp_forward);
-  on_udp_forward_ = std::move(on_udp_forward);
+TunnelSession::TunnelSession(PacketTransport& transport, NodePublic local_key, NodePublic remote_key, PresharedKey psk,
+                             std::pmr::memory_resource* resource)
+    : transport_(&transport), resource_(resource), local_key_(local_key), remote_key_(remote_key), psk_(psk),
+      send_epoch_(random_epoch()), streams_(resource), flows_(resource), tcp_listeners_(resource),
+      udp_listeners_(resource) {
+  dojio::enforce_precondition(!psk_.is_zero());
+  send_key_ = derive_session_key(psk_, local_key_, remote_key_, send_epoch_);
+  id_direction_bit_ = local_key_ < remote_key_ ? 0x80000000U : 0U;
 }
 
-void TunnelSession::register_listener(std::uint16_t port, std::shared_ptr<TunnelListener> listener) {
-  listeners_[port] = std::move(listener);
+bool TunnelSession::is_retired_epoch(std::uint64_t epoch) const noexcept {
+  for (std::uint32_t i = 0; i < retired_epoch_count_; i += 1U) {
+    if (retired_epochs_[i] == epoch) {
+      return true;
+    }
+  }
+  return false;
 }
 
-void TunnelSession::unregister_listener(std::uint16_t port) { listeners_.erase(port); }
+void TunnelSession::retire_epoch(std::uint64_t epoch) noexcept {
+  if (epoch == 0U || is_retired_epoch(epoch)) {
+    return;
+  }
+  retired_epochs_[retired_epoch_next_] = epoch;
+  retired_epoch_next_ = (retired_epoch_next_ + 1U) % static_cast<std::uint32_t>(retired_epochs_.size());
+  if (retired_epoch_count_ < static_cast<std::uint32_t>(retired_epochs_.size())) {
+    retired_epoch_count_ += 1U;
+  }
+}
+
+TunnelSession::~TunnelSession() {
+  // Wake every fiber parked on a stream/flow before the session (and with it the
+  // last owner of an undelivered stream) goes away; a parked fiber whose event
+  // object was destroyed would never be resumed. No frame is sent here: the
+  // transport may already be gone.
+  for (auto& entry : streams_) {
+    entry.second->detach_session();
+  }
+  for (auto& entry : flows_) {
+    entry.second->detach_session();
+  }
+  crypto::zeroize(send_key_);
+  crypto::zeroize(recv_key_);
+}
+
+void TunnelSession::register_tcp_listener(std::uint16_t port, dojio::SharedValue<TunnelListener> listener) {
+  if (!listener) {
+    tcp_listeners_.erase(port);
+    return;
+  }
+  tcp_listeners_[port] = std::move(listener);
+}
+
+void TunnelSession::unregister_tcp_listener(std::uint16_t port) { tcp_listeners_.erase(port); }
+
+void TunnelSession::register_udp_listener(std::uint16_t port, dojio::SharedValue<TunnelListener> listener) {
+  if (!listener) {
+    udp_listeners_.erase(port);
+    return;
+  }
+  udp_listeners_[port] = std::move(listener);
+}
+
+void TunnelSession::unregister_udp_listener(std::uint16_t port) { udp_listeners_.erase(port); }
 
 std::uint32_t TunnelSession::next_id() {
-  const std::uint32_t id = next_id_;
+  const std::uint32_t id = id_direction_bit_ | (next_id_ & 0x7FFFFFFFU);
   next_id_ += 1U;
-  if (next_id_ == 0U) {
+  if ((next_id_ & 0x7FFFFFFFU) == 0U) {
     next_id_ = 1U;
   }
   return id;
@@ -521,23 +210,29 @@ Result<TcpStream> TunnelSession::open_tcp(std::uint16_t port) {
   if (closed_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "tunnel session closed"));
   }
+  if (streams_.size() >= k_max_streams_per_session) {
+    return tl::unexpected(make_error(ErrorOpcode::IoFailure, "tunnel stream limit reached"));
+  }
   const std::uint32_t id = next_id();
-  auto stream = std::make_shared<TunnelStream>(ring_, shared_from_this(), id, tc_addr_for_key(local_key_, port),
-                                               tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
+  auto stream = dojio::SharedValue<TunnelStream>::make_with_allocator(
+      resource_, this, id, tc_addr_for_key(local_key_, port), tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
   streams_[id] = stream;
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenTcp;
   frame.id = id;
-  put_u16(frame.payload, port);
+  put_be16(frame.payload, port);
   log(LogLevel::Debug, "tunnel: opening TCP stream id={} to remote port {}", id, port);
   send_frame(frame);
-  return TcpStream{stream};
+  return TcpStream{dojio::SharedValue<StreamState>(std::move(stream))};
 }
 
 Result<TcpStream> TunnelSession::open_tcp_forward(IpEndpoint endpoint) {
   if (closed_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "tunnel session closed"));
   }
+  if (streams_.size() >= k_max_streams_per_session) {
+    return tl::unexpected(make_error(ErrorOpcode::IoFailure, "tunnel stream limit reached"));
+  }
   const std::uint32_t id = next_id();
   dojio::Ipv6Endpoint target = std::visit(
       [](const auto& ep) -> dojio::Ipv6Endpoint {
@@ -549,37 +244,43 @@ Result<TcpStream> TunnelSession::open_tcp_forward(IpEndpoint endpoint) {
         }
       },
       endpoint);
-  auto stream = std::make_shared<TunnelStream>(ring_, shared_from_this(), id, tc_addr_for_key(local_key_, 0), target,
-                                               remote_key_, resource_);
+  auto stream = dojio::SharedValue<TunnelStream>::make_with_allocator(
+      resource_, this, id, tc_addr_for_key(local_key_, 0), target, remote_key_, resource_);
   streams_[id] = stream;
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenTcpForward;
   frame.id = id;
   frame.payload.assign(target.address.begin(), target.address.end());
-  put_u16(frame.payload, target.port);
+  put_be16(frame.payload, target.port);
   send_frame(frame);
-  return TcpStream{stream};
+  return TcpStream{dojio::SharedValue<StreamState>(std::move(stream))};
 }
 
 Result<UdpFlow> TunnelSession::open_udp(std::uint16_t port) {
   if (closed_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "tunnel session closed"));
   }
+  if (flows_.size() >= k_max_flows_per_session) {
+    return tl::unexpected(make_error(ErrorOpcode::IoFailure, "tunnel UDP flow limit reached"));
+  }
   const std::uint32_t id = next_id();
-  auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), id, tc_addr_for_key(local_key_, port),
-                                              tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
+  auto flow = dojio::SharedValue<TunnelUdpFlow>::make_with_allocator(
+      resource_, this, id, tc_addr_for_key(local_key_, port), tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
   flows_[id] = flow;
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenUdp;
   frame.id = id;
-  put_u16(frame.payload, port);
+  put_be16(frame.payload, port);
   send_frame(frame);
-  return UdpFlow{flow};
+  return UdpFlow{dojio::SharedValue<UdpFlowState>(std::move(flow))};
 }
 
 Result<UdpFlow> TunnelSession::open_udp_forward(IpEndpoint endpoint) {
   if (closed_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "tunnel session closed"));
+  }
+  if (flows_.size() >= k_max_flows_per_session) {
+    return tl::unexpected(make_error(ErrorOpcode::IoFailure, "tunnel UDP flow limit reached"));
   }
   const std::uint32_t id = next_id();
   dojio::Ipv6Endpoint target = std::visit(
@@ -592,16 +293,16 @@ Result<UdpFlow> TunnelSession::open_udp_forward(IpEndpoint endpoint) {
         }
       },
       endpoint);
-  auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), id, tc_addr_for_key(local_key_, 0), target,
-                                              remote_key_, resource_);
+  auto flow = dojio::SharedValue<TunnelUdpFlow>::make_with_allocator(
+      resource_, this, id, tc_addr_for_key(local_key_, 0), target, remote_key_, resource_);
   flows_[id] = flow;
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::OpenUdpForward;
   frame.id = id;
   frame.payload.assign(target.address.begin(), target.address.end());
-  put_u16(frame.payload, target.port);
+  put_be16(frame.payload, target.port);
   send_frame(frame);
-  return UdpFlow{flow};
+  return UdpFlow{dojio::SharedValue<UdpFlowState>(std::move(flow))};
 }
 
 void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
@@ -609,57 +310,82 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     return;
   }
   PmrVector<std::uint8_t> plaintext = std::move(payload);
-  if (!psk_.is_zero()) {
-    // Wire format: u64 session epoch, u64 counter in the clear, then the AEAD
-    // ciphertext. The nonce is derived from (epoch, counter), so a recreated
-    // session cannot reuse a nonce, while a lost or reordered datagram cannot
-    // desynchronise the two ends (an implicit counter would).
-    if (plaintext.size() < 16U + k_aead_tag_size) {
-      return;
-    }
-    const std::uint64_t epoch = read_u64(plaintext, 0);
-    const std::uint64_t counter = read_u64(plaintext, 8);
-    const bool same_epoch = recv_epoch_valid_ && epoch == recv_epoch_;
-    // Replay protection only applies within the current epoch. A forged header
-    // must not be able to reset the window: nothing is mutated before the AEAD
-    // tag over the clear header verifies below.
-    if (same_epoch) {
-      if (counter <= recv_highest_counter_ && recv_highest_counter_ - counter >= 64U) {
-        return; // older than the replay window
-      }
-      if (counter <= recv_highest_counter_ &&
-          ((recv_counter_bitmap_ >> (recv_highest_counter_ - counter)) & 1U) != 0U) {
-        return; // duplicate
-      }
-    }
-    const auto key = psk_.raw();
-    const auto nonce = make_nonce(epoch, counter);
-    const auto header = std::span<const std::uint8_t>(plaintext).subspan(0, 16);
-    // The 16-byte epoch||counter header is bound as associated data: flipping
-    // any of its bits (including the epoch high bits, which are not part of the
-    // nonce) makes the tag verification fail.
-    auto decrypted = crypto::chacha20poly1305_decrypt(key, nonce, std::span<const std::uint8_t>(plaintext).subspan(16),
-                                                      header, resource_);
-    if (!decrypted) {
-      return;
-    }
-    if (!same_epoch) {
-      // Authenticated new session epoch: the peer recreated its session and its
-      // counter space restarted, so the old replay window is replaced.
-      recv_epoch_ = epoch;
-      recv_epoch_valid_ = true;
-      recv_highest_counter_ = counter;
-      recv_counter_bitmap_ = 1U;
-    } else if (counter > recv_highest_counter_) {
-      const auto shift = counter - recv_highest_counter_;
-      recv_counter_bitmap_ = shift >= 64U ? 0U : (recv_counter_bitmap_ << shift);
-      recv_counter_bitmap_ |= 1U;
-      recv_highest_counter_ = counter;
-    } else {
-      recv_counter_bitmap_ |= std::uint64_t{1} << (recv_highest_counter_ - counter);
-    }
-    plaintext = std::move(*decrypted);
+  // Wire format: u64 session epoch, u64 counter in the clear, then the AEAD
+  // ciphertext. Each session derives a subkey from the PSK and the full
+  // 64-bit epoch; the nonce is the monotonic packet counter under that key, so
+  // a recreated session cannot reuse a nonce, while a lost or reordered
+  // datagram cannot desynchronise the two ends (an implicit counter would).
+  if (plaintext.size() < 16U + k_aead_tag_size) {
+    return;
   }
+  const std::uint64_t epoch = read_be64(plaintext, 0);
+  const std::uint64_t counter = read_be64(plaintext, 8);
+  if (epoch == 0U) {
+    return;
+  }
+  const bool same_epoch = recv_epoch_valid_ && epoch == recv_epoch_;
+  if (!same_epoch && is_retired_epoch(epoch)) {
+    return; // replay of a previously retired session epoch
+  }
+  // Replay protection only applies within the current epoch. A forged header
+  // must not be able to reset the window: nothing is mutated before the AEAD
+  // tag over the clear header verifies below.
+  if (same_epoch) {
+    if (counter <= recv_highest_counter_ && recv_highest_counter_ - counter >= 64U) {
+      return; // older than the replay window
+    }
+    if (counter <= recv_highest_counter_ && ((recv_counter_bitmap_ >> (recv_highest_counter_ - counter)) & 1U) != 0U) {
+      return; // duplicate
+    }
+  }
+  const std::array<std::uint8_t, 32> epoch_key =
+      same_epoch ? recv_key_ : derive_session_key(psk_, remote_key_, local_key_, epoch);
+  const auto nonce = make_nonce(counter);
+  const auto header = std::span<const std::uint8_t>(plaintext).subspan(0, 16);
+  // The 16-byte epoch||counter header is bound as associated data: flipping
+  // any of its bits (including the epoch high bits) makes the tag fail.
+  auto decrypted = crypto::chacha20poly1305_decrypt(
+      epoch_key, nonce, std::span<const std::uint8_t>(plaintext).subspan(16), header, resource_);
+  if (!decrypted) {
+    return;
+  }
+  authenticated_ = true;
+  if (!same_epoch) {
+    // Authenticated new session epoch: the peer recreated its session and its
+    // counter space restarted, so the old replay window is replaced and the
+    // old epoch is retired against later cross-epoch replays.
+    const bool replaced_epoch = recv_epoch_valid_;
+    if (replaced_epoch) {
+      retire_epoch(recv_epoch_);
+    }
+    recv_epoch_ = epoch;
+    recv_key_ = epoch_key;
+    recv_epoch_valid_ = true;
+    recv_highest_counter_ = counter;
+    recv_counter_bitmap_ = 1U;
+    if (replaced_epoch) {
+      // The peer recreated its session: every stream/flow of the old epoch is
+      // gone, and stream ids restart in the new epoch.
+      for (auto& [id, stream] : streams_) {
+        (void)id;
+        stream->on_reset();
+      }
+      streams_.clear();
+      for (auto& [id, flow] : flows_) {
+        (void)id;
+        flow->on_reset();
+      }
+      flows_.clear();
+    }
+  } else if (counter > recv_highest_counter_) {
+    const auto shift = counter - recv_highest_counter_;
+    recv_counter_bitmap_ = shift >= 64U ? 0U : (recv_counter_bitmap_ << shift);
+    recv_counter_bitmap_ |= 1U;
+    recv_highest_counter_ = counter;
+  } else {
+    recv_counter_bitmap_ |= std::uint64_t{1} << (recv_highest_counter_ - counter);
+  }
+  plaintext = std::move(*decrypted);
   const auto frame = decode_tunnel_frame(plaintext, resource_);
   if (!frame) {
     return;
@@ -669,90 +395,87 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     if (frame->payload.size() < 2U) {
       return;
     }
-    const std::uint16_t port = read_u16(frame->payload, 0);
-    auto stream =
-        std::make_shared<TunnelStream>(ring_, shared_from_this(), frame->id, tc_addr_for_key(local_key_, port),
-                                       tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
+    if ((frame->id & 0x80000000U) == id_direction_bit_ || streams_.find(frame->id) != streams_.end() ||
+        streams_.size() >= k_max_streams_per_session) {
+      send_reset(frame->id);
+      return;
+    }
+    const std::uint16_t port = read_be16(frame->payload, 0);
+    const auto listener = tcp_listeners_.find(port);
+    if (listener == tcp_listeners_.end() || listener->second->closed()) {
+      log(LogLevel::Warn, "tunnel: no TCP listener on remote port {}: resetting stream id={}", port, frame->id);
+      send_reset(frame->id);
+      return;
+    }
+    auto stream = dojio::SharedValue<TunnelStream>::make_with_allocator(
+        resource_, this, frame->id, tc_addr_for_key(local_key_, port), tc_addr_for_key(remote_key_, 0), remote_key_,
+        resource_);
     streams_[frame->id] = stream;
-    log(LogLevel::Debug, "tunnel: incoming TCP stream id={} for port {}{}", frame->id, port,
-        listeners_.find(port) != listeners_.end() ? " (listener)" : " (handler)");
-    const auto listener = listeners_.find(port);
-    if (listener != listeners_.end()) {
-      listener->second->deliver_tcp(stream);
-    } else if (on_tcp_) {
-      on_tcp_(port, TcpStream{stream});
-    } else {
-      log(LogLevel::Warn, "tunnel: no listener or handler on remote port {}: resetting stream id={}", port, frame->id);
+    log(LogLevel::Debug, "tunnel: incoming TCP stream id={} for port {}", frame->id, port);
+    auto stream_handle = stream;
+    if (!listener->second->deliver_tcp(TcpStream{dojio::SharedValue<StreamState>(std::move(stream_handle))})) {
+      streams_.erase(frame->id);
+      stream->detach_session();
       send_reset(frame->id);
     }
     return;
   }
   case TunnelFrameType::OpenTcpForward: {
-    if (frame->payload.size() < 18U) {
+    if ((frame->id & 0x80000000U) == id_direction_bit_ || streams_.find(frame->id) != streams_.end()) {
+      send_reset(frame->id);
       return;
     }
-    dojio::Ipv6Endpoint endpoint{};
-    std::copy(frame->payload.begin(), frame->payload.begin() + 16, endpoint.address.begin());
-    endpoint.port = read_u16(frame->payload, 16);
-    auto stream = std::make_shared<TunnelStream>(ring_, shared_from_this(), frame->id, tc_addr_for_key(local_key_, 0),
-                                                 endpoint, remote_key_, resource_);
-    streams_[frame->id] = stream;
-    if (on_tcp_forward_) {
-      on_tcp_forward_(endpoint, TcpStream{stream});
-    } else {
-      send_reset(frame->id);
-    }
+    // No forwarding hook exists in the direct-style interface: a forward request
+    // is refused so the peer fails its dial instead of waiting for data.
+    log(LogLevel::Warn, "tunnel: unsupported TCP forward request id={}, resetting", frame->id);
+    send_reset(frame->id);
     return;
   }
   case TunnelFrameType::OpenUdp: {
     if (frame->payload.size() < 2U) {
       return;
     }
-    const std::uint16_t port = read_u16(frame->payload, 0);
-    auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), frame->id, tc_addr_for_key(local_key_, port),
-                                                tc_addr_for_key(remote_key_, 0), remote_key_, resource_);
+    if ((frame->id & 0x80000000U) == id_direction_bit_ || flows_.find(frame->id) != flows_.end() ||
+        flows_.size() >= k_max_flows_per_session) {
+      send_close_udp(frame->id);
+      return;
+    }
+    const std::uint16_t port = read_be16(frame->payload, 0);
+    const auto listener = udp_listeners_.find(port);
+    if (listener == udp_listeners_.end() || listener->second->closed()) {
+      log(LogLevel::Warn, "tunnel: no UDP listener on remote port {}: closing UDP flow id={}", port, frame->id);
+      send_close_udp(frame->id);
+      return;
+    }
+    auto flow = dojio::SharedValue<TunnelUdpFlow>::make_with_allocator(
+        resource_, this, frame->id, tc_addr_for_key(local_key_, port), tc_addr_for_key(remote_key_, 0), remote_key_,
+        resource_);
     flows_[frame->id] = flow;
-    const auto listener = listeners_.find(port);
-    if (listener != listeners_.end()) {
-      listener->second->deliver_udp(flow);
-    } else if (on_udp_) {
-      on_udp_(port, UdpFlow{flow});
-    } else {
+    auto flow_handle = flow;
+    if (!listener->second->deliver_udp(UdpFlow{dojio::SharedValue<UdpFlowState>(std::move(flow_handle))})) {
+      flows_.erase(frame->id);
+      flow->detach_session();
       send_close_udp(frame->id);
     }
     return;
   }
   case TunnelFrameType::OpenUdpForward: {
-    if (frame->payload.size() < 18U) {
-      return;
-    }
-    dojio::Ipv6Endpoint endpoint{};
-    std::copy(frame->payload.begin(), frame->payload.begin() + 16, endpoint.address.begin());
-    endpoint.port = read_u16(frame->payload, 16);
-    auto flow = std::make_shared<TunnelUdpFlow>(ring_, shared_from_this(), frame->id, tc_addr_for_key(local_key_, 0),
-                                                endpoint, remote_key_, resource_);
-    flows_[frame->id] = flow;
-    if (on_udp_forward_) {
-      on_udp_forward_(endpoint, UdpFlow{flow});
-    } else {
-      send_close_udp(frame->id);
-    }
+    log(LogLevel::Warn, "tunnel: unsupported UDP forward request id={}, closing", frame->id);
+    send_close_udp(frame->id);
     return;
   }
-  case TunnelFrameType::Data: {
-    const auto it = streams_.find(frame->id);
-    if (it != streams_.end()) {
-      it->second->on_data(frame->payload);
-    }
+  case TunnelFrameType::Data:
+  case TunnelFrameType::Fin:
+    // Legacy frames from older peers are never emitted by this implementation.
     return;
-  }
   case TunnelFrameType::DataSeq: {
     if (frame->payload.size() < 8U) {
       return;
     }
     const auto it = streams_.find(frame->id);
     if (it != streams_.end()) {
-      it->second->on_data_seq(read_u64(frame->payload, 0), std::span<const std::uint8_t>(frame->payload).subspan(8));
+      auto stream = it->second;
+      stream->on_data_seq(read_be64(frame->payload, 0), std::span<const std::uint8_t>(frame->payload).subspan(8));
     }
     return;
   }
@@ -762,7 +485,8 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     }
     const auto it = streams_.find(frame->id);
     if (it != streams_.end()) {
-      it->second->on_ack(read_u64(frame->payload, 0), read_u32(frame->payload, 8));
+      auto stream = it->second;
+      stream->on_ack(read_be64(frame->payload, 0), read_be32(frame->payload, 8));
     }
     return;
   }
@@ -772,37 +496,34 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     }
     const auto it = streams_.find(frame->id);
     if (it != streams_.end()) {
-      it->second->on_fin_seq(read_u64(frame->payload, 0));
-    }
-    return;
-  }
-  case TunnelFrameType::Fin: {
-    const auto it = streams_.find(frame->id);
-    if (it != streams_.end()) {
-      it->second->on_fin();
+      auto stream = it->second;
+      stream->on_fin_seq(read_be64(frame->payload, 0));
     }
     return;
   }
   case TunnelFrameType::Reset: {
     const auto it = streams_.find(frame->id);
     if (it != streams_.end()) {
-      it->second->on_reset();
+      auto stream = it->second;
       streams_.erase(it);
+      stream->detach_session();
     }
     return;
   }
   case TunnelFrameType::Datagram: {
     const auto it = flows_.find(frame->id);
     if (it != flows_.end()) {
-      it->second->on_datagram(frame->payload);
+      auto flow = it->second;
+      flow->on_datagram(frame->payload);
     }
     return;
   }
   case TunnelFrameType::CloseUdp: {
     const auto it = flows_.find(frame->id);
     if (it != flows_.end()) {
-      it->second->on_reset();
+      auto flow = it->second;
       flows_.erase(it);
+      flow->detach_session();
     }
     return;
   }
@@ -820,55 +541,47 @@ void TunnelSession::send_wire(PmrVector<std::uint8_t> bytes) {
   if (closed_) {
     return;
   }
-  if (!psk_.is_zero()) {
-    const auto key = psk_.raw();
-    const std::uint64_t epoch = send_epoch_;
-    const std::uint64_t counter = send_counter_;
-    send_counter_ += 1U;
-    const auto nonce = make_nonce(epoch, counter);
-    // The clear epoch||counter header is authenticated as associated data.
-    std::array<std::uint8_t, 16> header{};
-    for (std::size_t i = 0; i < 8U; i += 1U) {
-      const auto shift = static_cast<unsigned>(8U * (7U - i));
-      header[i] = static_cast<std::uint8_t>((epoch >> shift) & 0xFFU);
-      header[8U + i] = static_cast<std::uint8_t>((counter >> shift) & 0xFFU);
-    }
-    auto encrypted = crypto::chacha20poly1305_encrypt(key, nonce, bytes, header, resource_);
-    // Prepend the session epoch and counter in the clear.
-    PmrVector<std::uint8_t> framed(resource_);
-    framed.reserve(header.size() + encrypted.size());
-    framed.insert(framed.end(), header.begin(), header.end());
-    framed.insert(framed.end(), encrypted.begin(), encrypted.end());
-    bytes = std::move(framed);
-  }
-  // The path-selection rule lives in the transport: magicsock sends direct over
-  // UDP when the hole-punched path is active and falls back to DERP otherwise.
-  transport_->send_packet(std::move(bytes));
-}
-
-void TunnelSession::send_data(std::uint32_t id, std::span<const std::uint8_t> bytes) {
-  // A stream write is not a datagram: split it so that every encrypted Data
-  // frame fits in one UDP datagram. The direct path sends one frame per
-  // datagram, and a 64 KiB datagram is dropped by every firewall/NAT (it would
-  // need IP fragmentation and exceeds the 65507-byte UDP limit once encrypted).
-  if (bytes.empty()) {
-    send_wire(encode_tunnel_frame(TunnelFrameType::Data, id, bytes, resource_));
+  if (send_counter_ == std::numeric_limits<std::uint64_t>::max()) {
+    // Never wrap an AEAD nonce under the same session key.
+    close();
     return;
   }
-  std::size_t offset = 0;
-  while (offset < bytes.size()) {
-    const std::size_t count = std::min(k_max_tunnel_data, bytes.size() - offset);
-    send_wire(encode_tunnel_frame(TunnelFrameType::Data, id, bytes.subspan(offset, count), resource_));
-    offset += count;
+  const std::uint64_t epoch = send_epoch_;
+  const std::uint64_t counter = send_counter_;
+  send_counter_ += 1U;
+  const auto nonce = make_nonce(counter);
+  // The clear epoch||counter header is authenticated as associated data.
+  std::array<std::uint8_t, 16> header{};
+  for (std::size_t i = 0; i < 8U; i += 1U) {
+    const auto shift = static_cast<std::uint32_t>(8U * (7U - i));
+    header[i] = static_cast<std::uint8_t>((epoch >> shift) & 0xFFU);
+    header[8U + i] = static_cast<std::uint8_t>((counter >> shift) & 0xFFU);
+  }
+  auto encrypted = crypto::chacha20poly1305_encrypt(send_key_, nonce, bytes, header, resource_);
+  // Prepend the session epoch and counter in the clear.
+  PmrVector<std::uint8_t> framed(resource_);
+  framed.reserve(header.size() + encrypted.size());
+  framed.insert(framed.end(), header.begin(), header.end());
+  framed.insert(framed.end(), encrypted.begin(), encrypted.end());
+  bytes = std::move(framed);
+  // The path-selection rule lives in the transport: magicsock sends direct over
+  // UDP when the hole-punched path is active and falls back to DERP otherwise.
+  // A failed send is not fatal: the reliable stream layer retransmits, and the
+  // transport reports reachability through PathStats.
+  if (auto sent = transport_->send_packet(std::move(bytes)); !sent) {
+    log(LogLevel::Debug, "tunnel: packet send failed: {}", sent.error().message);
   }
 }
 
 void TunnelSession::send_data_seq(std::uint32_t id, std::uint64_t seq, std::span<const std::uint8_t> bytes) {
+  // The payload is copied into the frame before send_frame() can park the fiber
+  // in the transport, so a caller may pass a span over storage that the peer's
+  // ACK frees while the send is parked.
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::DataSeq;
   frame.id = id;
   frame.payload.reserve(8U + bytes.size());
-  put_u64(frame.payload, seq);
+  put_be64(frame.payload, seq);
   frame.payload.insert(frame.payload.end(), bytes.begin(), bytes.end());
   send_frame(frame);
 }
@@ -877,8 +590,8 @@ void TunnelSession::send_ack(std::uint32_t id, std::uint64_t next_seq, std::uint
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::Ack;
   frame.id = id;
-  put_u64(frame.payload, next_seq);
-  put_u32(frame.payload, window);
+  put_be64(frame.payload, next_seq);
+  put_be32(frame.payload, window);
   send_frame(frame);
 }
 
@@ -886,19 +599,12 @@ void TunnelSession::send_fin_seq(std::uint32_t id, std::uint64_t final_seq) {
   TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::FinSeq;
   frame.id = id;
-  put_u64(frame.payload, final_seq);
-  send_frame(frame);
-}
-
-void TunnelSession::send_fin(std::uint32_t id) {
-  TunnelFrame frame;
-  frame.type = TunnelFrameType::Fin;
-  frame.id = id;
+  put_be64(frame.payload, final_seq);
   send_frame(frame);
 }
 
 void TunnelSession::send_reset(std::uint32_t id) {
-  TunnelFrame frame;
+  TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::Reset;
   frame.id = id;
   send_frame(frame);
@@ -909,7 +615,7 @@ void TunnelSession::send_datagram(std::uint32_t id, std::span<const std::uint8_t
 }
 
 void TunnelSession::send_close_udp(std::uint32_t id) {
-  TunnelFrame frame;
+  TunnelFrame frame(resource_);
   frame.type = TunnelFrameType::CloseUdp;
   frame.id = id;
   send_frame(frame);
@@ -920,154 +626,189 @@ void TunnelSession::close() {
     return;
   }
   closed_ = true;
-  for (auto& [id, stream] : streams_) {
-    stream->on_reset();
+  // on_reset parks no fiber and sends no frame, so the maps can be walked while
+  // the parked readers/writers are woken and then cleared below.
+  for (auto& entry : streams_) {
+    entry.second->detach_session();
   }
   streams_.clear();
-  for (auto& [id, flow] : flows_) {
-    flow->on_reset();
+  for (auto& entry : flows_) {
+    entry.second->detach_session();
   }
   flows_.clear();
-  if (transport_) {
-    transport_->close();
+  transport_->close();
+}
+
+void TunnelSession::tick() {
+  if (closed_) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  // on_tick may send (and therefore park in the transport) and may detach a
+  // failed stream from streams_, so iterate over a snapshot of the ids and look
+  // each stream up again instead of holding iterators across the call.
+  PmrVector<std::uint32_t> ids(resource_);
+  ids.reserve(streams_.size());
+  for (const auto& entry : streams_) {
+    ids.push_back(entry.first);
+  }
+  for (const auto id : ids) {
+    const auto it = streams_.find(id);
+    if (it == streams_.end()) {
+      continue;
+    }
+    auto stream = it->second;
+    stream->on_tick(now);
+    if (closed_) {
+      return;
+    }
   }
 }
+
+std::uint64_t TunnelSession::active_streams() const noexcept { return static_cast<std::uint64_t>(streams_.size()); }
+
+std::uint64_t TunnelSession::active_flows() const noexcept { return static_cast<std::uint64_t>(flows_.size()); }
 
 // ---------------------------------------------------------------------------
 // TunnelStream
 // ---------------------------------------------------------------------------
 
-TunnelStream::TunnelStream(dojio::RingEngine& ring, std::shared_ptr<TunnelSession> session, std::uint32_t id,
-                           dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote, NodePublic peer,
-                           std::pmr::memory_resource* resource)
-    : ring_(ring), resource_(resource), session_(session), id_(id), local_(local), remote_(remote), peer_(peer),
-      read_queue_(resource), pending_buffer_(resource), send_segments_(resource), recv_out_of_order_(resource) {}
+TunnelStream::TunnelStream(TunnelSession* session, std::uint32_t id, dojio::Ipv6Endpoint local,
+                           dojio::Ipv6Endpoint remote, NodePublic peer, std::pmr::memory_resource* resource)
+    : resource_(resource), session_(session), id_(id), local_(local), remote_(remote), peer_(peer),
+      read_queue_(resource), send_segments_(resource), recv_out_of_order_(resource) {}
 
-dojio::OperationId TunnelStream::read_bytes(PmrVector<std::byte> buffer, ReadCallback callback) {
-  if (closed_) {
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "stream closed")));
-    return dojio::k_invalid_operation_id;
-  }
-  if (read_pending_) {
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "read already pending")));
-    return dojio::k_invalid_operation_id;
-  }
-  if (!read_queue_.empty()) {
-    auto& front = read_queue_.front();
-    const std::size_t count = std::min(buffer.size(), front.size());
-    std::memcpy(buffer.data(), front.data(), count);
-    if (count == front.size()) {
-      read_queue_.pop_front();
-    } else {
-      front.erase(front.begin(), front.begin() + static_cast<std::ptrdiff_t>(count));
+Result<std::uint64_t> TunnelStream::read(std::span<std::byte> buffer) {
+  for (;;) {
+    if (closed_) {
+      return tl::unexpected(make_error(error_opcode_, stream_error_message(error_opcode_, error_message_)));
     }
-    recv_buffered_ -= count;
-    buffer.resize(count);
-    // Consuming data reopens the receive window: tell the peer (TCP window
-    // update) so a sender throttled on flow control resumes.
-    transmit_ack();
-    callback(ring_, std::move(buffer));
-    return dojio::k_invalid_operation_id;
+    if (!read_queue_.empty()) {
+      auto& front = read_queue_.front();
+      const std::size_t count = std::min(buffer.size(), front.size());
+      if (count > 0U) {
+        std::memcpy(buffer.data(), front.data(), count);
+      }
+      if (count == front.size()) {
+        read_queue_.pop_front();
+      } else {
+        front.erase(front.begin(), front.begin() + static_cast<std::ptrdiff_t>(count));
+      }
+      recv_buffered_ -= count;
+      // Consuming data reopens the receive window: tell the peer (TCP window
+      // update) so a sender throttled on flow control resumes.
+      transmit_ack();
+      return static_cast<std::uint64_t>(count);
+    }
+    if (eof_) {
+      return std::uint64_t{0};
+    }
+    if (auto waited = wait_until(read_event_, [this] { return closed_ || eof_ || !read_queue_.empty(); }); !waited) {
+      return tl::unexpected(waited.error());
+    }
   }
-  if (eof_) {
-    callback(ring_, PmrVector<std::byte>(resource_));
-    return dojio::k_invalid_operation_id;
-  }
-  read_pending_ = true;
-  pending_buffer_ = std::move(buffer);
-  pending_callback_ = std::move(callback);
-  return dojio::OperationId{1};
 }
 
-dojio::OperationId TunnelStream::write_bytes(PmrVector<std::byte> bytes, WriteCallback callback) {
+Result<void> TunnelStream::write(std::span<const std::byte> bytes) {
   if (closed_) {
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "stream closed")));
-    return dojio::k_invalid_operation_id;
+    return tl::unexpected(make_error(error_opcode_, stream_error_message(error_opcode_, error_message_)));
   }
-  const auto session = session_.lock();
-  if (!session) {
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "session closed")));
-    return dojio::k_invalid_operation_id;
+  if (!bytes.empty()) {
+    enqueue(as_u8(bytes));
   }
-  if (write_pending_) {
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "write already pending")));
-    return dojio::k_invalid_operation_id;
+  // Backpressure: the reliable transport buffers unacknowledged data, so a
+  // producer parks while the send queue is above the low water mark. This is
+  // what TCP's send buffer does upstream; without it a file server would hand
+  // its whole file to the transport in one burst.
+  while (!closed_ && buffered_bytes() > k_stream_send_low_water) {
+    if (auto waited =
+            wait_until(write_event_, [this] { return closed_ || buffered_bytes() <= k_stream_send_low_water; });
+        !waited) {
+      return tl::unexpected(waited.error());
+    }
   }
-  const std::uint64_t count = bytes.size();
-  enqueue(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.data()),
-                                        static_cast<std::size_t>(count)));
-  // Backpressure: the reliable transport buffers unacknowledged data, so make the
-  // producer wait while the send queue is above the high water mark. This is what
-  // TCP's send buffer does upstream; without it a file server would hand its
-  // whole file to the transport in one burst.
-  if (buffered_bytes() > k_stream_send_high_water) {
-    write_pending_ = true;
-    pending_write_callback_ = std::move(callback);
-    pending_write_count_ = count;
-    return dojio::OperationId{1};
+  if (closed_) {
+    return tl::unexpected(make_error(error_opcode_, stream_error_message(error_opcode_, error_message_)));
   }
-  callback(ring_, count);
-  return dojio::k_invalid_operation_id;
+  return {};
 }
 
-void TunnelStream::close_write(CloseWriteCallback callback) {
-  const auto session = session_.lock();
-  if (session && !closed_ && !fin_queued_) {
-    fin_queued_ = true;
-    fin_seq_ = send_next_seq_;
-    // The FIN consumes one sequence number and is retransmitted until acked,
-    // exactly like the final segment of a TCP stream.
-    session->send_fin_seq(id_, fin_seq_);
-    fin_in_flight_ = true;
-    fin_sent_at_ = std::chrono::steady_clock::now();
-    arm_retransmit_timer();
+Result<void> TunnelStream::close_write() {
+  if (closed_ || fin_queued_) {
+    return {};
   }
-  callback(ring_, Result<void>{});
+  TunnelSession* session = session_;
+  if (session == nullptr) {
+    return {};
+  }
+  fin_queued_ = true;
+  fin_seq_ = send_next_seq_;
+  // The FIN consumes one sequence number and is retransmitted by on_tick until
+  // acked, exactly like the final segment of a TCP stream. Its state is set
+  // before the send, which can park the fiber.
+  fin_in_flight_ = true;
+  fin_sent_at_ = std::chrono::steady_clock::now();
+  session->send_fin_seq(id_, fin_seq_);
+  return {};
 }
 
 void TunnelStream::close() {
-  if (closed_) {
-    return;
+  TunnelSession* session = session_;
+  session_ = nullptr;
+  if (!closed_) {
+    closed_ = true;
+    send_segments_.clear();
+    if (session != nullptr) {
+      session->send_reset(id_);
+    }
+    fail_waiters(ErrorOpcode::Closed, "stream closed");
   }
-  const auto session = session_.lock();
-  closed_ = true;
-  cancel_retransmit_timer();
-  if (session) {
-    session->send_reset(id_);
+  if (session != nullptr) {
     session->streams_.erase(id_);
   }
-  send_segments_.clear();
-  fail_pending(ErrorOpcode::Closed);
-}
-
-void TunnelStream::on_data(std::span<const std::uint8_t> bytes) {
-  // Legacy in-order Data frame: it is implicitly sequenced at the next offset.
-  on_data_seq(recv_next_seq_, bytes);
 }
 
 void TunnelStream::on_data_seq(std::uint64_t seq, std::span<const std::uint8_t> bytes) {
-  if (closed_) {
+  if (closed_ || eof_ || bytes.empty()) {
     return;
   }
+  const std::uint64_t length = static_cast<std::uint64_t>(bytes.size());
+  if (seq > std::numeric_limits<std::uint64_t>::max() - length) {
+    return;
+  }
+  if (recv_buffered_ > k_stream_recv_window || length > k_stream_recv_window - recv_buffered_) {
+    return; // peer ignored the advertised receive window
+  }
+  if (seq + length <= recv_next_seq_) {
+    return; // duplicate / fully old segment
+  }
   bool out_of_order = false;
-  if (seq == recv_next_seq_) {
-    read_queue_.push_back(PmrVector<std::uint8_t>(bytes.begin(), bytes.end(), resource_));
-    recv_buffered_ += bytes.size();
-    recv_next_seq_ += bytes.size();
-    deliver_in_order();
-  } else if (seq > recv_next_seq_ && seq + bytes.size() <= recv_next_seq_ + k_stream_recv_window &&
+  bool filled_gap = false;
+  if (seq <= recv_next_seq_) {
+    // Handle exact match or partially overlapping in-order segment cleanly.
+    const std::size_t trim = static_cast<std::size_t>(recv_next_seq_ - seq);
+    const auto fresh = bytes.subspan(trim);
+    if (!fresh.empty()) {
+      const std::uint64_t expected_after = recv_next_seq_ + fresh.size();
+      read_queue_.push_back(PmrVector<std::uint8_t>(fresh.begin(), fresh.end(), resource_));
+      recv_buffered_ += fresh.size();
+      recv_next_seq_ += fresh.size();
+      deliver_in_order();
+      filled_gap = recv_next_seq_ > expected_after;
+    }
+  } else if (seq + length <= recv_next_seq_ + k_stream_recv_window &&
+             recv_out_of_order_.size() < k_max_out_of_order_segments &&
              recv_out_of_order_.find(seq) == recv_out_of_order_.end()) {
     // Out of order but inside the receive window: buffer it for reassembly.
     recv_buffered_ += bytes.size();
     recv_out_of_order_.emplace(seq, PmrVector<std::uint8_t>(bytes.begin(), bytes.end(), resource_));
     out_of_order = true;
   }
-  // Duplicates (seq < recv_next_seq_) are dropped. ACK in batches (TCP delayed
-  // ACK) to keep the ACK traffic low, but immediately on a gap or when the
-  // receive window is half consumed so a stalled sender resumes without waiting
-  // for its RTO.
+  // Duplicates (seq < recv_next_seq_) are dropped. ACK in batches (RFC 5681
+  // delayed ACK: every 2 segments), and immediately on a gap, when filling a
+  // gap, or when the receive window is half consumed.
   recv_since_ack_ += 1U;
-  if (out_of_order || recv_since_ack_ >= 4U || receive_window() < k_stream_recv_window / 2U) {
+  if (out_of_order || filled_gap || recv_since_ack_ >= 2U || receive_window() < k_stream_recv_window / 2U) {
     recv_since_ack_ = 0;
     transmit_ack();
   }
@@ -1077,17 +818,16 @@ void TunnelStream::on_ack(std::uint64_t next_seq, std::uint32_t window) {
   if (closed_) {
     return;
   }
+  const std::size_t previous_window = peer_window_;
   peer_window_ = window;
   const std::uint64_t max_sent = send_next_seq_ + (fin_queued_ ? 1U : 0U);
   const std::uint64_t ack = std::min(next_seq, max_sent);
+  const std::uint64_t previous_acked = send_acked_seq_;
   std::size_t acked_bytes = 0;
   while (!send_segments_.empty()) {
     const auto& front = send_segments_.front();
     if (front.seq + front.bytes.size() > ack) {
       break;
-    }
-    if (front.in_flight) {
-      inflight_bytes_ -= front.bytes.size();
     }
     acked_bytes += front.bytes.size();
     send_segments_.pop_front();
@@ -1095,64 +835,101 @@ void TunnelStream::on_ack(std::uint64_t next_seq, std::uint32_t window) {
   if (ack > send_acked_seq_) {
     send_acked_seq_ = ack;
   }
-  acks_received_ += 1U;
-  if (acked_bytes == 0U) {
-    acks_stale_ += 1U;
-  }
   if (fin_in_flight_ && ack > fin_seq_) {
     fin_in_flight_ = false;
+    fin_acked_ = true;
   }
-  if (acked_bytes > 0U) {
+  bool exhausted = false;
+  if (acked_bytes > 0U || ack > previous_acked) {
     duplicate_acks_ = 0;
-    if (cwnd_ < ssthresh_) {
-      cwnd_ = std::min(cwnd_ + acked_bytes, k_stream_max_cwnd);
-    } else {
-      const auto growth = (k_stream_mss * acked_bytes) / std::max<std::size_t>(cwnd_, 1U);
-      cwnd_ = std::min(cwnd_ + std::max<std::size_t>(growth, 1U), k_stream_max_cwnd);
-    }
-    rto_ = std::max(std::chrono::nanoseconds{k_stream_initial_rto}, rto_ / 2);
-  } else {
-    duplicate_acks_ += 1U;
-    // Fast retransmit (TCP): three duplicate ACKs mean the segment at the
-    // cumulative ACK is lost, so resend it immediately instead of waiting for the
-    // RTO to expire. Upstream gets this from TCP's stack; here it keeps recovery
-    // to one RTT on a lossy direct path.
-    if (duplicate_acks_ == 3U) {
-      duplicate_acks_ = 0;
-      ssthresh_ = std::max(cwnd_ / 2U, k_stream_mss);
-      cwnd_ = ssthresh_;
-      for (auto& segment : send_segments_) {
-        if (!segment.in_flight || segment.seq < send_acked_seq_) {
-          continue;
-        }
-        segment.retransmits += 1U;
-        if (segment.retransmits > k_stream_max_retransmits) {
-          detail::log(LogLevel::Warn, "tunnel: stream id={} unacked after {} retransmits, resetting", id_,
-                      segment.retransmits);
-          if (const auto session = session_.lock()) {
-            session->send_reset(id_);
+    if (acked_bytes > 0U) {
+      if (cwnd_ < ssthresh_) {
+        cwnd_ = std::min(cwnd_ + acked_bytes, k_stream_max_cwnd);
+      } else {
+        const auto growth = (k_stream_mss * acked_bytes) / std::max<std::size_t>(cwnd_, 1U);
+        cwnd_ = std::min(cwnd_ + std::max<std::size_t>(growth, 1U), k_stream_max_cwnd);
+      }
+      rto_ = std::max(std::chrono::nanoseconds{k_stream_initial_rto}, rto_ / 2);
+      if (fast_recovery_seq_.has_value()) {
+        if (send_acked_seq_ >= *fast_recovery_seq_) {
+          fast_recovery_seq_.reset();
+          cwnd_ = std::min(cwnd_, ssthresh_);
+        } else {
+          // NewReno partial ACK: another segment in the same flight was lost.
+          // Retransmit the new hole immediately without halving cwnd again.
+          for (auto& segment : send_segments_) {
+            if (!segment.in_flight || segment.seq < send_acked_seq_) {
+              continue;
+            }
+            segment.retransmits += 1U;
+            if (segment.retransmits > k_stream_max_retransmits) {
+              exhausted = true;
+            } else {
+              segment.in_flight = false;
+            }
+            break;
           }
-          closed_ = true;
-          eof_ = true;
-          send_segments_.clear();
-          fail_pending(ErrorOpcode::Timeout);
-          return;
         }
-        inflight_bytes_ -= segment.bytes.size();
-        segment.in_flight = false;
-        detail::log(LogLevel::Debug, "tunnel: stream id={} fast retransmit at seq {} (rto {} ms)", id_, segment.seq,
-                    std::chrono::duration_cast<std::chrono::milliseconds>(rto_).count());
-        break; // the cumulative-ACK hole is the first unacked segment
+      }
+      if (send_segments_.empty() && fin_in_flight_ && !fin_acked_) {
+        fin_sent_at_ = std::chrono::steady_clock::now();
+      }
+    }
+  } else if (!send_segments_.empty() && ack == send_acked_seq_ && peer_window_ <= previous_window) {
+    // Only count true duplicate ACKs: pure window-opening updates (from the
+    // peer draining its receive buffer) or ACKs with nothing in flight must not
+    // trigger fast retransmit, whereas out-of-order arrivals shrink or keep the
+    // advertised window unchanged and must trigger fast retransmit.
+    if (fast_recovery_seq_.has_value() && send_acked_seq_ < *fast_recovery_seq_) {
+      // RFC 5681 fast recovery: each additional duplicate ACK means another
+      // segment has left the network, so inflate cwnd by one MSS.
+      cwnd_ = std::min(cwnd_ + k_stream_mss, k_stream_max_cwnd);
+    } else {
+      duplicate_acks_ += 1U;
+      if (duplicate_acks_ == 3U) {
+        duplicate_acks_ = 0;
+        std::uint64_t highest_in_flight = send_acked_seq_;
+        for (const auto& segment : send_segments_) {
+          if (segment.in_flight) {
+            highest_in_flight = std::max(highest_in_flight, segment.seq + segment.bytes.size());
+          }
+        }
+        fast_recovery_seq_ = highest_in_flight;
+        ssthresh_ = std::max(cwnd_ / 2U, 4U * k_stream_mss);
+        cwnd_ = std::min(ssthresh_ + 3U * k_stream_mss, k_stream_max_cwnd);
+        for (auto& segment : send_segments_) {
+          if (!segment.in_flight || segment.seq < send_acked_seq_) {
+            continue;
+          }
+          segment.retransmits += 1U;
+          if (segment.retransmits > k_stream_max_retransmits) {
+            exhausted = true;
+          } else {
+            segment.in_flight = false;
+          }
+          break; // the cumulative-ACK hole is the first unacked segment
+        }
       }
     }
   }
-  flush_pending_write();
+  if (exhausted) {
+    log(LogLevel::Warn, "tunnel: stream id={} unacked after {} retransmits, resetting", id_, k_stream_max_retransmits);
+    TunnelSession* session = session_;
+    session_ = nullptr;
+    if (session != nullptr) {
+      session->send_reset(id_);
+      session->streams_.erase(id_);
+    }
+    closed_ = true;
+    eof_ = true;
+    send_segments_.clear();
+    fail_waiters(ErrorOpcode::Timeout, "stream timed out: peer stopped acknowledging");
+    return;
+  }
+  if (buffered_bytes() <= k_stream_send_low_water) {
+    write_event_.notify();
+  }
   pump();
-}
-
-void TunnelStream::on_fin() {
-  eof_ = true;
-  satisfy_read();
 }
 
 void TunnelStream::on_fin_seq(std::uint64_t final_seq) {
@@ -1161,7 +938,7 @@ void TunnelStream::on_fin_seq(std::uint64_t final_seq) {
   }
   if (final_seq <= recv_next_seq_) {
     if (final_seq == recv_next_seq_) {
-      recv_next_seq_ += 1;
+      recv_next_seq_ += 1U;
     }
     eof_ = true;
     peer_fin_seq_.reset();
@@ -1179,9 +956,77 @@ void TunnelStream::on_reset() {
   }
   closed_ = true;
   eof_ = true;
-  cancel_retransmit_timer();
   send_segments_.clear();
-  fail_pending(ErrorOpcode::ConnectionReset);
+  fail_waiters(ErrorOpcode::ConnectionReset, "stream reset by peer");
+}
+
+void TunnelStream::detach_session() {
+  session_ = nullptr;
+  on_reset();
+}
+
+void TunnelStream::on_tick(std::chrono::steady_clock::time_point now) {
+  if (closed_) {
+    return;
+  }
+  TunnelSession* session = session_;
+  if (session == nullptr) {
+    return;
+  }
+  // Only segments whose per-segment deadline expired are resent: retransmitting
+  // everything on one stream-wide timer would resend segments that were just
+  // sent and stall bulk transfers.
+  const auto expired = rto_;
+  std::size_t retransmitted = 0;
+  bool exhausted = false;
+  for (auto& segment : send_segments_) {
+    if (!segment.in_flight || now - segment.sent_at < expired) {
+      continue;
+    }
+    segment.retransmits += 1U;
+    if (segment.retransmits > k_stream_max_retransmits) {
+      exhausted = true;
+      break;
+    }
+    segment.in_flight = false;
+    retransmitted += 1U;
+  }
+  bool fin_exhausted = false;
+  bool fin_retransmit = false;
+  if (!exhausted && send_segments_.empty() && !fin_acked_ && fin_in_flight_ && now - fin_sent_at_ >= expired) {
+    fin_in_flight_ = false;
+    fin_retransmits_ += 1U;
+    fin_retransmit = fin_retransmits_ <= k_stream_max_retransmits;
+    fin_exhausted = !fin_retransmit;
+  }
+  if (exhausted || fin_exhausted) {
+    log(LogLevel::Warn, "tunnel: stream id={} unacked after {} retransmits, resetting", id_, k_stream_max_retransmits);
+    session_ = nullptr;
+    session->send_reset(id_);
+    session->streams_.erase(id_);
+    closed_ = true;
+    eof_ = true;
+    send_segments_.clear();
+    fail_waiters(ErrorOpcode::Timeout, "stream timed out: peer stopped acknowledging");
+    return;
+  }
+  if (fin_retransmit) {
+    fin_in_flight_ = true;
+    fin_sent_at_ = now;
+    session->send_fin_seq(id_, fin_seq_);
+  }
+  if (retransmitted > 0U || fin_retransmit) {
+    if (retransmitted > 0U) {
+      fast_recovery_seq_.reset();
+    }
+    // Exponential backoff only on a real retransmission, like TCP's timeout
+    // backoff; a spurious expiry must not inflate the RTO.
+    rto_ = std::min(std::chrono::nanoseconds{k_stream_max_rto}, rto_ * 2);
+    log(LogLevel::Debug, "tunnel: stream id={} retransmitting {} segment(s), rto {} ms (acked seq {}, peer window {})",
+        id_, retransmitted, std::chrono::duration_cast<std::chrono::milliseconds>(rto_).count(), send_acked_seq_,
+        peer_window_);
+  }
+  pump();
 }
 
 void TunnelStream::enqueue(std::span<const std::uint8_t> bytes) {
@@ -1189,6 +1034,7 @@ void TunnelStream::enqueue(std::span<const std::uint8_t> bytes) {
   while (offset < bytes.size()) {
     const std::size_t count = std::min(k_stream_mss, bytes.size() - offset);
     SendSegment segment(send_next_seq_, count, resource_);
+    // Copy: the caller's span is only valid for the duration of write().
     std::memcpy(segment.bytes.data(), bytes.data() + offset, count);
     send_next_seq_ += count;
     send_segments_.push_back(std::move(segment));
@@ -1198,168 +1044,96 @@ void TunnelStream::enqueue(std::span<const std::uint8_t> bytes) {
 }
 
 void TunnelStream::pump() {
-  if (closed_) {
+  if (closed_ || pumping_) {
+    // A nested call (the send below parks the fiber, so another fiber can ack in
+    // between) is picked up by the running loop, which rescans the queue.
     return;
   }
-  const auto session = session_.lock();
-  if (!session) {
-    return;
-  }
-  const std::size_t window = std::min(cwnd_, peer_window_);
-  for (auto& segment : send_segments_) {
-    if (segment.in_flight) {
-      continue;
+  pumping_ = true;
+  for (;;) {
+    TunnelSession* session = session_;
+    if (closed_ || session == nullptr) {
+      break;
     }
-    const std::uint64_t end_offset = segment.seq + segment.bytes.size() - send_acked_seq_;
-    if (end_offset > window) {
-      break; // ordered by sequence: nothing further fits either
+    const std::uint64_t window = std::min(cwnd_, peer_window_);
+    SendSegment* next = nullptr;
+    for (auto& segment : send_segments_) {
+      if (segment.in_flight) {
+        continue;
+      }
+      if (segment.seq + segment.bytes.size() - send_acked_seq_ > window) {
+        break; // ordered by sequence: nothing further fits either
+      }
+      next = &segment;
+      break;
     }
-    session->send_data_seq(id_, segment.seq, segment.bytes);
-    segments_sent_ += 1U;
-    segment.in_flight = true;
-    segment.sent_at = std::chrono::steady_clock::now();
-    inflight_bytes_ += segment.bytes.size();
+    if (next == nullptr) {
+      break;
+    }
+    // Mark the segment in flight before sending: send_data_seq() may park in the
+    // transport, and an ACK processed meanwhile must see a consistent state.
+    next->in_flight = true;
+    next->sent_at = std::chrono::steady_clock::now();
+    // The span is read only while send_data_seq() copies it into the frame,
+    // before the send parks; afterwards the segment may have been acked and
+    // erased, so `next` must not be touched again.
+    const std::uint64_t seq = next->seq;
+    session->send_data_seq(id_, seq, std::span<const std::uint8_t>(next->bytes));
   }
-  arm_retransmit_timer();
+  pumping_ = false;
 }
 
 void TunnelStream::transmit_ack() {
-  const auto session = session_.lock();
-  if (!session || closed_) {
+  TunnelSession* session = session_;
+  if (session == nullptr || closed_) {
     return;
   }
   session->send_ack(id_, recv_next_seq_, receive_window());
 }
 
-void TunnelStream::arm_retransmit_timer() {
-  // Keep an already armed timer: re-arming it on every ACK (an ACK storm from
-  // out-of-order reassembly) would push the deadline out forever and the lost
-  // segment would never be retransmitted.
-  if (closed_ || retransmit_timer_ != dojio::k_invalid_operation_id) {
-    return;
-  }
-  // Arm the timer for the oldest in-flight segment (per-segment deadlines, like
-  // TCP): retransmitting everything on a single stream-wide timer would resend
-  // segments that were just sent and stall bulk transfers.
-  const auto now = std::chrono::steady_clock::now();
-  bool have_deadline = false;
-  std::chrono::steady_clock::time_point earliest{};
-  for (const auto& segment : send_segments_) {
-    if (!segment.in_flight) {
-      continue;
-    }
-    const auto deadline = segment.sent_at + rto_;
-    if (!have_deadline || deadline < earliest) {
-      earliest = deadline;
-      have_deadline = true;
-    }
-  }
-  if (fin_in_flight_) {
-    const auto deadline = fin_sent_at_ + rto_;
-    if (!have_deadline || deadline < earliest) {
-      earliest = deadline;
-      have_deadline = true;
-    }
-  }
-  if (!have_deadline) {
-    return;
-  }
-  auto delay = std::chrono::duration_cast<std::chrono::nanoseconds>(earliest - now);
-  if (delay < std::chrono::milliseconds{1}) {
-    delay = std::chrono::milliseconds{1};
-  }
-  const std::uint64_t generation = retransmit_generation_;
-  retransmit_timer_ =
-      ring_.submit(dojio::Timer{delay}, [self = shared_from_this(),
-                                         generation](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> result) {
-        // A cancelled timer completes with an error, and a re-armed timer bumps
-        // the generation: only a still-current expiry may retransmit.
-        if (!result || self->retransmit_generation_ != generation) {
-          return;
-        }
-        self->retransmit_timer_ = dojio::k_invalid_operation_id;
-        self->on_retransmit_timeout();
-      });
-}
-
-void TunnelStream::cancel_retransmit_timer() {
-  retransmit_generation_ += 1U;
-  if (retransmit_timer_ != dojio::k_invalid_operation_id) {
-    ring_.cancel(retransmit_timer_);
-    retransmit_timer_ = dojio::k_invalid_operation_id;
-  }
-}
-
-void TunnelStream::on_retransmit_timeout() {
-  if (closed_) {
-    return;
-  }
-  const auto session = session_.lock();
-  if (!session) {
-    return;
-  }
-  // `expired` is the deadline that just fired; only segments older than it are
-  // resent. The RTO doubles only when something is actually retransmitted, like
-  // TCP's backoff on a real timeout (a spurious expiry must not inflate it).
-  const auto expired = rto_;
-  const auto now = std::chrono::steady_clock::now();
-  std::size_t retransmitted = 0;
-  for (auto& segment : send_segments_) {
-    if (!segment.in_flight || now - segment.sent_at < expired) {
-      continue;
-    }
-    segment.retransmits += 1;
-    if (segment.retransmits > k_stream_max_retransmits) {
-      detail::log(LogLevel::Warn, "tunnel: stream id={} unacked after {} retransmits, resetting", id_,
-                  segment.retransmits);
-      session->send_reset(id_);
-      closed_ = true;
+void TunnelStream::deliver_in_order() {
+  for (;;) {
+    if (peer_fin_seq_.has_value() && recv_next_seq_ == *peer_fin_seq_) {
+      recv_next_seq_ += 1U; // the FIN consumes one sequence number
       eof_ = true;
-      send_segments_.clear();
-      fail_pending(ErrorOpcode::Timeout);
-      return;
+      peer_fin_seq_.reset();
+      continue;
     }
-    // The receiver reassembles out of order, so resending only the segments
-    // whose deadline expired (typically the hole blocking the cumulative ACK) is
-    // enough; pump() retransmits them in order.
-    inflight_bytes_ -= segment.bytes.size();
-    segment.in_flight = false;
-    retransmitted += 1;
+    if (recv_out_of_order_.empty()) {
+      break;
+    }
+    const auto it = recv_out_of_order_.begin();
+    if (it->first > recv_next_seq_) {
+      break;
+    }
+    auto chunk = std::move(it->second);
+    const std::uint64_t seg_seq = it->first;
+    recv_out_of_order_.erase(it);
+    const std::size_t overlap = static_cast<std::size_t>(recv_next_seq_ - seg_seq);
+    if (overlap >= chunk.size()) {
+      // Fully superseded by already-delivered bytes: reclaim its window credit.
+      recv_buffered_ = recv_buffered_ >= chunk.size() ? recv_buffered_ - chunk.size() : 0U;
+      continue;
+    }
+    if (overlap > 0U) {
+      chunk.erase(chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(overlap));
+      recv_buffered_ = recv_buffered_ >= overlap ? recv_buffered_ - overlap : 0U;
+    }
+    recv_next_seq_ += chunk.size();
+    read_queue_.push_back(std::move(chunk));
   }
-  if (fin_in_flight_ && now - fin_sent_at_ >= expired) {
-    fin_retransmits_ += 1;
-    fin_in_flight_ = false;
-    session->send_fin_seq(id_, fin_seq_);
-    fin_in_flight_ = true;
-    fin_sent_at_ = now;
-  }
-  if (retransmitted > 0U || fin_in_flight_) {
-    rto_ = std::min(std::chrono::nanoseconds{k_stream_max_rto}, rto_ * 2);
-    detail::log(LogLevel::Debug,
-                "tunnel: stream id={} retransmitting {} segment(s), rto {} ms (sent {}, acked seq {}, acks {}, "
-                "stale {}, peer window {})",
-                id_, retransmitted, std::chrono::duration_cast<std::chrono::milliseconds>(rto_).count(), segments_sent_,
-                send_acked_seq_, acks_received_, acks_stale_, peer_window_);
-  }
-  pump();
+  read_event_.notify();
 }
 
-void TunnelStream::flush_pending_write() {
-  if (!write_pending_) {
-    return;
-  }
-  if (buffered_bytes() > k_stream_send_low_water) {
-    return;
-  }
-  write_pending_ = false;
-  auto callback = std::move(pending_write_callback_);
-  pending_write_callback_ = nullptr;
-  const std::uint64_t count = pending_write_count_;
-  callback(ring_, count);
+void TunnelStream::fail_waiters(ErrorOpcode opcode, std::string_view message) {
+  error_opcode_ = opcode;
+  error_message_ = std::string(message);
+  read_event_.notify();
+  write_event_.notify();
 }
 
-std::size_t TunnelStream::buffered_bytes() const noexcept {
-  return send_acked_seq_ >= send_next_seq_ ? 0U : static_cast<std::size_t>(send_next_seq_ - send_acked_seq_);
+std::uint64_t TunnelStream::buffered_bytes() const noexcept {
+  return send_acked_seq_ >= send_next_seq_ ? 0U : (send_next_seq_ - send_acked_seq_);
 }
 
 std::uint32_t TunnelStream::receive_window() const noexcept {
@@ -1369,426 +1143,87 @@ std::uint32_t TunnelStream::receive_window() const noexcept {
   return static_cast<std::uint32_t>(k_stream_recv_window - recv_buffered_);
 }
 
-void TunnelStream::deliver_in_order() {
-  for (;;) {
-    if (peer_fin_seq_.has_value() && recv_next_seq_ == *peer_fin_seq_) {
-      recv_next_seq_ += 1; // the FIN consumes one sequence number
-      eof_ = true;
-      peer_fin_seq_.reset();
-      continue;
-    }
-    const auto it = recv_out_of_order_.find(recv_next_seq_);
-    if (it == recv_out_of_order_.end()) {
-      break;
-    }
-    auto chunk = std::move(it->second);
-    recv_out_of_order_.erase(it);
-    recv_next_seq_ += chunk.size();
-    read_queue_.push_back(std::move(chunk));
-  }
-  satisfy_read();
-}
-
-void TunnelStream::satisfy_read() {
-  if (!read_pending_) {
-    return;
-  }
-  if (read_queue_.empty() && !eof_) {
-    return;
-  }
-  read_pending_ = false;
-  auto callback = std::move(pending_callback_);
-  auto buffer = std::move(pending_buffer_);
-  if (read_queue_.empty()) {
-    buffer.clear();
-    callback(ring_, std::move(buffer));
-    return;
-  }
-  auto& front = read_queue_.front();
-  const std::size_t count = std::min(buffer.size(), front.size());
-  std::memcpy(buffer.data(), front.data(), count);
-  if (count == front.size()) {
-    read_queue_.pop_front();
-  } else {
-    front.erase(front.begin(), front.begin() + static_cast<std::ptrdiff_t>(count));
-  }
-  recv_buffered_ -= count;
-  buffer.resize(count);
-  transmit_ack();
-  callback(ring_, std::move(buffer));
-}
-
-void TunnelStream::fail_pending(ErrorOpcode opcode) {
-  if (read_pending_) {
-    read_pending_ = false;
-    auto callback = std::move(pending_callback_);
-    callback(ring_, tl::unexpected(make_error(opcode, "stream closed")));
-  }
-  if (write_pending_) {
-    write_pending_ = false;
-    auto callback = std::move(pending_write_callback_);
-    pending_write_callback_ = nullptr;
-    callback(ring_, tl::unexpected(make_error(opcode, "stream closed")));
-  }
-}
-
 // ---------------------------------------------------------------------------
 // TunnelUdpFlow
 // ---------------------------------------------------------------------------
 
-TunnelUdpFlow::TunnelUdpFlow(dojio::RingEngine& ring, std::shared_ptr<TunnelSession> session, std::uint32_t id,
-                             dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote, NodePublic peer,
-                             std::pmr::memory_resource* resource)
-    : ring_(ring), resource_(resource), session_(session), id_(id), local_(local), remote_(remote), peer_(peer),
-      datagrams_(resource), pending_buffer_(resource) {}
+TunnelUdpFlow::TunnelUdpFlow(TunnelSession* session, std::uint32_t id, dojio::Ipv6Endpoint local,
+                             dojio::Ipv6Endpoint remote, NodePublic peer, std::pmr::memory_resource* resource)
+    : resource_(resource), session_(session), id_(id), local_(local), remote_(remote), peer_(peer),
+      datagrams_(resource) {}
 
-dojio::OperationId TunnelUdpFlow::recv_datagram(PmrVector<std::byte> buffer, ReadCallback callback) {
-  if (closed_) {
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "udp flow closed")));
-    return dojio::k_invalid_operation_id;
+Result<std::uint64_t> TunnelUdpFlow::receive(std::span<std::byte> buffer) {
+  for (;;) {
+    if (closed_) {
+      return tl::unexpected(make_error(ErrorOpcode::Closed, "udp flow closed"));
+    }
+    if (!datagrams_.empty()) {
+      // Datagram semantics: one datagram per receive, truncated to the buffer.
+      auto& front = datagrams_.front();
+      const std::size_t count = std::min(buffer.size(), front.size());
+      if (count > 0U) {
+        std::memcpy(buffer.data(), front.data(), count);
+      }
+      datagrams_.pop_front();
+      return static_cast<std::uint64_t>(count);
+    }
+    if (auto waited = wait_until(event_, [this] { return closed_ || !datagrams_.empty(); }); !waited) {
+      return tl::unexpected(waited.error());
+    }
   }
-  if (read_pending_) {
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::InvalidArgument, "recv already pending")));
-    return dojio::k_invalid_operation_id;
-  }
-  if (!datagrams_.empty()) {
-    auto& front = datagrams_.front();
-    const std::size_t count = std::min(buffer.size(), front.size());
-    std::memcpy(buffer.data(), front.data(), count);
-    buffer.resize(count);
-    datagrams_.pop_front();
-    callback(ring_, std::move(buffer));
-    return dojio::k_invalid_operation_id;
-  }
-  read_pending_ = true;
-  pending_buffer_ = std::move(buffer);
-  pending_callback_ = std::move(callback);
-  return dojio::OperationId{1};
 }
 
-dojio::OperationId TunnelUdpFlow::send_datagram(PmrVector<std::byte> bytes, WriteCallback callback) {
+Result<void> TunnelUdpFlow::send(std::span<const std::byte> bytes) {
   if (closed_) {
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "udp flow closed")));
-    return dojio::k_invalid_operation_id;
+    return tl::unexpected(make_error(ErrorOpcode::Closed, "udp flow closed"));
   }
-  const auto session = session_.lock();
-  if (!session) {
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "session closed")));
-    return dojio::k_invalid_operation_id;
-  }
-  const std::size_t count = bytes.size();
-  if (count > k_max_tunnel_datagram) {
+  if (bytes.size() > k_max_tunnel_datagram) {
     // Never emit a datagram that would exceed the direct-path MTU.
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::InvalidArgument,
-                                              fmt::format("datagram size {} exceeds the tunnel MTU", count))));
-    return dojio::k_invalid_operation_id;
+    return tl::unexpected(
+        make_error(ErrorOpcode::InvalidArgument, fmt::format("datagram size {} exceeds the tunnel MTU", bytes.size())));
   }
-  session->send_datagram(id_,
-                         std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.data()), count));
-  callback(ring_, static_cast<std::uint64_t>(count));
-  return dojio::k_invalid_operation_id;
+  TunnelSession* session = session_;
+  if (session == nullptr) {
+    return tl::unexpected(make_error(ErrorOpcode::Closed, "session closed"));
+  }
+  session->send_datagram(id_, as_u8(bytes));
+  return {};
 }
 
 void TunnelUdpFlow::close() {
-  if (closed_) {
-    return;
+  TunnelSession* session = session_;
+  session_ = nullptr;
+  if (!closed_) {
+    closed_ = true;
+    if (session != nullptr) {
+      session->send_close_udp(id_);
+    }
+    event_.notify();
   }
-  const auto session = session_.lock();
-  if (session) {
-    session->send_close_udp(id_);
+  if (session != nullptr) {
     session->flows_.erase(id_);
-  }
-  closed_ = true;
-  if (read_pending_) {
-    read_pending_ = false;
-    auto callback = std::move(pending_callback_);
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "udp flow closed")));
   }
 }
 
 void TunnelUdpFlow::on_datagram(std::span<const std::uint8_t> bytes) {
-  if (closed_) {
+  if (closed_ || datagrams_.size() >= k_max_udp_flow_queue) {
     return;
   }
   datagrams_.push_back(PmrVector<std::uint8_t>(bytes.begin(), bytes.end(), resource_));
-  satisfy_read();
+  event_.notify();
 }
 
 void TunnelUdpFlow::on_reset() {
-  closed_ = true;
-  if (read_pending_) {
-    read_pending_ = false;
-    auto callback = std::move(pending_callback_);
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::ConnectionReset, "udp flow reset")));
-  }
-}
-
-void TunnelUdpFlow::satisfy_read() {
-  if (!read_pending_ || datagrams_.empty()) {
-    return;
-  }
-  read_pending_ = false;
-  auto callback = std::move(pending_callback_);
-  auto buffer = std::move(pending_buffer_);
-  auto& front = datagrams_.front();
-  const std::size_t count = std::min(buffer.size(), front.size());
-  std::memcpy(buffer.data(), front.data(), count);
-  buffer.resize(count);
-  datagrams_.pop_front();
-  callback(ring_, std::move(buffer));
-}
-
-// ---------------------------------------------------------------------------
-// TunnelListener
-// ---------------------------------------------------------------------------
-
-TunnelListener::TunnelListener(dojio::RingEngine& ring, std::uint16_t port, std::pmr::memory_resource* resource)
-    : ring_(ring), resource_(resource), port_(port), tcp_queue_(resource), udp_queue_(resource) {}
-
-dojio::OperationId TunnelListener::accept_tcp(TcpAcceptCallback callback) {
-  if (closed_) {
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "listener closed")));
-    return dojio::k_invalid_operation_id;
-  }
-  if (!tcp_queue_.empty()) {
-    auto stream = tcp_queue_.front();
-    tcp_queue_.pop_front();
-    callback(ring_, std::move(stream));
-    return dojio::k_invalid_operation_id;
-  }
-  tcp_callback_ = std::move(callback);
-  return dojio::OperationId{1};
-}
-
-dojio::OperationId TunnelListener::accept_udp(UdpAcceptCallback callback) {
-  if (closed_) {
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "listener closed")));
-    return dojio::k_invalid_operation_id;
-  }
-  if (!udp_queue_.empty()) {
-    auto flow = udp_queue_.front();
-    udp_queue_.pop_front();
-    callback(ring_, std::move(flow));
-    return dojio::k_invalid_operation_id;
-  }
-  udp_callback_ = std::move(callback);
-  return dojio::OperationId{1};
-}
-
-void TunnelListener::deliver_tcp(std::shared_ptr<detail::StreamState> stream) {
-  if (closed_) {
-    return;
-  }
-  if (tcp_callback_) {
-    auto callback = std::move(tcp_callback_);
-    callback(ring_, std::move(stream));
-    return;
-  }
-  tcp_queue_.push_back(std::move(stream));
-}
-
-void TunnelListener::deliver_udp(std::shared_ptr<detail::UdpFlowState> flow) {
-  if (closed_) {
-    return;
-  }
-  if (udp_callback_) {
-    auto callback = std::move(udp_callback_);
-    callback(ring_, std::move(flow));
-    return;
-  }
-  udp_queue_.push_back(std::move(flow));
-}
-
-void TunnelListener::close() {
   if (closed_) {
     return;
   }
   closed_ = true;
-  if (tcp_callback_) {
-    auto callback = std::move(tcp_callback_);
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "listener closed")));
-  }
-  if (udp_callback_) {
-    auto callback = std::move(udp_callback_);
-    callback(ring_, tl::unexpected(make_error(ErrorOpcode::Closed, "listener closed")));
-  }
-  if (on_close_) {
-    on_close_();
-  }
+  event_.notify();
 }
 
-// ---------------------------------------------------------------------------
-// DerpServer
-// ---------------------------------------------------------------------------
-
-DerpServer::DerpServer(dojio::RingEngine& ring, NodePrivate key, PresharedKey psk, std::pmr::memory_resource* resource)
-    : ring_(ring), resource_(resource), key_(key), psk_(psk), clients_(resource) {}
-
-DerpServer::~DerpServer() { close(); }
-
-Result<void> DerpServer::start(std::uint32_t bind_address, std::uint16_t port, ConnectionHandler handler,
-                               ErrorHandler on_error) {
-  handler_ = std::move(handler);
-  on_error_ = std::move(on_error);
-
-  const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
-    return tl::unexpected(make_error(ErrorOpcode::IoFailure, "socket() failed", errno));
-  }
-  int one = 1;
-  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(bind_address);
-  address.sin_port = htons(port);
-  if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
-    const int saved = errno;
-    ::close(fd);
-    return tl::unexpected(make_error(ErrorOpcode::IoFailure, "bind() failed", saved));
-  }
-  if (::listen(fd, 128) != 0) {
-    const int saved = errno;
-    ::close(fd);
-    return tl::unexpected(make_error(ErrorOpcode::IoFailure, "listen() failed", saved));
-  }
-  socklen_t length = sizeof(address);
-  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) == 0) {
-    port_ = ntohs(address.sin_port);
-  } else {
-    port_ = port;
-  }
-  fd_ = dojio::FileDescriptor{fd};
-  accept_loop();
-  return {};
-}
-
-void DerpServer::accept_loop() {
-  if (closed_) {
-    return;
-  }
-  ring_.submit(
-      dojio::accept(fd_), [self = shared_from_this()](dojio::RingEngine&, dojio::Result<dojio::AcceptResult> result) {
-        if (self->closed_) {
-          return;
-        }
-        if (!result) {
-          if (self->on_error_) {
-            self->on_error_(from_dojio(result.error(), "accept"));
-          }
-          return;
-        }
-        auto connection = std::make_shared<AsyncConnection>(
-            self->ring_, result->fd, [](std::shared_ptr<AsyncConnection>, DerpFrame) {},
-            [](std::shared_ptr<AsyncConnection>) {}, self->resource_);
-        auto derp = std::make_shared<DerpConnection>(self->ring_, connection, true, self->key_, NodePublic{},
-                                                     self->psk_, self->resource_);
-        derp->set_relay_handler([self](NodePublic source, NodePublic dest, PmrVector<std::uint8_t> packet) {
-          self->route(source, dest, std::move(packet));
-        });
-        derp->set_ready_handler([self](std::shared_ptr<DerpConnection> conn, NodePublic client) {
-          log(LogLevel::Debug, "derp: test relay client {} registered", client.to_string());
-          self->clients_[client] = std::move(conn);
-        });
-        derp->set_close_handler([self, weak = std::weak_ptr<DerpConnection>(derp)](std::shared_ptr<DerpConnection>) {
-          if (auto locked = weak.lock()) {
-            self->remove(locked->remote_key());
-          }
-        });
-        derp->start();
-        if (self->handler_) {
-          self->handler_(derp);
-        }
-        self->accept_loop();
-      });
-}
-
-void DerpServer::close() {
-  if (closed_) {
-    return;
-  }
-  closed_ = true;
-  if (fd_) {
-    ::close(fd_.value());
-  }
-  auto clients = std::move(clients_);
-  clients_.clear();
-  for (auto& [client, connection] : clients) {
-    (void)client;
-    if (connection) {
-      connection->close();
-    }
-  }
-}
-
-void DerpServer::route(NodePublic source, NodePublic dest, PmrVector<std::uint8_t> packet) {
-  const auto it = clients_.find(dest);
-  if (it == clients_.end() || !it->second) {
-    log(LogLevel::Debug, "derp: test relay has no client for {} (source {})", dest.to_string(), source.to_string());
-    return;
-  }
-  it->second->send_packet_from(source, std::move(packet));
-}
-
-void DerpServer::remove(NodePublic client) {
-  clients_.erase(client);
-  for (auto& [key, connection] : clients_) {
-    (void)key;
-    if (connection) {
-      connection->send_peer_gone(client);
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// DerpClient
-// ---------------------------------------------------------------------------
-
-DerpClient::DerpClient(dojio::RingEngine& ring, NodePrivate key, NodePublic server_key, PresharedKey psk,
-                       std::pmr::memory_resource* resource)
-    : ring_(ring), resource_(resource), key_(key), server_key_(server_key), psk_(psk) {}
-
-DerpClient::~DerpClient() = default;
-
-void DerpClient::connect(dojio::Ipv4Endpoint endpoint, ReadyHandler on_ready, ErrorHandler on_error) {
-  log(LogLevel::Debug, "derp: connecting control channel to relay {}", endpoint_to_string(endpoint));
-  const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
-    on_error(make_error(ErrorOpcode::IoFailure, "socket() failed", errno));
-    return;
-  }
-  const dojio::FileDescriptor descriptor{fd};
-  ring_.submit(
-      dojio::connect(descriptor, endpoint),
-      [self = shared_from_this(), descriptor, endpoint, on_ready = std::move(on_ready),
-       on_error = std::move(on_error)](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> result) mutable {
-        if (self->closed_) {
-          ::close(descriptor.value());
-          return;
-        }
-        if (!result) {
-          ::close(descriptor.value());
-          on_error(from_dojio(result.error(), "connect DERP relay", endpoint_to_string(endpoint)));
-          return;
-        }
-        log(LogLevel::Debug, "derp: TCP connection to relay {} established", endpoint_to_string(endpoint));
-        auto connection = std::make_shared<AsyncConnection>(
-            self->ring_, descriptor, [](std::shared_ptr<AsyncConnection>, DerpFrame) {},
-            [](std::shared_ptr<AsyncConnection>) {}, self->resource_);
-        auto derp = std::make_shared<DerpConnection>(self->ring_, connection, false, self->key_, self->server_key_,
-                                                     self->psk_, self->resource_);
-        self->connection_ = derp;
-        derp->set_ready_handler(
-            [on_ready](std::shared_ptr<DerpConnection> conn, NodePublic) { on_ready(std::move(conn)); });
-        derp->start();
-      });
-}
-
-void DerpClient::close() {
-  closed_ = true;
-  if (connection_) {
-    connection_->close();
-    connection_.reset();
-  }
+void TunnelUdpFlow::detach_session() {
+  session_ = nullptr;
+  on_reset();
 }
 
 } // namespace tailpeer::detail

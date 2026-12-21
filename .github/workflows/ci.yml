@@ -1,21 +1,61 @@
-name: ci
+name: CI
 
 on:
   push:
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NIX_CONFIG: 'experimental-features = nix-command flakes'
+
+# Every job builds a target of the flake (flake.nix): the toolchain, the
+# dependency sources and the nixpkgs revision all come from flake.lock, and the
+# test targets run the ctest suite in their check phase.
 jobs:
-  build-and-test:
+  # (1) check the C++ formatting with the clang-format shipped by the flake
+  nix-format:
+    name: nix-format check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build pkg-config libsodium-dev libssl-dev
-      - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DTAILPEER_LTO=OFF
-      - name: Build
-        run: cmake --build build -j
-      - name: Test
-        run: ctest --test-dir build --output-on-failure
+      - uses: actions/checkout@v6
+      - uses: cachix/install-nix-action@v31
+      - name: Check formatting and fail if anything is reformatted
+        run: nix build -L .#formatCheck
+
+  # (2) build the library + CLI and run the test suite (check phase of the
+  # tests package) via nix
+  build-test:
+    name: build + tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/install-nix-action@v31
+      - name: Build and test via nix
+        run: nix build -L .#tailpeer .#tests
+
+  # (3) build and run the tests under AddressSanitizer (address and memory
+  # errors, including leaks)
+  sanitizer-address:
+    name: address sanitizer build + tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/install-nix-action@v31
+      - name: Build and test with AddressSanitizer via nix
+        run: nix build -L .#tailpeer-address-sanitizer
+
+  # (4) build and run the tests under UndefinedBehaviorSanitizer
+  sanitizer-undefined:
+    name: undefined sanitizer build + tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/install-nix-action@v31
+      - name: Build and test with UndefinedBehaviorSanitizer via nix
+        run: nix build -L .#tailpeer-undefined-sanitizer

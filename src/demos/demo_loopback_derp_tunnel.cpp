@@ -1,164 +1,146 @@
+// Loopback DERP tunnel demo: in-process DERP relay, server and client.
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include <dojio/ring_engine.hpp>
+#include <dojio/fiber.hpp>
 #include <fmt/format.h>
+
 #include <tailpeer/client.hpp>
 #include <tailpeer/server.hpp>
 
-#include "../tailpeer/tunnel.hpp"
-
-namespace {
-
-struct DemoState {
-  std::shared_ptr<tailpeer::Server> server;
-  std::shared_ptr<tailpeer::Client> client;
-  bool failed = false;
-};
-
-void fail(dojio::RingEngine& ring, const tailpeer::TailpeerError& error) {
-  fmt::print(stderr, "error: {}\n", error.message);
-  ring.request_stop();
-}
-
-} // namespace
+#include "../tests/test_relay_fixture.hpp"
 
 int main() {
-  auto engine_result = dojio::RingEngine::create();
-  if (!engine_result) {
-    fmt::print(stderr, "failed to create RingEngine\n");
-    return 1;
-  }
-  auto engine = std::move(*engine_result);
-  auto state = std::make_shared<DemoState>();
+  int exit_code = 0;
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      std::shared_ptr<tailpeer::Server> keep_server;
+      auto shutdown = [&]() {
+        if (keep_server) {
+          keep_server->close();
+        }
+        sw.cancel();
+      };
+      auto relay = tailpeer::test_support::TestRelay::create(sw, false);
+      if (!relay) {
+        fmt::print(stderr, "relay start failed\n");
+        exit_code = 1;
+        shutdown();
+        return;
+      }
+      tailpeer::ServerOptions server_options;
+      server_options.region = relay->region();
+      auto server_result = tailpeer::Server::start(sw, server_options);
+      if (!server_result) {
+        fmt::print(stderr, "server start failed: {}\n", server_result.error().message);
+        exit_code = 1;
+        shutdown();
+        return;
+      }
+      keep_server = std::make_shared<tailpeer::Server>(std::move(*server_result));
+      auto listener_result = keep_server->listen_tcp(1234);
+      if (!listener_result) {
+        fmt::print(stderr, "listen failed: {}\n", listener_result.error().message);
+        exit_code = 1;
+        shutdown();
+        return;
+      }
+      auto listener = std::make_shared<tailpeer::Listener>(std::move(*listener_result));
+      fmt::print("server address: {}\n", keep_server->tailcat_addr().str());
 
-  // A loopback demo still needs a relay to bootstrap from: start an explicit
-  // in-process DERP relay and inject its region. Production servers never do
-  // this; they use the public DERP map.
-  auto relay_key = tailpeer::NodePrivate::generate();
-  auto relay_psk = tailpeer::PresharedKey::generate();
-  auto relay = std::make_shared<tailpeer::detail::DerpServer>(*engine, relay_key, relay_psk);
-  auto relay_started = relay->start(0x7F000001U, 0, [](std::shared_ptr<tailpeer::detail::DerpConnection>) {}, {});
-  if (!relay_started) {
-    fmt::print(stderr, "relay start failed\n");
-    return 1;
-  }
-  tailpeer::DerpRegion region;
-  region.region_id = 1;
-  region.region_code = "demo";
-  region.region_name = "Demo";
-  tailpeer::DerpNode node;
-  node.name = "demo";
-  node.region_id = 1;
-  node.host_name = "127.0.0.1";
-  node.ipv4 = "127.0.0.1";
-  node.derp_port = static_cast<std::int32_t>(relay->port());
-  node.insecure_for_tests = true;
-  region.nodes.push_back(node);
-
-  tailpeer::ServerOptions server_options;
-  server_options.region = region;
-  auto server_result = tailpeer::Server::create(*engine, server_options);
-  if (!server_result) {
-    fmt::print(stderr, "server create failed: {}\n", server_result.error().message);
-    return 1;
-  }
-  state->server = std::shared_ptr<tailpeer::Server>(std::move(*server_result));
-
-  state->server->set_on_tcp([](dojio::RingEngine&, std::uint16_t, tailpeer::TcpStream stream) {
-    auto stream_state = std::make_shared<tailpeer::TcpStream>(std::move(stream));
-    auto buffer = std::vector<std::byte>(4096);
-    stream_state->read(
-        std::move(buffer),
-        [stream_state](dojio::RingEngine&, tailpeer::Result<dojio::ReadResult<std::vector<std::byte>>> result) {
-          if (!result || result->size == 0) {
-            stream_state->close();
+      sw.fork([listener] {
+        auto accepted = listener->accept_tcp();
+        if (!accepted) {
+          return;
+        }
+        tailpeer::TcpStream stream = std::move(*accepted);
+        std::vector<std::byte> buffer(4096);
+        for (;;) {
+          auto read = stream.read(buffer);
+          if (!read || *read == 0) {
+            break;
+          }
+          if (!stream.write(std::span<const std::byte>(buffer.data(), static_cast<std::size_t>(*read)))) {
+            stream.close();
             return;
           }
-          auto data = std::move(result->buffer);
-          data.resize(static_cast<std::size_t>(result->size));
-          stream_state->write(
-              std::move(data),
-              [stream_state](dojio::RingEngine&, tailpeer::Result<dojio::WriteResult<std::vector<std::byte>>> wr) {
-                if (!wr) {
-                  stream_state->close();
-                  return;
-                }
-                stream_state->close_write([](dojio::RingEngine&, tailpeer::Result<void>) {});
-              });
-        });
-  });
+        }
+        static_cast<void>(stream.close_write());
+      });
 
-  state->server->start([state](dojio::RingEngine& ring, tailpeer::Result<tailpeer::Addr> addr) {
-    if (!addr) {
-      fail(ring, addr.error());
-      return;
-    }
-    fmt::print("server address: {}\n", addr->str());
-    tailpeer::ClientOptions client_options;
-    client_options.server = *addr;
-    auto client_result = tailpeer::Client::create(ring, client_options);
-    if (!client_result) {
-      fail(ring, client_result.error());
-      return;
-    }
-    state->client = std::shared_ptr<tailpeer::Client>(std::move(*client_result));
-    state->client->ping([state](dojio::RingEngine& r, tailpeer::Result<tailpeer::PingResult> ping) {
+      tailpeer::ClientOptions client_options;
+      client_options.server = keep_server->tailcat_addr();
+      auto client_result = tailpeer::Client::connect(sw, client_options);
+      if (!client_result) {
+        fmt::print(stderr, "client connect failed: {}\n", client_result.error().message);
+        exit_code = 1;
+        shutdown();
+        return;
+      }
+      tailpeer::Client client = std::move(*client_result);
+      auto ping = client.ping();
       if (!ping) {
-        fail(r, ping.error());
+        fmt::print(stderr, "ping failed: {}\n", ping.error().message);
+        exit_code = 1;
+        client.close();
+        shutdown();
         return;
       }
       fmt::print("ping latency: {} us\n", std::chrono::duration_cast<std::chrono::microseconds>(ping->latency).count());
-      state->client->dial_tcp_port(1234, [state](dojio::RingEngine& r2, tailpeer::Result<tailpeer::TcpStream> stream) {
-        if (!stream) {
-          fail(r2, stream.error());
-          return;
+      auto stream_result = client.dial_tcp_port(1234);
+      if (!stream_result) {
+        fmt::print(stderr, "dial failed: {}\n", stream_result.error().message);
+        exit_code = 1;
+        client.close();
+        shutdown();
+        return;
+      }
+      tailpeer::TcpStream stream = std::move(*stream_result);
+      const std::string message = "hello over the tailpeer tunnel\n";
+      std::vector<std::byte> bytes(message.size());
+      std::memcpy(bytes.data(), message.data(), message.size());
+      if (!stream.write(bytes)) {
+        fmt::print(stderr, "write failed\n");
+        exit_code = 1;
+        stream.close();
+        client.close();
+        shutdown();
+        return;
+      }
+      static_cast<void>(stream.close_write());
+      std::string echoed;
+      std::vector<std::byte> buffer(4096);
+      while (true) {
+        auto read = stream.read(buffer);
+        if (!read) {
+          fmt::print(stderr, "read failed: {}\n", read.error().message);
+          exit_code = 1;
+          break;
         }
-        auto stream_state = std::make_shared<tailpeer::TcpStream>(std::move(*stream));
-        std::string message = "hello over the tailpeer tunnel\n";
-        auto bytes = std::vector<std::byte>(message.size());
-        std::memcpy(bytes.data(), message.data(), message.size());
-        stream_state->write(
-            std::move(bytes),
-            [stream_state](dojio::RingEngine& r3, tailpeer::Result<dojio::WriteResult<std::vector<std::byte>>> wr) {
-              if (!wr) {
-                fail(r3, wr.error());
-                return;
-              }
-              stream_state->close_write([](dojio::RingEngine&, tailpeer::Result<void>) {});
-              auto buffer = std::vector<std::byte>(4096);
-              stream_state->read(std::move(buffer),
-                                 [stream_state](dojio::RingEngine& r4,
-                                                tailpeer::Result<dojio::ReadResult<std::vector<std::byte>>> result) {
-                                   if (!result) {
-                                     fail(r4, result.error());
-                                     return;
-                                   }
-                                   auto data = std::move(result->buffer);
-                                   data.resize(static_cast<std::size_t>(result->size));
-                                   std::string text;
-                                   text.reserve(data.size());
-                                   for (const auto byte : data) {
-                                     text.push_back(static_cast<char>(byte));
-                                   }
-                                   fmt::print("echo: {}", text);
-                                   stream_state->close();
-                                   r4.request_stop();
-                                 });
-            });
-      });
+        if (*read == 0) {
+          break;
+        }
+        echoed.append(reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(*read));
+      }
+      if (exit_code == 0) {
+        fmt::print("echo: {}", echoed);
+      }
+      stream.close();
+      client.close();
+      keep_server->close();
+      sw.cancel();
     });
   });
-
-  engine->process(dojio::RingEngine::ProcessMode::Forever);
-  if (state->client) {
-    state->client->close();
+  if (!run) {
+    fmt::print(stderr, "scheduler error: {}\n", run.error().message);
+    return 1;
   }
-  state->server->close();
-  relay->close();
-  return 0;
+  return exit_code;
 }

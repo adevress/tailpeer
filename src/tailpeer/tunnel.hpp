@@ -1,87 +1,50 @@
 #pragma once
 
+/// Direct-style reliable tunnel session multiplexing TCP streams and UDP flows
+/// over an encrypted packet transport. No callbacks: every operation on
+/// TcpStream/UdpFlow/Listener parks the calling fiber until it can complete.
+
 #include <array>
 #include <chrono>
 #include <cstdint>
-#include <functional>
-#include <map>
-#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <span>
 #include <string>
 
-#include <dojio/fd.hpp>
-#include <dojio/ring_engine.hpp>
+#include <dojio/dojio_memory.hpp>
+#include <dojio/fiber.hpp>
+#include <dojio/socket.hpp>
 
 #include <tailpeer/addr.hpp>
-#include <tailpeer/derp_frame.hpp>
-#include <tailpeer/disco.hpp>
+#include <tailpeer/detail/fiber_sync.hpp>
 #include <tailpeer/error.hpp>
 #include <tailpeer/key.hpp>
-#include <tailpeer/magicsock.hpp>
-#include <tailpeer/meow.hpp>
 #include <tailpeer/netstack.hpp>
 #include <tailpeer/pmr.hpp>
 #include <tailpeer/stream.hpp>
 
 namespace tailpeer::detail {
 
-/// Largest encrypted tunnel packet sent in one UDP datagram: upstream tailcat's
-/// MaxUDPPayload (tailcat.go), i.e. the tunnel MTU (1280) minus the IPv6 and UDP
-/// headers. Sending more would require IP fragmentation, which firewalls, NATs
-/// and CGNATs commonly drop.
-inline constexpr std::size_t k_max_udp_datagram = k_max_udp_payload;
-/// Wire overhead per encrypted stream packet, counting every field added on the
-/// way to a UDP datagram:
-///   8-byte session epoch (in the clear)
-/// + 8-byte AEAD counter (in the clear)
-/// + 9-byte tunnel frame header (type, stream id, length)
-/// + 8-byte DataSeq sequence number
-/// + 16-byte AEAD authentication tag
-/// A full-MTU segment must fit `k_max_udp_datagram` exactly; missing any field
-/// here makes the datagram exceed tailcat's 1232-byte MaxUDPPayload, which the
-/// kernel rejects or firewalls drop. The "tunnel frames fit the tunnel MTU" test
-/// locks this in (it caught the missing sequence field).
-inline constexpr std::size_t k_tunnel_frame_overhead = 16U + 9U + 8U + 16U;
-/// Largest application chunk carried by one Data frame.
-inline constexpr std::size_t k_max_tunnel_data = k_max_udp_datagram - k_tunnel_frame_overhead;
+inline constexpr std::uint64_t k_max_udp_datagram = k_max_udp_payload;
+inline constexpr std::uint64_t k_tunnel_frame_overhead = 16U + 9U + 8U + 16U;
+inline constexpr std::uint64_t k_max_tunnel_data = k_max_udp_datagram - k_tunnel_frame_overhead;
+inline constexpr std::uint64_t k_max_tunnel_datagram = k_max_udp_datagram - (16U + 9U + 16U);
 
-/// Largest UDP-flow datagram payload that fits one tunnel datagram: a Datagram
-/// frame carries no DataSeq field, so only the 16-byte AEAD header, the 9-byte
-/// frame header and the 16-byte AEAD tag are added. Anything larger would be
-/// fragmented or dropped on the direct path.
-inline constexpr std::size_t k_max_tunnel_datagram = k_max_udp_datagram - (16U + 9U + 16U);
-
-// ---------------------------------------------------------------------------
-// Reliable stream transport parameters.
-//
-// Upstream tailcat runs SSH/SFTP over TCP provided by its userspace netstack
-// (tailscale.com/wgengine/netstack: gVisor TCP) on top of WireGuard packets that
-// magicsock carries over direct UDP or DERP. This build has no gVisor: the tunnel
-// stream layer is the netstack equivalent (see netstack.hpp), so it must provide
-// the sequencing, retransmission and flow control that TCP provides upstream.
-// The values below follow the usual TCP starting points (10*MSS initial window,
-// 64 KiB slow-start threshold, 256 KiB window) and upstream's 1280-byte MTU.
-// ---------------------------------------------------------------------------
-/// Maximum stream payload per DataSeq frame (one UDP datagram).
-inline constexpr std::size_t k_stream_mss = k_max_tunnel_data;
-/// Advertised receive window (flow control): bounds in-flight data so the peer
-/// never overruns our UDP socket buffers, as TCP's window does upstream.
-inline constexpr std::size_t k_stream_recv_window = 256U * 1024U;
-/// Producer backpressure: the pending write callback is deferred above the high
-/// water mark and released below the low water mark.
-inline constexpr std::size_t k_stream_send_high_water = 256U * 1024U;
-inline constexpr std::size_t k_stream_send_low_water = 64U * 1024U;
-/// Initial congestion window / slow-start threshold (TCP Reno).
-inline constexpr std::size_t k_stream_initial_cwnd = 10U * k_stream_mss;
-inline constexpr std::size_t k_stream_ssthresh = 64U * 1024U;
-inline constexpr std::size_t k_stream_max_cwnd = 1024U * 1024U;
-/// Retransmission timer: base RTO, exponential backoff ceiling, retry limit
-/// (after which the stream is reset, like a TCP that gave up).
+inline constexpr std::uint64_t k_stream_mss = k_max_tunnel_data;
+inline constexpr std::uint64_t k_stream_recv_window = 256U * 1024U;
+inline constexpr std::uint64_t k_stream_send_low_water = 64U * 1024U;
+inline constexpr std::uint64_t k_stream_initial_cwnd = 10U * k_stream_mss;
+inline constexpr std::uint64_t k_stream_ssthresh = 64U * 1024U;
+inline constexpr std::uint64_t k_stream_max_cwnd = 1024U * 1024U;
 inline constexpr auto k_stream_initial_rto = std::chrono::milliseconds{200};
 inline constexpr auto k_stream_max_rto = std::chrono::seconds{5};
 inline constexpr std::uint32_t k_stream_max_retransmits = 12;
+inline constexpr std::uint64_t k_max_streams_per_session = 1024;
+inline constexpr std::uint64_t k_max_flows_per_session = 1024;
+inline constexpr std::uint64_t k_max_out_of_order_segments = 512;
+inline constexpr std::uint64_t k_max_udp_flow_queue = 256;
+inline constexpr std::uint64_t k_max_listener_backlog = 256;
 
 enum class TunnelFrameType : std::uint8_t {
   OpenTcp = 1,
@@ -93,14 +56,8 @@ enum class TunnelFrameType : std::uint8_t {
   Reset = 7,
   Datagram = 8,
   CloseUdp = 9,
-  /// Sequence-numbered stream data: u64 seq (BE) followed by the bytes.
-  /// Sequences are byte offsets, exactly like TCP, so a stream survives loss,
-  /// reordering and a mid-stream switch between the direct UDP and DERP paths.
   DataSeq = 10,
-  /// Cumulative ACK for a stream: u64 next expected seq (BE) + u32 receive
-  /// window in bytes (BE).
   Ack = 11,
-  /// End of stream at u64 final seq (BE); consumes one sequence number.
   FinSeq = 12,
 };
 
@@ -123,213 +80,73 @@ encode_tunnel_frame(const TunnelFrame& frame, std::pmr::memory_resource* resourc
 [[nodiscard]] Result<TunnelFrame> decode_tunnel_frame(std::span<const std::uint8_t> bytes,
                                                       std::pmr::memory_resource* resource = default_resource());
 
-class AsyncConnection;
-class DerpConnection;
+/// Abstract packet sink: delivers one encrypted tunnel datagram. Implemented by
+/// magicsock (direct UDP + DERP fallback) and by test links.
+class PacketTransport {
+public:
+  virtual ~PacketTransport() = default;
+  [[nodiscard]] virtual Result<void> send_packet(PmrVector<std::uint8_t> payload) = 0;
+  virtual void close() {}
+};
+
 class TunnelSession;
 class TunnelStream;
 class TunnelUdpFlow;
 class TunnelListener;
 
-/// A raw framed TCP connection driven by dojio.
-class AsyncConnection : public std::enable_shared_from_this<AsyncConnection> {
+/// Reliable multiplexed tunnel session (single-owner, non-copyable).
+class TunnelSession {
 public:
-  using FrameHandler = std::function<void(std::shared_ptr<AsyncConnection>, DerpFrame)>;
-  using CloseHandler = std::function<void(std::shared_ptr<AsyncConnection>)>;
-
-  AsyncConnection(dojio::RingEngine& ring, dojio::FileDescriptor fd, FrameHandler on_frame, CloseHandler on_close,
-                  std::pmr::memory_resource* resource = default_resource());
-  ~AsyncConnection();
-
-  void start();
-  void send_frame(DerpFrameType type, PmrVector<std::uint8_t> payload);
-  void close();
-  [[nodiscard]] bool closed() const noexcept { return closed_; }
-
-private:
-  friend class DerpConnection;
-
-  void read_loop();
-  void write_loop();
-  void fail();
-
-  dojio::RingEngine& ring_;
-  dojio::FileDescriptor fd_;
-  std::pmr::memory_resource* resource_;
-  FrameHandler on_frame_;
-  CloseHandler on_close_;
-  DerpFrameParser parser_;
-  PmrDeque<PmrVector<std::uint8_t>> write_queue_;
-  bool closed_ = false;
-  bool writing_ = false;
-};
-
-/// DERP handshake + packet framing on top of AsyncConnection.
-class DerpConnection : public std::enable_shared_from_this<DerpConnection> {
-public:
-  using ReadyHandler = std::function<void(std::shared_ptr<DerpConnection>, NodePublic)>;
-  using PacketHandler = std::function<void(std::shared_ptr<DerpConnection>, PmrVector<std::uint8_t>)>;
-  using MeowedHandler = std::function<void(std::shared_ptr<DerpConnection>)>;
-  using MeowHandler = std::function<void(std::shared_ptr<DerpConnection>, MeowPing)>;
-  using CloseHandler = std::function<void(std::shared_ptr<DerpConnection>)>;
-  /// Relay routing: (source key, destination key, packet). Set on the relay
-  /// side of a DerpServer so that packets are forwarded between client
-  /// connections instead of being delivered to one endpoint.
-  using RelayHandler = std::function<void(NodePublic source, NodePublic dest, PmrVector<std::uint8_t> packet)>;
-
-  DerpConnection(dojio::RingEngine& ring, std::shared_ptr<AsyncConnection> connection, bool is_server,
-                 NodePrivate local_key, NodePublic expected_remote, PresharedKey psk,
-                 std::pmr::memory_resource* resource = default_resource());
-  ~DerpConnection();
-
-  void start();
-  void send_packet(PmrVector<std::uint8_t> payload);
-  /// Relay side only: sends a RecvPacket whose source key is `source`.
-  void send_packet_from(const NodePublic& source, PmrVector<std::uint8_t> payload);
-  /// Relay side only: notifies this peer that `peer` disconnected.
-  /// Relay-side: tell this client that `peer` left the relay. `reason` is the
-  /// DERP PeerGone reason byte (0 Disconnected, 1 NotHere).
-  void send_peer_gone(const NodePublic& peer, std::uint8_t reason = 0U);
-  void send_ping(std::array<std::uint8_t, 8> payload);
-  void close();
-
-  void set_ready_handler(ReadyHandler handler) { on_ready_ = std::move(handler); }
-  void set_relay_handler(RelayHandler handler) { on_relay_ = std::move(handler); }
-  void set_packet_handler(PacketHandler handler) { on_packet_ = std::move(handler); }
-  void set_meowed_handler(MeowedHandler handler) { on_meowed_ = std::move(handler); }
-  void set_meow_handler(MeowHandler handler) { on_meow_ = std::move(handler); }
-  void set_close_handler(CloseHandler handler) { on_close_ = std::move(handler); }
-
-  [[nodiscard]] bool ready() const noexcept { return ready_; }
-  /// True when the peer announced itself as this relay's home connection
-  /// (FrameNotePreferred 0x07). Used by tests to pin the wire behaviour.
-  [[nodiscard]] bool note_preferred_received() const noexcept { return note_preferred_received_; }
-  [[nodiscard]] NodePublic remote_key() const noexcept { return remote_key_; }
-  [[nodiscard]] NodePublic local_key() const noexcept { return local_key_.public_key(); }
-  [[nodiscard]] bool is_server() const noexcept { return is_server_; }
-
-private:
-  void handle_frame(DerpFrame frame);
-  void send_meowed();
-
-  dojio::RingEngine& ring_;
-  std::pmr::memory_resource* resource_;
-  std::shared_ptr<AsyncConnection> connection_;
-  bool is_server_ = false;
-  NodePrivate local_key_;
-  NodePublic expected_remote_;
-  PresharedKey psk_;
-  NodePublic remote_key_;
-  bool ready_ = false;
-  bool note_preferred_received_ = false;
-  ReadyHandler on_ready_;
-  PacketHandler on_packet_;
-  MeowedHandler on_meowed_;
-  MeowHandler on_meow_;
-  RelayHandler on_relay_;
-  CloseHandler on_close_;
-};
-
-/// Abstract packet transport for a tunnel session: the same AEAD-framed tunnel
-/// packets are carried either by the DERP control channel or by magicsock's
-/// direct UDP path (instructions/udp-hole-punching.md §F.1), so path promotion is
-/// seamless.
-class PacketTransport {
-public:
-  virtual ~PacketTransport() = default;
-  virtual void send_packet(PmrVector<std::uint8_t> payload) = 0;
-  virtual void close() {}
-};
-
-/// PacketTransport over the DERP relay connection (control channel + fallback).
-class DerpTransport : public PacketTransport {
-public:
-  explicit DerpTransport(std::shared_ptr<DerpConnection> connection) : connection_(std::move(connection)) {}
-  void send_packet(PmrVector<std::uint8_t> payload) override {
-    if (connection_) {
-      connection_->send_packet(std::move(payload));
-    }
-  }
-  void close() override {
-    if (connection_) {
-      connection_->close();
-    }
-  }
-  [[nodiscard]] std::shared_ptr<DerpConnection> connection() const noexcept { return connection_; }
-
-private:
-  std::shared_ptr<DerpConnection> connection_;
-};
-
-/// PacketTransport over magicsock: direct UDP when the path is active, DERP
-/// fallback otherwise (the path-selection rule lives in Magicsock::send_packet).
-class MagicsockTransport : public PacketTransport {
-public:
-  MagicsockTransport(MagicsockPtr magicsock, NodePublic peer) : magicsock_(std::move(magicsock)), peer_(peer) {}
-  void send_packet(PmrVector<std::uint8_t> payload) override {
-    if (auto ms = magicsock_) {
-      ms->send_packet(peer_, std::move(payload));
-    }
-  }
-  void close() override {}
-  [[nodiscard]] MagicsockPtr magicsock() const noexcept { return magicsock_; }
-  [[nodiscard]] NodePublic peer() const noexcept { return peer_; }
-
-private:
-  MagicsockPtr magicsock_;
-  NodePublic peer_;
-};
-
-/// A tunnel session multiplexes streams and datagrams over a PacketTransport.
-class TunnelSession : public std::enable_shared_from_this<TunnelSession> {
-public:
-  using TcpHandler = std::function<void(std::uint16_t, class TcpStream)>;
-  using UdpHandler = std::function<void(std::uint16_t, class UdpFlow)>;
-  using TcpForwardHandler = std::function<void(IpEndpoint, class TcpStream)>;
-  using UdpForwardHandler = std::function<void(IpEndpoint, class UdpFlow)>;
-
-  TunnelSession(dojio::RingEngine& ring, std::shared_ptr<DerpConnection> connection, NodePublic local_key,
-                NodePublic remote_key, PresharedKey psk, std::pmr::memory_resource* resource = default_resource());
-  TunnelSession(dojio::RingEngine& ring, std::shared_ptr<PacketTransport> transport, NodePublic local_key,
-                NodePublic remote_key, PresharedKey psk, std::pmr::memory_resource* resource = default_resource());
+  TunnelSession(PacketTransport& transport, NodePublic local_key, NodePublic remote_key, PresharedKey psk,
+                std::pmr::memory_resource* resource = default_resource());
   ~TunnelSession();
 
-  void set_handlers(TcpHandler on_tcp, UdpHandler on_udp, TcpForwardHandler on_tcp_forward,
-                    UdpForwardHandler on_udp_forward);
-  void register_listener(std::uint16_t port, std::shared_ptr<TunnelListener> listener);
-  void unregister_listener(std::uint16_t port);
+  TunnelSession(const TunnelSession&) = delete;
+  TunnelSession& operator=(const TunnelSession&) = delete;
 
-  Result<class TcpStream> open_tcp(std::uint16_t port);
-  Result<class TcpStream> open_tcp_forward(IpEndpoint endpoint);
-  Result<class UdpFlow> open_udp(std::uint16_t port);
-  Result<class UdpFlow> open_udp_forward(IpEndpoint endpoint);
+  void register_tcp_listener(std::uint16_t port, dojio::SharedValue<TunnelListener> listener);
+  void unregister_tcp_listener(std::uint16_t port);
+  void register_udp_listener(std::uint16_t port, dojio::SharedValue<TunnelListener> listener);
+  void unregister_udp_listener(std::uint16_t port);
+  void register_listener(std::uint16_t port, dojio::SharedValue<TunnelListener> listener) {
+    register_tcp_listener(port, std::move(listener));
+  }
+  void unregister_listener(std::uint16_t port) { unregister_tcp_listener(port); }
+
+  [[nodiscard]] Result<TcpStream> open_tcp(std::uint16_t port);
+  [[nodiscard]] Result<TcpStream> open_tcp_forward(IpEndpoint endpoint);
+  [[nodiscard]] Result<UdpFlow> open_udp(std::uint16_t port);
+  [[nodiscard]] Result<UdpFlow> open_udp_forward(IpEndpoint endpoint);
 
   void handle_payload(PmrVector<std::uint8_t> payload);
   void send_frame(const TunnelFrame& frame);
   void close();
 
-  [[nodiscard]] dojio::RingEngine& ring() noexcept { return ring_; }
+  /// Drives retransmission / FIN timers; called periodically by the owner's
+  /// timer fiber (or explicitly by tests).
+  void tick();
+
   [[nodiscard]] NodePublic local_key() const noexcept { return local_key_; }
   [[nodiscard]] NodePublic remote_key() const noexcept { return remote_key_; }
   [[nodiscard]] dojio::Ipv6Endpoint local_ula() const noexcept { return tc_addr_for_key(local_key_); }
   [[nodiscard]] dojio::Ipv6Endpoint remote_ula() const noexcept { return tc_addr_for_key(remote_key_); }
   [[nodiscard]] bool closed() const noexcept { return closed_; }
-  [[nodiscard]] std::size_t active_streams() const noexcept { return streams_.size(); }
-  [[nodiscard]] std::size_t active_flows() const noexcept { return flows_.size(); }
-  [[nodiscard]] std::shared_ptr<PacketTransport> transport() const noexcept { return transport_; }
-  /// Random per-instance session epoch. It is mixed into the AEAD nonce (so a
-  /// recreated session never reuses a nonce under the same static PSK) and lets
-  /// the peer detect a recreated session and reset its replay window.
+  /// True once at least one authenticated tunnel frame has been received from
+  /// the peer.
+  [[nodiscard]] bool authenticated() const noexcept { return authenticated_; }
+  [[nodiscard]] std::uint64_t active_streams() const noexcept;
+  [[nodiscard]] std::uint64_t active_flows() const noexcept;
   [[nodiscard]] std::uint64_t send_epoch() const noexcept { return send_epoch_; }
+  [[nodiscard]] bool is_retired_epoch(std::uint64_t epoch) const noexcept;
+  void retire_epoch(std::uint64_t epoch) noexcept;
 
 private:
   friend class TunnelStream;
   friend class TunnelUdpFlow;
   friend class TunnelListener;
 
-  void send_data(std::uint32_t id, std::span<const std::uint8_t> bytes);
   void send_data_seq(std::uint32_t id, std::uint64_t seq, std::span<const std::uint8_t> bytes);
   void send_ack(std::uint32_t id, std::uint64_t next_seq, std::uint32_t window);
-  void send_fin(std::uint32_t id);
   void send_fin_seq(std::uint32_t id, std::uint64_t final_seq);
   void send_reset(std::uint32_t id);
   void send_datagram(std::uint32_t id, std::span<const std::uint8_t> bytes);
@@ -337,9 +154,8 @@ private:
   void send_wire(PmrVector<std::uint8_t> bytes);
   std::uint32_t next_id();
 
-  dojio::RingEngine& ring_;
+  PacketTransport* transport_;
   std::pmr::memory_resource* resource_;
-  std::shared_ptr<PacketTransport> transport_;
   NodePublic local_key_;
   NodePublic remote_key_;
   PresharedKey psk_;
@@ -347,56 +163,52 @@ private:
   std::uint32_t next_id_ = 1;
   std::uint64_t send_counter_ = 0;
   std::uint64_t send_epoch_ = 1;
-  /// Replay window over the AEAD counters carried in the clear in front of each
-  /// encrypted frame (WireGuard transport-header equivalent): the direct UDP
-  /// path may lose or reorder packets, so the receiver must not rely on an
-  /// implicit counter that would desynchronise on the first loss.
+  std::array<std::uint8_t, 32> send_key_{};
+  std::uint32_t id_direction_bit_ = 0;
+  std::array<std::uint64_t, 64> retired_epochs_{};
+  std::uint32_t retired_epoch_count_ = 0;
+  std::uint32_t retired_epoch_next_ = 0;
   std::uint64_t recv_highest_counter_ = 0;
   std::uint64_t recv_counter_bitmap_ = 0;
-  /// Epoch of the session whose frames the replay window tracks. A frame with a
-  /// different epoch means the peer recreated its session (e.g. after a DERP
-  /// flap), so the window is reset instead of silently dropping every frame.
   std::uint64_t recv_epoch_ = 0;
+  std::array<std::uint8_t, 32> recv_key_{};
   bool recv_epoch_valid_ = false;
-  PmrMap<std::uint32_t, std::shared_ptr<TunnelStream>> streams_;
-  PmrMap<std::uint32_t, std::shared_ptr<TunnelUdpFlow>> flows_;
-  PmrMap<std::uint16_t, std::shared_ptr<TunnelListener>> listeners_;
-  TcpHandler on_tcp_;
-  UdpHandler on_udp_;
-  TcpForwardHandler on_tcp_forward_;
-  UdpForwardHandler on_udp_forward_;
+  bool authenticated_ = false;
+  PmrMap<std::uint32_t, dojio::SharedValue<TunnelStream>> streams_;
+  PmrMap<std::uint32_t, dojio::SharedValue<TunnelUdpFlow>> flows_;
+  PmrMap<std::uint16_t, dojio::SharedValue<TunnelListener>> tcp_listeners_;
+  PmrMap<std::uint16_t, dojio::SharedValue<TunnelListener>> udp_listeners_;
 };
 
-class TunnelStream : public detail::StreamState, public std::enable_shared_from_this<TunnelStream> {
+/// Incoming/outgoing TCP stream implementation (reliable ordered byte stream).
+class TunnelStream : public StreamState {
 public:
-  TunnelStream(dojio::RingEngine& ring, std::shared_ptr<TunnelSession> session, std::uint32_t id,
-               dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote, NodePublic peer,
-               std::pmr::memory_resource* resource = default_resource());
+  TunnelStream(TunnelSession* session, std::uint32_t id, dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote,
+               NodePublic peer, std::pmr::memory_resource* resource = default_resource());
   ~TunnelStream() override = default;
 
-  dojio::OperationId read_bytes(PmrVector<std::byte> buffer, ReadCallback callback) override;
-  dojio::OperationId write_bytes(PmrVector<std::byte> bytes, WriteCallback callback) override;
-  void close_write(CloseWriteCallback callback) override;
+  [[nodiscard]] Result<std::uint64_t> read(std::span<std::byte> buffer) override;
+  [[nodiscard]] Result<void> write(std::span<const std::byte> bytes) override;
+  [[nodiscard]] Result<void> close_write() override;
   void close() override;
   [[nodiscard]] dojio::Ipv6Endpoint local_endpoint() const noexcept override { return local_; }
   [[nodiscard]] dojio::Ipv6Endpoint remote_endpoint() const noexcept override { return remote_; }
   [[nodiscard]] NodePublic peer_key() const noexcept override { return peer_; }
 
-  void on_data(std::span<const std::uint8_t> bytes);
   void on_data_seq(std::uint64_t seq, std::span<const std::uint8_t> bytes);
   void on_ack(std::uint64_t next_seq, std::uint32_t window);
-  void on_fin();
   void on_fin_seq(std::uint64_t final_seq);
   void on_reset();
+  void detach_session();
+  void on_tick(std::chrono::steady_clock::time_point now);
   [[nodiscard]] std::uint32_t id() const noexcept { return id_; }
+  [[nodiscard]] bool is_closed() const noexcept { return closed_; }
 
 private:
-  /// One queued outbound segment, retained until it is acknowledged so it can
-  /// be retransmitted.
   struct SendSegment {
     SendSegment() = default;
-    SendSegment(std::uint64_t sequence, std::size_t size, std::pmr::memory_resource* resource)
-        : seq(sequence), bytes(size, resource) {}
+    SendSegment(std::uint64_t sequence, std::uint64_t size, std::pmr::memory_resource* resource)
+        : seq(sequence), bytes(static_cast<std::size_t>(size), resource) {}
 
     std::uint64_t seq = 0;
     PmrVector<std::uint8_t> bytes;
@@ -405,23 +217,16 @@ private:
     std::chrono::steady_clock::time_point sent_at{};
   };
 
-  void satisfy_read();
-  void fail_pending(ErrorOpcode opcode);
   void enqueue(std::span<const std::uint8_t> bytes);
   void pump();
-  void send_segment(SendSegment& segment);
   void transmit_ack();
-  void arm_retransmit_timer();
-  void cancel_retransmit_timer();
-  void on_retransmit_timeout();
-  void flush_pending_write();
   void deliver_in_order();
-  [[nodiscard]] std::size_t buffered_bytes() const noexcept;
+  void fail_waiters(ErrorOpcode opcode, std::string_view message);
+  [[nodiscard]] std::uint64_t buffered_bytes() const noexcept;
   [[nodiscard]] std::uint32_t receive_window() const noexcept;
 
-  dojio::RingEngine& ring_;
   std::pmr::memory_resource* resource_;
-  std::weak_ptr<TunnelSession> session_;
+  TunnelSession* session_ = nullptr;
   std::uint32_t id_ = 0;
   dojio::Ipv6Endpoint local_{};
   dojio::Ipv6Endpoint remote_{};
@@ -429,51 +234,44 @@ private:
   PmrDeque<PmrVector<std::uint8_t>> read_queue_;
   bool eof_ = false;
   bool closed_ = false;
-  bool read_pending_ = false;
-  PmrVector<std::byte> pending_buffer_;
-  ReadCallback pending_callback_;
+  ErrorOpcode error_opcode_ = ErrorOpcode::Closed;
+  std::string error_message_{};
+  FiberEvent read_event_{};
+  FiberEvent write_event_{};
 
-  // Sender state.
-  std::uint64_t send_next_seq_ = 0;  ///< next byte offset to assign to new data
-  std::uint64_t send_acked_seq_ = 0; ///< first byte not yet acknowledged
-  std::size_t inflight_bytes_ = 0;
-  std::size_t peer_window_ = k_stream_recv_window;
-  std::size_t cwnd_ = k_stream_initial_cwnd;
-  std::size_t ssthresh_ = k_stream_ssthresh;
+  std::uint64_t send_next_seq_ = 0;
+  std::uint64_t send_acked_seq_ = 0;
+  std::uint64_t peer_window_ = k_stream_recv_window;
+  std::uint64_t cwnd_ = k_stream_initial_cwnd;
+  std::uint64_t ssthresh_ = k_stream_ssthresh;
   std::chrono::nanoseconds rto_ = k_stream_initial_rto;
   PmrDeque<SendSegment> send_segments_;
+  bool pumping_ = false;
   bool fin_queued_ = false;
   bool fin_in_flight_ = false;
+  bool fin_acked_ = false;
   std::uint64_t fin_seq_ = 0;
   std::uint32_t fin_retransmits_ = 0;
   std::chrono::steady_clock::time_point fin_sent_at_{};
-  dojio::OperationId retransmit_timer_{};
-  std::uint64_t retransmit_generation_ = 0;
   std::uint32_t duplicate_acks_ = 0;
-  std::uint64_t acks_received_ = 0;
-  std::uint64_t acks_stale_ = 0;
-  std::uint64_t segments_sent_ = 0;
-  bool write_pending_ = false;
-  WriteCallback pending_write_callback_;
-  std::uint64_t pending_write_count_ = 0;
+  std::optional<std::uint64_t> fast_recovery_seq_{};
 
-  // Receiver state.
-  std::uint64_t recv_next_seq_ = 0; ///< next in-order byte offset expected
+  std::uint64_t recv_next_seq_ = 0;
   PmrMap<std::uint64_t, PmrVector<std::uint8_t>> recv_out_of_order_;
-  std::size_t recv_buffered_ = 0; ///< received but not yet read by the application
+  std::uint64_t recv_buffered_ = 0;
   std::uint32_t recv_since_ack_ = 0;
   std::optional<std::uint64_t> peer_fin_seq_{};
 };
 
-class TunnelUdpFlow : public detail::UdpFlowState {
+/// Userspace UDP flow over the tunnel.
+class TunnelUdpFlow : public UdpFlowState {
 public:
-  TunnelUdpFlow(dojio::RingEngine& ring, std::shared_ptr<TunnelSession> session, std::uint32_t id,
-                dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote, NodePublic peer,
-                std::pmr::memory_resource* resource = default_resource());
+  TunnelUdpFlow(TunnelSession* session, std::uint32_t id, dojio::Ipv6Endpoint local, dojio::Ipv6Endpoint remote,
+                NodePublic peer, std::pmr::memory_resource* resource = default_resource());
   ~TunnelUdpFlow() override = default;
 
-  dojio::OperationId recv_datagram(PmrVector<std::byte> buffer, ReadCallback callback) override;
-  dojio::OperationId send_datagram(PmrVector<std::byte> bytes, WriteCallback callback) override;
+  [[nodiscard]] Result<std::uint64_t> receive(std::span<std::byte> buffer) override;
+  [[nodiscard]] Result<void> send(std::span<const std::byte> bytes) override;
   void close() override;
   [[nodiscard]] dojio::Ipv6Endpoint local_endpoint() const noexcept override { return local_; }
   [[nodiscard]] dojio::Ipv6Endpoint remote_endpoint() const noexcept override { return remote_; }
@@ -481,113 +279,45 @@ public:
 
   void on_datagram(std::span<const std::uint8_t> bytes);
   void on_reset();
+  void detach_session();
 
 private:
-  void satisfy_read();
-
-  dojio::RingEngine& ring_;
   std::pmr::memory_resource* resource_;
-  std::weak_ptr<TunnelSession> session_;
+  TunnelSession* session_ = nullptr;
   std::uint32_t id_ = 0;
   dojio::Ipv6Endpoint local_{};
   dojio::Ipv6Endpoint remote_{};
   NodePublic peer_{};
   PmrDeque<PmrVector<std::uint8_t>> datagrams_;
   bool closed_ = false;
-  bool read_pending_ = false;
-  PmrVector<std::byte> pending_buffer_;
-  ReadCallback pending_callback_;
+  FiberEvent event_{};
 };
 
-class TunnelListener : public detail::ListenerState {
+/// Tunnel listener queueing accepted streams/flows.
+class TunnelListener : public ListenerState {
 public:
-  TunnelListener(dojio::RingEngine& ring, std::uint16_t port, std::pmr::memory_resource* resource = default_resource());
+  explicit TunnelListener(std::uint16_t port, std::pmr::memory_resource* resource = default_resource())
+      : port_(port), tcp_queue_(resource, k_max_listener_backlog), udp_queue_(resource, k_max_listener_backlog) {}
   ~TunnelListener() override = default;
 
-  dojio::OperationId accept_tcp(TcpAcceptCallback callback) override;
-  dojio::OperationId accept_udp(UdpAcceptCallback callback) override;
+  [[nodiscard]] Result<TcpStream> accept_tcp() override { return tcp_queue_.pop(); }
+  [[nodiscard]] Result<UdpFlow> accept_udp() override { return udp_queue_.pop(); }
   [[nodiscard]] std::uint16_t port() const noexcept override { return port_; }
-  void close() override;
+  void close() override {
+    closed_ = true;
+    tcp_queue_.close();
+    udp_queue_.close();
+  }
 
-  void deliver_tcp(std::shared_ptr<detail::StreamState> stream);
-  void deliver_udp(std::shared_ptr<detail::UdpFlowState> flow);
-  void set_close_handler(std::function<void()> handler) { on_close_ = std::move(handler); }
+  [[nodiscard]] bool deliver_tcp(TcpStream stream) { return tcp_queue_.push(std::move(stream)); }
+  [[nodiscard]] bool deliver_udp(UdpFlow flow) { return udp_queue_.push(std::move(flow)); }
+  [[nodiscard]] bool closed() const noexcept { return closed_; }
 
 private:
-  dojio::RingEngine& ring_;
-  std::pmr::memory_resource* resource_;
   std::uint16_t port_ = 0;
   bool closed_ = false;
-  TcpAcceptCallback tcp_callback_;
-  UdpAcceptCallback udp_callback_;
-  PmrDeque<std::shared_ptr<detail::StreamState>> tcp_queue_;
-  PmrDeque<std::shared_ptr<detail::UdpFlowState>> udp_queue_;
-  std::function<void()> on_close_;
+  FiberChannel<TcpStream> tcp_queue_;
+  FiberChannel<UdpFlow> udp_queue_;
 };
-
-/// A direct DERP server listening on 127.0.0.1:<port>.
-class DerpServer : public std::enable_shared_from_this<DerpServer> {
-public:
-  using ConnectionHandler = std::function<void(std::shared_ptr<DerpConnection>)>;
-  using ErrorHandler = std::function<void(TailpeerError)>;
-
-  DerpServer(dojio::RingEngine& ring, NodePrivate key, PresharedKey psk,
-             std::pmr::memory_resource* resource = default_resource());
-  ~DerpServer();
-
-  /// Binds the relay listener on `bind_address` (host byte order; 0 = all
-  /// interfaces) and starts accepting on the ring. The local relay forwards
-  /// SendPacket frames between connected clients by destination node key, so
-  /// it behaves like a real DERP relay for loopback tests.
-  Result<void> start(std::uint32_t bind_address, std::uint16_t port, ConnectionHandler handler, ErrorHandler on_error);
-  void close();
-  [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
-
-private:
-  void accept_loop();
-  void route(NodePublic source, NodePublic dest, PmrVector<std::uint8_t> packet);
-  void remove(NodePublic client);
-
-  dojio::RingEngine& ring_;
-  std::pmr::memory_resource* resource_;
-  NodePrivate key_;
-  PresharedKey psk_;
-  dojio::FileDescriptor fd_;
-  std::uint16_t port_ = 0;
-  bool closed_ = false;
-  ConnectionHandler handler_;
-  ErrorHandler on_error_;
-  PmrMap<NodePublic, std::shared_ptr<DerpConnection>> clients_;
-};
-
-/// A client-side direct DERP connection.
-class DerpClient : public std::enable_shared_from_this<DerpClient> {
-public:
-  using ReadyHandler = std::function<void(std::shared_ptr<DerpConnection>)>;
-  using ErrorHandler = std::function<void(TailpeerError)>;
-
-  DerpClient(dojio::RingEngine& ring, NodePrivate key, NodePublic server_key, PresharedKey psk,
-             std::pmr::memory_resource* resource = default_resource());
-  ~DerpClient();
-
-  void connect(dojio::Ipv4Endpoint endpoint, ReadyHandler on_ready, ErrorHandler on_error);
-  void close();
-
-private:
-  dojio::RingEngine& ring_;
-  std::pmr::memory_resource* resource_;
-  NodePrivate key_;
-  NodePublic server_key_;
-  PresharedKey psk_;
-  bool closed_ = false;
-  std::shared_ptr<DerpConnection> connection_;
-};
-
-} // namespace tailpeer::detail
-
-namespace tailpeer::detail {
-
-/// Number of currently active streams in a tunnel session (used by drain_tcp).
-inline std::size_t active_stream_count(const TunnelSession& session) { return session.active_streams(); }
 
 } // namespace tailpeer::detail

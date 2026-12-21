@@ -7,5 +7,6 @@ Name: tailpeer
 Description: Async peer-to-peer WireGuard and DERP tunnel library on Dojio
 Version: 0.1.0
 Requires: dojio
+Requires.private: kiwaii
 Cflags: -I${includedir}
 Libs: -L${libdir} -ltailpeer

@@ -1,14 +1,13 @@
 #include <tailpeer/filter.hpp>
 
 #include <algorithm>
+#include <array>
 
 namespace tailpeer {
 namespace {
 
 constexpr std::uint8_t k_next_header_tcp = 6;
 constexpr std::uint8_t k_next_header_udp = 17;
-constexpr std::uint8_t k_next_header_ipv6 = 41;
-constexpr std::uint8_t k_next_header_fragment = 44;
 
 bool port_in_ranges(std::uint16_t port, std::span<const PortRange> ranges) {
   for (const auto& range : ranges) {
@@ -65,7 +64,10 @@ bool PacketFilter::admits(std::span<const std::uint8_t> packet) const {
   const bool to_server =
       std::equal(parsed->destination.address.begin(), parsed->destination.address.end(), server_ula_.address.begin());
   if (to_server) {
-    if (port_in_ranges(*port, served_tcp_ranges) || port_in_ranges(*port, served_udp_ranges)) {
+    if (parsed->next_header == k_next_header_tcp && port_in_ranges(*port, served_tcp_ranges)) {
+      return true;
+    }
+    if (parsed->next_header == k_next_header_udp && port_in_ranges(*port, served_udp_ranges)) {
       return true;
     }
     for (const auto listener_port : listener_ports) {

@@ -54,6 +54,17 @@ TEST_CASE("PacketFilter admits served and listener ports") {
   CHECK(filter.admits(make_ipv6_tcp_packet(destination, 8080)));
   CHECK(filter.admits(make_ipv6_tcp_packet(destination, 22)));
   CHECK_FALSE(filter.admits(make_ipv6_tcp_packet(destination, 9000)));
+
+  // UDP packet to a TCP-only served port must be rejected, and vice versa.
+  auto udp_8080 = make_ipv6_tcp_packet(destination, 8080);
+  udp_8080[6] = k_ipv6_next_udp;
+  CHECK_FALSE(filter.admits(udp_8080));
+
+  filter.set_served_udp_ranges({PortRange{5000, 5010}});
+  auto udp_5005 = make_ipv6_tcp_packet(destination, 5005);
+  udp_5005[6] = k_ipv6_next_udp;
+  CHECK(filter.admits(udp_5005));
+  CHECK_FALSE(filter.admits(make_ipv6_tcp_packet(destination, 5005)));
 }
 
 TEST_CASE("PacketFilter allows exit-node traffic only when enabled") {

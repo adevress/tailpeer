@@ -54,10 +54,13 @@ public:
   [[nodiscard]] bool next_is_null() const noexcept;
 
 private:
+  static constexpr std::uint32_t k_max_skip_depth = 32;
+
   Result<std::uint8_t> peek();
   Result<std::uint8_t> take();
   Result<std::uint64_t> head(std::uint8_t& major);
   Result<std::uint64_t> read_uint_value(std::uint8_t additional);
+  Result<void> skip_depth(std::uint32_t depth);
 
   std::span<const std::uint8_t> data_{};
   std::size_t pos_ = 0;

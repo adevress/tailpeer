@@ -1,5 +1,15 @@
 # Tailpeer Design Overview
 
+> **Effio migration note:** the current implementation is built on the direct-style
+> `dojio::effio` fiber API and the kiwaii effect-based HTTP/DNS/TLS API. Operations
+> are ordinary functions called inside fibers (e.g. `Client::connect(Switch&)`,
+> `client.ping()`, `TcpStream::read/write`, `Listener::accept_tcp`, `Server::start`);
+> there are no callback or continuation APIs. Lifecycle fibers are forked into the
+> `dojio::effio::Switch` passed to `Client::connect` / `Server::start`. Callback
+> references and `RingEngine` snippets later in this historical design document are
+> superseded by that API.
+
+
 `libtailpeer` is a C++20, fully-asynchronous (dojio / `io_uring`, single-threaded
 share-nothing) reimplementation of Tailscale's **tailcat**: a peer-to-peer
 encrypted tunnel between exactly two parties. There are two roles:
@@ -215,8 +225,8 @@ Where each is used:
   frame bearing the new epoch has been authenticated. Decryption
   failure → frame silently dropped. Even though the DERP server terminates TCP,
   it only sees ciphertext; metadata (which node keys talk, sizes, timing) is
-  visible to it. With a zero PSK (`--psk=false` equivalent) this inner layer is
-  skipped (`if (!psk_.is_zero())`).
+  visible to it. An address without a preshared key is rejected: the tunnel is
+  never run in cleartext mode.
 - **Disco / NAT hole-punching (codec)** — envelope
   `"TS💬" + sender DiscoPublic + 24B nonce + crypto_box(...)` where the box key
   is `HSalsa20(0, X25519(my_disco_priv, peer_disco_pub))` (`disco.cpp`

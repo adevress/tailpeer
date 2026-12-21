@@ -1,125 +1,102 @@
-// Tailpeer listen/connect example -- server side.
-//
-//   ./listen_connect_server [port]
-//
-// Creates a tailpeer Server, reserves a userspace TCP port with
-// `Server::listen_tcp()` (the "listen" half of the API), prints its `tc...`
-// address, and then accepts connections one at a time.  Every accepted
-// connection is treated as a byte stream and echoed straight back until the
-// peer half-closes.
-//
-// Run it first, copy the printed address, then in another terminal:
-//
-//   ./listen_connect_client <server-address> [port] [message]
-//
-// Both processes must be able to reach the public DERP relay selected from
-// the DERP map (https://tailcat.dev/derpmap.json by default).
+// Tailpeer listen/connect example -- direct-style server side.
 
-#include <cstddef>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <functional>
 #include <memory>
-#include <string>
+#include <string_view>
 #include <vector>
 
-#include <dojio/ring_engine.hpp>
+#include <dojio/fiber.hpp>
 #include <fmt/format.h>
+
 #include <tailpeer/server.hpp>
 
 namespace {
 
 using namespace tailpeer;
 
-// Per-connection application logic: read a chunk, write it straight back, and
-// re-arm.  dojio never blocks the ring thread, so every step is a callback.
-void echo(const std::shared_ptr<TcpStream>& stream) {
-  auto buffer = std::vector<std::byte>(16 * 1024);
-  stream->read(
-      std::move(buffer), [stream](dojio::RingEngine&, Result<dojio::ReadResult<std::vector<std::byte>>> result) {
-        if (!result || result->size == 0) {
-          // Read error or clean EOF (peer called close_write): drop the stream.
-          stream->close();
-          return;
-        }
-        auto data = std::move(result->buffer);
-        data.resize(static_cast<std::size_t>(result->size));
-        stream->write(std::move(data),
-                      [stream](dojio::RingEngine&, Result<dojio::WriteResult<std::vector<std::byte>>> write_result) {
-                        if (!write_result) {
-                          stream->close();
-                          return;
-                        }
-                        echo(stream); // arm the next read
-                      });
-      });
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
-  const std::uint16_t port =
-      argc > 1 ? static_cast<std::uint16_t>(std::stoul(argv[1])) : static_cast<std::uint16_t>(1234);
-
-  auto engine_result = dojio::RingEngine::create();
-  if (!engine_result) {
-    fmt::print(stderr, "failed to create RingEngine\n");
-    return EXIT_FAILURE;
+  std::uint16_t port = 1234;
+  if (argc > 1) {
+    const std::string_view port_text(argv[1]);
+    std::uint32_t parsed = 0;
+    const auto [ptr, ec] = std::from_chars(port_text.data(), port_text.data() + port_text.size(), parsed);
+    if (ec != std::errc{} || ptr != port_text.data() + port_text.size() || parsed > 65535U) {
+      fmt::print(stderr, "invalid port: {}\n", port_text);
+      return EXIT_FAILURE;
+    }
+    port = static_cast<std::uint16_t>(parsed);
   }
-  auto engine = std::move(*engine_result);
-
-  ServerOptions options;
-  auto server_result = Server::create(*engine, options);
-  if (!server_result) {
-    fmt::print(stderr, "failed to create server: {}\n", server_result.error().message);
-    return EXIT_FAILURE;
-  }
-  auto server = std::shared_ptr<Server>(std::move(*server_result));
-
-  // ---- listen side ------------------------------------------------
-  // Reserve a port on the server's tailnet address.  A Listener takes
-  // precedence over `Server::set_on_tcp` for that port.
-  auto listener_result = server->listen_tcp(port);
-  if (!listener_result) {
-    fmt::print(stderr, "listen_tcp({}) failed: {}\n", port, listener_result.error().message);
-    return EXIT_FAILURE;
-  }
-  auto listener = std::make_shared<Listener>(std::move(*listener_result));
-
-  // Accept loop: the listener holds at most one pending accept, so re-arm
-  // after every connection (or after an error).
-  auto accept = std::make_shared<std::function<void()>>();
-  *accept = [listener, accept]() {
-    listener->accept_tcp([listener, accept](dojio::RingEngine&, Result<TcpStream> stream) {
-      if (!stream) {
-        if (stream.error().opcode != ErrorOpcode::Closed) {
-          fmt::print(stderr, "accept failed: {}\n", stream.error().message);
-        }
+  int exit_code = 0;
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
+    std::shared_ptr<Server> keep_server;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      auto server_result = Server::start(sw, ServerOptions{});
+      if (!server_result) {
+        fmt::print(stderr, "server failed to start: {}\n", server_result.error().message);
+        exit_code = 1;
         return;
       }
-      fmt::print("accepted connection from {}\n", stream->peer_key().to_string());
-      echo(std::make_shared<TcpStream>(std::move(*stream)));
-      (*accept)(); // ready for the next connection
+      keep_server = std::make_shared<Server>(std::move(*server_result));
+      auto listener_result = keep_server->listen_tcp(port);
+      if (!listener_result) {
+        fmt::print(stderr, "listen_tcp({}) failed: {}\n", port, listener_result.error().message);
+        keep_server->close();
+        sw.cancel();
+        exit_code = 1;
+        return;
+      }
+      auto listener = std::make_shared<Listener>(std::move(*listener_result));
+      fmt::print("listening on tailnet port {}\n", port);
+      fmt::print("server address: {}\n", keep_server->tailcat_addr().str());
+      std::fflush(stdout);
+      auto active = std::make_shared<std::uint64_t>(0U);
+      constexpr std::uint64_t k_max_connections = 64U;
+      dojio::effio::Switch* sw_ptr = &sw;
+      sw_ptr->fork([listener, sw_ptr, active] {
+        while (true) {
+          auto accepted = listener->accept_tcp();
+          if (!accepted) {
+            return;
+          }
+          if (*active >= k_max_connections) {
+            accepted->close();
+            continue;
+          }
+          *active += 1U;
+          sw_ptr->fork([stream = std::move(*accepted), active]() mutable {
+            struct Guard {
+              std::shared_ptr<std::uint64_t> count;
+              ~Guard() {
+                if (*count > 0U) {
+                  *count -= 1U;
+                }
+              }
+            } guard{active};
+            std::vector<std::byte> buffer(16 * 1024);
+            while (true) {
+              auto read = stream.read(buffer);
+              if (!read || *read == 0) {
+                static_cast<void>(stream.close_write());
+                return;
+              }
+              if (!stream.write(std::span<const std::byte>(buffer.data(), static_cast<std::size_t>(*read)))) {
+                stream.close();
+                return;
+              }
+            }
+          });
+        }
+      });
     });
-  };
-  (*accept)();
-
-  // `start()` completes once the server is reachable and yields the address a
-  // peer needs in order to connect.
-  server->start([port](dojio::RingEngine& ring, Result<Addr> addr) {
-    if (!addr) {
-      fmt::print(stderr, "server failed to start: {}\n", addr.error().message);
-      ring.request_stop();
-      return;
-    }
-    fmt::print("listening on tailnet port {}\n", port);
-    fmt::print("server address: {}\n", addr->str());
-    fmt::print("run: ./listen_connect_client {} {}\n", addr->str(), port);
-    std::fflush(stdout); // make the address visible even when stdout is a pipe
   });
-
-  engine->process(dojio::RingEngine::ProcessMode::Forever);
-  server->close();
-  return EXIT_SUCCESS;
+  if (!run) {
+    fmt::print(stderr, "scheduler error: {}\n", run.error().message);
+    return EXIT_FAILURE;
+  }
+  return exit_code;
 }

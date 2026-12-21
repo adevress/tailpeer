@@ -1,8 +1,7 @@
 #include <tailpeer/key.hpp>
+#include <tailpeer/secure_zero.hpp>
 
 #include <array>
-#include <cctype>
-#include <cstring>
 
 #include "crypto.hpp"
 
@@ -103,21 +102,38 @@ std::string DiscoPublic::to_string() const { return std::string(k_disco_public_p
 
 bool DiscoPublic::is_zero() const noexcept { return is_zero_bytes(raw_); }
 
-NodePrivate::NodePrivate(KeyBytes raw) noexcept : raw_(clamp_x25519_scalar(raw)) {}
+NodePrivate::NodePrivate(KeyBytes raw) noexcept : raw_(clamp_x25519_scalar(raw)) { secure_zero(raw); }
+
+NodePrivate::NodePrivate(NodePrivate&& other) noexcept : raw_(other.raw_) { secure_zero(other.raw_); }
+
+NodePrivate& NodePrivate::operator=(NodePrivate&& other) noexcept {
+  if (this != &other) {
+    secure_zero(raw_);
+    raw_ = other.raw_;
+    secure_zero(other.raw_);
+  }
+  return *this;
+}
+
+NodePrivate::~NodePrivate() noexcept { secure_zero(raw_); }
 
 NodePrivate NodePrivate::generate() {
   crypto::ensure_initialized();
   KeyBytes raw{};
   crypto::random_bytes(raw);
-  return NodePrivate{raw};
+  NodePrivate key{raw};
+  secure_zero(raw);
+  return key;
 }
 
 Result<NodePrivate> NodePrivate::parse(std::string_view text) {
-  const auto raw = parse_hex_key(text, k_node_private_prefix, "privkey");
+  auto raw = parse_hex_key(text, k_node_private_prefix, "privkey");
   if (!raw) {
     return tl::unexpected(raw.error());
   }
-  return NodePrivate{*raw};
+  NodePrivate key{*raw};
+  secure_zero(*raw);
+  return key;
 }
 
 std::string NodePrivate::to_string() const { return std::string(k_node_private_prefix) + to_hex(raw_); }
@@ -135,27 +151,46 @@ DiscoPublic NodePrivate::disco_public_key() const noexcept {
 }
 
 DiscoPrivate disco_private_for_node(const NodePrivate& node) noexcept {
-  const auto digest = crypto::hmac_sha256(
+  auto digest = crypto::hmac_sha256(
       node.raw(),
       std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(k_disco_label.data()), k_disco_label.size()));
-  return DiscoPrivate{KeyBytes{digest}};
+  DiscoPrivate key{KeyBytes{digest}};
+  secure_zero(digest);
+  return key;
 }
 
-DiscoPrivate::DiscoPrivate(KeyBytes raw) noexcept : raw_(clamp_x25519_scalar(raw)) {}
+DiscoPrivate::DiscoPrivate(KeyBytes raw) noexcept : raw_(clamp_x25519_scalar(raw)) { secure_zero(raw); }
+
+DiscoPrivate::DiscoPrivate(DiscoPrivate&& other) noexcept : raw_(other.raw_) { secure_zero(other.raw_); }
+
+DiscoPrivate& DiscoPrivate::operator=(DiscoPrivate&& other) noexcept {
+  if (this != &other) {
+    secure_zero(raw_);
+    raw_ = other.raw_;
+    secure_zero(other.raw_);
+  }
+  return *this;
+}
+
+DiscoPrivate::~DiscoPrivate() noexcept { secure_zero(raw_); }
 
 DiscoPrivate DiscoPrivate::generate() {
   crypto::ensure_initialized();
   KeyBytes raw{};
   crypto::random_bytes(raw);
-  return DiscoPrivate{raw};
+  DiscoPrivate key{raw};
+  secure_zero(raw);
+  return key;
 }
 
 Result<DiscoPrivate> DiscoPrivate::parse(std::string_view text) {
-  const auto raw = parse_hex_key(text, k_disco_private_prefix, "discopriv");
+  auto raw = parse_hex_key(text, k_disco_private_prefix, "discopriv");
   if (!raw) {
     return tl::unexpected(raw.error());
   }
-  return DiscoPrivate{*raw};
+  DiscoPrivate key{*raw};
+  secure_zero(*raw);
+  return key;
 }
 
 std::string DiscoPrivate::to_string() const { return std::string(k_disco_private_prefix) + to_hex(raw_); }
@@ -164,6 +199,21 @@ bool DiscoPrivate::is_zero() const noexcept { return is_zero_bytes(raw_); }
 
 DiscoPublic DiscoPrivate::public_key() const noexcept { return DiscoPublic{KeyBytes{crypto::x25519_public(raw_)}}; }
 
+PresharedKey::PresharedKey(KeyBytes raw) noexcept : raw_(raw) { secure_zero(raw); }
+
+PresharedKey::PresharedKey(PresharedKey&& other) noexcept : raw_(other.raw_) { secure_zero(other.raw_); }
+
+PresharedKey& PresharedKey::operator=(PresharedKey&& other) noexcept {
+  if (this != &other) {
+    secure_zero(raw_);
+    raw_ = other.raw_;
+    secure_zero(other.raw_);
+  }
+  return *this;
+}
+
+PresharedKey::~PresharedKey() noexcept { secure_zero(raw_); }
+
 PresharedKey PresharedKey::generate() {
   crypto::ensure_initialized();
   KeyBytes raw{};
@@ -171,15 +221,19 @@ PresharedKey PresharedKey::generate() {
   if (is_zero_bytes(raw)) {
     raw[0] = 1;
   }
-  return PresharedKey{raw};
+  PresharedKey key{raw};
+  secure_zero(raw);
+  return key;
 }
 
 Result<PresharedKey> PresharedKey::parse(std::string_view text) {
-  const auto raw = parse_hex_key(text, k_psk_prefix, "psk");
+  auto raw = parse_hex_key(text, k_psk_prefix, "psk");
   if (!raw) {
     return tl::unexpected(raw.error());
   }
-  return PresharedKey{*raw};
+  PresharedKey key{*raw};
+  secure_zero(*raw);
+  return key;
 }
 
 std::string PresharedKey::to_string() const { return std::string(k_psk_prefix) + to_hex(raw_); }
@@ -188,10 +242,12 @@ bool PresharedKey::is_zero() const noexcept { return is_zero_bytes(raw_); }
 
 PresharedKey PresharedKey::for_hybrid() const noexcept {
   KeyBytes raw = raw_;
-  for (std::size_t i = 16; i < raw.size(); i += 1) {
+  for (std::uint64_t i = 16; i < raw.size(); i += 1) {
     raw[i] = 0;
   }
-  return PresharedKey{raw};
+  PresharedKey key{raw};
+  secure_zero(raw);
+  return key;
 }
 
 bool PresharedKey::operator==(const PresharedKey& other) const noexcept {

@@ -1,7 +1,7 @@
 #include "blake2s.hpp"
 
 #include <algorithm>
-#include <cstring>
+#include <sodium.h>
 
 namespace tailpeer::crypto {
 namespace {
@@ -44,13 +44,22 @@ inline void g(std::array<std::uint32_t, 16>& v, std::size_t a, std::size_t b, st
 namespace detail {
 
 Blake2sState::Blake2sState(std::span<const std::uint8_t> key) {
+  // RFC 7693 limits BLAKE2s keys to 32 bytes; clamp defensively so copying
+  // into the 64-byte input block can never overflow.
+  const std::size_t key_len = std::min<std::size_t>(key.size(), 32U);
   h_ = k_iv;
-  h_[0] ^= 0x01010000U ^ (static_cast<std::uint32_t>(key.size()) << 8U) ^ static_cast<std::uint32_t>(output_size_);
-  if (!key.empty()) {
+  h_[0] ^= 0x01010000U ^ (static_cast<std::uint32_t>(key_len) << 8U) ^ static_cast<std::uint32_t>(output_size_);
+  if (key_len > 0U) {
     std::array<std::uint8_t, 64> block{};
-    std::copy(key.begin(), key.end(), block.begin());
+    std::copy_n(key.begin(), key_len, block.begin());
     update(std::span<const std::uint8_t>(block.data(), block.size()));
+    sodium_memzero(block.data(), block.size());
   }
+}
+
+Blake2sState::~Blake2sState() {
+  sodium_memzero(h_.data(), h_.size() * sizeof(std::uint32_t));
+  sodium_memzero(buffer_.data(), buffer_.size());
 }
 
 void Blake2sState::update(std::span<const std::uint8_t> data) {
@@ -146,7 +155,11 @@ Blake2sDigest hmac_blake2s_digest(std::span<const std::uint8_t> key, std::span<c
   detail::Blake2sState outer_state;
   outer_state.update(outer);
   outer_state.update(inner_digest);
-  return outer_state.final();
+  const auto result = outer_state.final();
+  sodium_memzero(key_block.data(), key_block.size());
+  sodium_memzero(inner.data(), inner.size());
+  sodium_memzero(outer.data(), outer.size());
+  return result;
 }
 
 } // namespace tailpeer::crypto

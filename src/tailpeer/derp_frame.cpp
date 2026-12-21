@@ -1,9 +1,10 @@
 #include <tailpeer/derp_frame.hpp>
 
 #include <algorithm>
-#include <cstring>
+#include <limits>
 
 #include "crypto.hpp"
+#include "endian.hpp"
 
 namespace tailpeer {
 namespace {
@@ -12,34 +13,35 @@ namespace {
 // Streaming reads that leave a partial frame behind would otherwise grow the
 // buffer monotonically.
 constexpr std::size_t k_compact_threshold = 64U * 1024U;
+// Upper bound on a single DERP frame payload (Tailscale DERP packets are <= 64 KiB;
+// 1 MiB leaves generous room for control frames while preventing multi-MiB DoS).
+constexpr std::uint32_t k_max_derp_frame_size = 1U * 1024U * 1024U;
 
-void put_u32(PmrVector<std::uint8_t>& out, std::uint32_t value) {
-  out.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>((value >> 16U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
-  out.push_back(static_cast<std::uint8_t>(value & 0xFFU));
-}
-
-std::uint32_t read_u32(std::span<const std::uint8_t> data, std::size_t offset) {
-  return (static_cast<std::uint32_t>(data[offset]) << 24U) | (static_cast<std::uint32_t>(data[offset + 1U]) << 16U) |
-         (static_cast<std::uint32_t>(data[offset + 2U]) << 8U) | static_cast<std::uint32_t>(data[offset + 3U]);
-}
+using detail::put_be32;
+using detail::read_be32;
 
 } // namespace
 
 PmrVector<std::uint8_t> encode_derp_frame(DerpFrameType type, std::span<const std::uint8_t> payload,
                                           std::pmr::memory_resource* resource) {
   PmrVector<std::uint8_t> out(resource);
-  out.reserve(5U + payload.size());
+  const std::size_t bounded = std::min<std::size_t>(payload.size(), std::numeric_limits<std::uint32_t>::max());
+  out.reserve(5U + bounded);
   out.push_back(static_cast<std::uint8_t>(type));
-  put_u32(out, static_cast<std::uint32_t>(payload.size()));
-  out.insert(out.end(), payload.begin(), payload.end());
+  put_be32(out, static_cast<std::uint32_t>(bounded));
+  out.insert(out.end(), payload.begin(), payload.begin() + static_cast<std::ptrdiff_t>(bounded));
   return out;
 }
 
 Result<PmrVector<DerpFrame>> DerpFrameParser::feed(std::span<const std::uint8_t> bytes,
                                                    std::pmr::memory_resource* resource) {
   if (!bytes.empty()) {
+    const std::size_t pending = buffer_.size() - offset_;
+    if (bytes.size() > (2U * k_max_derp_frame_size) - std::min<std::size_t>(pending, 2U * k_max_derp_frame_size)) {
+      buffer_.clear();
+      offset_ = 0;
+      return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "DERP frame buffer overflow"));
+    }
     // Let insert() grow the buffer geometrically: reserving exactly
     // size()+bytes.size() on every chunk made accumulation quadratic when a
     // large frame arrived in many small reads.
@@ -50,8 +52,10 @@ Result<PmrVector<DerpFrame>> DerpFrameParser::feed(std::span<const std::uint8_t>
   std::size_t count = 0;
   std::size_t scan = offset_;
   while (buffer_.size() - scan >= 5U) {
-    const std::uint32_t length = read_u32(buffer_, scan + 1U);
-    if (length > 16U * 1024U * 1024U) {
+    const std::uint32_t length = read_be32(buffer_, scan + 1U);
+    if (length > k_max_derp_frame_size) {
+      buffer_.clear();
+      offset_ = 0;
       return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "DERP frame too large"));
     }
     if (buffer_.size() - scan - 5U < length) {
@@ -65,8 +69,10 @@ Result<PmrVector<DerpFrame>> DerpFrameParser::feed(std::span<const std::uint8_t>
   std::size_t offset = offset_;
   while (buffer_.size() - offset >= 5U) {
     const auto type = static_cast<DerpFrameType>(buffer_[offset]);
-    const std::uint32_t length = read_u32(buffer_, offset + 1U);
-    if (length > 16U * 1024U * 1024U) {
+    const std::uint32_t length = read_be32(buffer_, offset + 1U);
+    if (length > k_max_derp_frame_size) {
+      buffer_.clear();
+      offset_ = 0;
       return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "DERP frame too large"));
     }
     if (buffer_.size() - offset - 5U < length) {
@@ -164,6 +170,9 @@ Result<PmrVector<std::uint8_t>> encode_derp_server_info(const NodePrivate& serve
   const auto box = crypto::crypto_box_encrypt(
       std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(json.data()), json.size()), nonce,
       client_public.raw(), server_private.raw(), resource);
+  if (box.empty()) {
+    return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "server info crypto_box failed"));
+  }
   PmrVector<std::uint8_t> payload(resource);
   payload.reserve(24U + box.size());
   payload.insert(payload.end(), nonce.begin(), nonce.end());
@@ -207,19 +216,6 @@ Result<std::pair<NodePublic, PmrVector<std::uint8_t>>> decode_derp_packet(std::s
   KeyBytes raw{};
   std::copy(payload.begin(), payload.begin() + 32, raw.begin());
   return std::make_pair(NodePublic{raw}, PmrVector<std::uint8_t>(payload.begin() + 32, payload.end(), resource));
-}
-
-PmrVector<std::uint8_t> encode_derp_ping(std::span<const std::uint8_t, 8> data, std::pmr::memory_resource* resource) {
-  return PmrVector<std::uint8_t>(data.begin(), data.end(), resource);
-}
-
-Result<std::array<std::uint8_t, 8>> decode_derp_ping(std::span<const std::uint8_t> payload) {
-  if (payload.size() != 8U) {
-    return tl::unexpected(make_error(ErrorOpcode::DerpProtocol, "DERP ping must be 8 bytes"));
-  }
-  std::array<std::uint8_t, 8> out{};
-  std::copy(payload.begin(), payload.end(), out.begin());
-  return out;
 }
 
 } // namespace tailpeer

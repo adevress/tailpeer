@@ -2,11 +2,10 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 
-#include <dojio/ring_engine.hpp>
-#include <dojio/socket.hpp>
-#include <dojio/timer.hpp>
+#include <dojio/fiber.hpp>
 #include <fmt/format.h>
 #include <kiwaii/http/server.hpp>
 
@@ -19,141 +18,148 @@ namespace {
 constexpr std::string_view k_map_json =
     R"({"Regions":{"42":{"RegionID":42,"RegionCode":"test","RegionName":"Test","Nodes":[{"Name":"42a","RegionID":42,"HostName":"relay.example","IPv4":"192.0.2.10","STUNPort":3478,"DERPPort":443}]}}})";
 
-Result<DerpMap> run_fetch(dojio::RingEngine& engine, detail::DerpMapFetchOptions options) {
-  bool done = false;
-  Result<DerpMap> result = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
-  detail::fetch_derp_map(engine, std::move(options), [&done, &result](Result<DerpMap> fetched) {
-    done = true;
-    result = std::move(fetched);
-  });
-  auto timed_out = std::make_shared<bool>(false);
-  engine.submit(dojio::Timer{std::chrono::seconds{5}},
-                [timed_out](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) { *timed_out = true; });
-  while (!done && !*timed_out) {
-    engine.process(dojio::RingEngine::ProcessMode::WaitOnce);
+kiwaii::http::ServerResponseBuilder make_response(const std::string& body, std::string_view etag = {}) {
+  kiwaii::http::ServerResponseBuilder response;
+  response.status = kiwaii::http::Status::Ok;
+  response.headers.set(kiwaii::http::header_names::content_type, "application/json");
+  if (!etag.empty()) {
+    response.headers.set("ETag", etag);
   }
-  if (!done) {
-    result = tl::unexpected(make_error(ErrorOpcode::Timeout, "DERP map fetch did not complete"));
+  response.body = std::pmr::string(body);
+  return response;
+}
+
+Result<DerpMap> run_fetch_on_switch(dojio::effio::Switch& sw, detail::DerpMapFetchOptions options) {
+  auto fetched = std::make_shared<std::optional<Result<DerpMap>>>();
+  sw.fork([fetched, options]() mutable { *fetched = detail::fetch_derp_map(options); });
+  // wait for the fetch fiber to complete by yielding until fetched is set
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{6};
+  while (!fetched->has_value() && std::chrono::steady_clock::now() < deadline) {
+    if (!dojio::effio::sleep(std::chrono::milliseconds{5})) {
+      return tl::unexpected(make_error(ErrorOpcode::Cancelled, "DERP map fetch cancelled"));
+    }
   }
-  return result;
+  if (!fetched->has_value()) {
+    return tl::unexpected(make_error(ErrorOpcode::Timeout, "DERP map fetch did not complete"));
+  }
+  if (!(*fetched)->has_value()) {
+    return tl::unexpected((*fetched)->error());
+  }
+  return std::move(**fetched);
 }
 
 } // namespace
 
 TEST_CASE("DERP map fetch goes through the kiwaii HTTP client and sends Tailcat-Mode") {
-  auto engine_result = dojio::RingEngine::create();
-  REQUIRE(engine_result.has_value());
-  auto engine = std::move(*engine_result);
-
   std::string seen_mode;
-  kiwaii::http::ServerOptions server_options;
-  server_options.max_connections = 8;
-  kiwaii::http::HttpServer http(
-      *engine, dojio::Ipv4Endpoint::loopback(0),
-      [&seen_mode](const kiwaii::http::Request& request, kiwaii::http::Response& response) {
-        if (const auto mode = request.header("Tailcat-Mode")) {
-          seen_mode = std::string(*mode);
-        }
-        response.status = kiwaii::http::Status::Ok;
-        response.headers.set("Content-Type", "application/json");
-        response.headers.set("ETag", "\"tailpeer-test\"");
-        response.body = k_map_json;
-      },
-      server_options);
-  REQUIRE(http.start());
-
-  bool done = false;
-  Result<DerpMap> fetched = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
-  detail::DerpMapFetchOptions options;
-  options.url = fmt::format("http://127.0.0.1:{}/derpmap.json", http.port());
-  options.for_server = true;
-  detail::fetch_derp_map(*engine, options, [&done, &fetched](Result<DerpMap> result) {
-    done = true;
-    fetched = std::move(result);
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 512}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      std::optional<kiwaii::http::HttpServer> http;
+      kiwaii::http::ServerOptions server_options;
+      server_options.max_connections = 8;
+      auto listen = kiwaii::http::HttpServer::listen(dojio::Ipv4Endpoint::loopback(0), server_options);
+      REQUIRE(listen.has_value());
+      http.emplace(std::move(*listen));
+      const std::uint16_t port = http->port();
+      auto* http_ptr = &*http;
+      bool served_done = false;
+      sw.fork([http_ptr, &served_done, &seen_mode] {
+        static_cast<void>(http_ptr->serve([&seen_mode](const kiwaii::http::Request& req) {
+          if (const auto mode = req.header("Tailcat-Mode")) {
+            seen_mode = std::string(*mode);
+          }
+          return make_response(std::string(k_map_json));
+        }));
+        served_done = true;
+      });
+      detail::DerpMapFetchOptions options;
+      options.url = fmt::format("http://127.0.0.1:{}/derpmap.json", port);
+      options.for_server = true;
+      auto fetched = run_fetch_on_switch(sw, options);
+      REQUIRE(fetched.has_value());
+      CHECK(seen_mode == "server");
+      const auto* region = fetched->region(42);
+      REQUIRE(region != nullptr);
+      REQUIRE(region->nodes.size() == 1U);
+      CHECK(region->nodes.front().ipv4 == "192.0.2.10");
+      CHECK(region->nodes.front().stun_port == 3478);
+      http_ptr->stop();
+      const auto stop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+      while (!served_done && std::chrono::steady_clock::now() < stop_deadline) {
+        static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{2}));
+      }
+      sw.cancel();
+    });
   });
-
-  bool timed_out = false;
-  engine->submit(dojio::Timer{std::chrono::seconds{5}},
-                 [&timed_out, &engine](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {
-                   timed_out = true;
-                   engine->request_stop();
-                 });
-  while (!done && !timed_out) {
-    engine->process(dojio::RingEngine::ProcessMode::WaitOnce);
-  }
-
-  REQUIRE(done);
-  REQUIRE(fetched.has_value());
-  CHECK(seen_mode == "server");
-  const auto* region = fetched->region(42);
-  REQUIRE(region != nullptr);
-  REQUIRE(region->nodes.size() == 1U);
-  CHECK(region->nodes.front().ipv4 == "192.0.2.10");
-  CHECK(region->nodes.front().stun_port == 3478);
-  http.stop();
+  REQUIRE(run.has_value());
 }
-TEST_CASE("DERP map fetch revalidates with If-None-Match and falls back to stale data") {
-  auto engine_result = dojio::RingEngine::create();
-  REQUIRE(engine_result.has_value());
-  auto engine = std::move(*engine_result);
 
+TEST_CASE("DERP map fetch revalidates with If-None-Match and falls back to stale data") {
   int requests = 0;
   bool server_error = false;
   std::string if_none_match;
-  kiwaii::http::ServerOptions server_options;
-  server_options.max_connections = 8;
-  kiwaii::http::HttpServer http(
-      *engine, dojio::Ipv4Endpoint::loopback(0),
-      [&](const kiwaii::http::Request& request, kiwaii::http::Response& response) {
-        requests += 1;
-        if_none_match.clear();
-        if (const auto header = request.header("If-None-Match")) {
-          if_none_match = std::string(*header);
-        }
-        if (server_error) {
-          response.status = kiwaii::http::Status::InternalServerError;
-          return;
-        }
-        if (!if_none_match.empty() && if_none_match == "\"tailpeer-test\"") {
-          response.status = kiwaii::http::Status::NotModified;
-          return;
-        }
-        response.status = kiwaii::http::Status::Ok;
-        response.headers.set("Content-Type", "application/json");
-        response.headers.set("ETag", "\"tailpeer-test\"");
-        response.body = k_map_json;
-      },
-      server_options);
-  REQUIRE(http.start());
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 512}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      std::optional<kiwaii::http::HttpServer> http;
+      kiwaii::http::ServerOptions server_options;
+      server_options.max_connections = 8;
+      auto listen = kiwaii::http::HttpServer::listen(dojio::Ipv4Endpoint::loopback(0), server_options);
+      REQUIRE(listen.has_value());
+      http.emplace(std::move(*listen));
+      const std::uint16_t port = http->port();
+      auto* http_ptr = &*http;
+      bool served_done = false;
+      sw.fork([http_ptr, &requests, &server_error, &if_none_match, &served_done] {
+        static_cast<void>(
+            http_ptr->serve([&requests, &server_error, &if_none_match](const kiwaii::http::Request& request) {
+              requests += 1;
+              if_none_match.clear();
+              if (const auto header = request.header("If-None-Match")) {
+                if_none_match = std::string(*header);
+              }
+              if (server_error) {
+                kiwaii::http::ServerResponseBuilder response;
+                response.status = kiwaii::http::Status::InternalServerError;
+                return response;
+              }
+              if (!if_none_match.empty() && if_none_match == "\"tailpeer-test\"") {
+                kiwaii::http::ServerResponseBuilder response;
+                response.status = kiwaii::http::Status::NotModified;
+                return response;
+              }
+              return make_response(std::string(k_map_json), "\"tailpeer-test\"");
+            }));
+        served_done = true;
+      });
+      detail::DerpMapFetchOptions options;
+      options.url = fmt::format("http://127.0.0.1:{}/derpmap.json", port);
+      options.for_server = true;
+      options.cache_max_age = std::chrono::hours{0};
 
-  detail::DerpMapFetchOptions options;
-  options.url = fmt::format("http://127.0.0.1:{}/derpmap.json", http.port());
-  options.for_server = true;
-  options.cache_max_age = std::chrono::hours{0};
+      const auto first = run_fetch_on_switch(sw, options);
+      REQUIRE(first.has_value());
+      CHECK(requests == 1);
+      CHECK(if_none_match.empty());
 
-  const auto first = run_fetch(*engine, options);
-  REQUIRE(first.has_value());
-  CHECK(requests == 1);
-  CHECK(if_none_match.empty());
+      const auto second = run_fetch_on_switch(sw, options);
+      REQUIRE(second.has_value());
+      CHECK(requests == 2);
+      CHECK(if_none_match == "\"tailpeer-test\"");
+      CHECK(second->region(42) != nullptr);
 
-  // The stale cache entry is revalidated: If-None-Match carries the stored ETag
-  // and a 304 restarts the freshness window without a full body transfer.
-  const auto second = run_fetch(*engine, options);
-  if (!second) {
-    MESSAGE("second fetch error: " << second.error().message << " (requests=" << requests << ", inm='" << if_none_match
-                                   << "')");
-  }
-  REQUIRE(second.has_value());
-  CHECK(requests == 2);
-  CHECK(if_none_match == "\"tailpeer-test\"");
-  CHECK(second->region(42) != nullptr);
+      server_error = true;
+      const auto third = run_fetch_on_switch(sw, options);
+      REQUIRE(third.has_value());
+      CHECK(requests == 3);
+      CHECK(third->region(42) != nullptr);
 
-  // A failed revalidation falls back to the stale cached map.
-  server_error = true;
-  const auto third = run_fetch(*engine, options);
-  REQUIRE(third.has_value());
-  CHECK(requests == 3);
-  CHECK(third->region(42) != nullptr);
-
-  http.stop();
+      http_ptr->stop();
+      const auto stop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+      while (!served_done && std::chrono::steady_clock::now() < stop_deadline) {
+        static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{2}));
+      }
+      sw.cancel();
+    });
+  });
+  REQUIRE(run.has_value());
 }

@@ -13,11 +13,12 @@ namespace detail {
 
 /// Incremental BLAKE2s-256 state. Exposed so callers can hash several spans
 /// without concatenating them into a temporary buffer first. An empty key
-/// selects the unkeyed digest; a non-empty key (1..64 bytes) selects the keyed
-/// variant.
+/// selects the unkeyed digest; a non-empty key (1..32 bytes per RFC 7693;
+/// longer keys are clamped to 32 bytes) selects the keyed variant.
 class Blake2sState {
 public:
   explicit Blake2sState(std::span<const std::uint8_t> key = {});
+  ~Blake2sState();
   void update(std::span<const std::uint8_t> data);
   Blake2sDigest final();
 

@@ -41,7 +41,7 @@ If Boost.Asio is still a widely used solution today, it comes with its fair shar
 
 ## Feature support
 
-- Asynchronous File I/O (open/read/write/fsync/close, mkdir, unlink/rmdir)
+- Asynchronous File I/O (open/read/write/fsync/close, mkdir, recursive mkdir, unlink/rmdir)
 - Asynchronous Socket operations (socket,bind,listen,connect,send,recv)
 - Interprocess (Unix domain socket, pipe)
 - Channels (Inter-queue, Inter-thread communications)
@@ -83,7 +83,56 @@ Read [Usage guideline](./misc/DOJIO_USAGE_GUIDELINE.md) for more information
 
 ### Performance
 
-TODO
+Platform: Nvidia Grace
+
+TCP Demo: 
+- Serve ~12 Millions rops/s 
+- Server on single core
+- Batch of 64 req with 4 concurrent clients
+- Scale lineraly with the number of cores
+ 
+```bash
+./src/demo_tcp_hello -b 64 -c 4
+  client 0: 200000 round trips in 0.066 s (3040361 rt/s, avg latency 0.33 us)
+  client 1: 200000 round trips in 0.067 s (3003929 rt/s, avg latency 0.33 us)
+  client 2: 200000 round trips in 0.066 s (3033701 rt/s, avg latency 0.33 us)
+  client 3: 200000 round trips in 0.067 s (3001835 rt/s, avg latency 0.33 us)
+dojio TCP hello-world: 1 server thread + 4 client threads x 200000 messages
+  sqpoll off entries 1024 window 4 batch 64 (320 B buffers)
+  total round trips: 800000 in 0.067 s
+  throughput: 12007340 round trips/s (114.51 MiB/s payload)
+  avg round-trip latency: 0.08 us
+  server thread CPU: 0.067 s (1.00 core busy during the run)
+  server throughput per server-CPU second: 12021947 round trips/s
+```
+
+UDP Demo:
+- Serve 220K Rops/s
+- Single core server and single core client
+- Stable p99 latency at 6.2 us
+
+```
+./src/demo_udp_pingpong -w 1 
+dojio UDP ping-pong: 10000 round trips, payload 64 bytes, window 1 (sqpoll off)
+  round-trip latency (us): min 3.056  avg 4.393  p50 3.200  p99 6.224  max 124.033
+  wall time: 0.044 s, throughput: 225803 round trips/s (27.56 MiB/s payload)
+```
+
+File I/Ops
+- 4.31x sequential throughput for write and sync basic op
+- Fully Async I/O on disk  
+
+```
+./src/demo_file_rw 
+dojio file write demo
+  base directory: /tmp/test_demo_file_rw
+  payload: 40 files x 16 MiB from 40 random buffers
+  serial (blocking open/write/fsync/close):      0.527 s  (  1215.1 MiB/s)
+  async  (RingEngine, all files concurrent):     0.122 s  (  5233.2 MiB/s)
+  speedup: 4.31x
+  removed /tmp/test_demo_file_rw
+```
+
 
 ## Compilation instructions
 
@@ -152,7 +201,27 @@ cd build-agent
 ctest -V
 ```
 
-### Benchmarks and demos
+### Demos
+
+```sh
+cd <build_dir>
+
+# UDP ping-pong: reports latency. Run with --help for the options.
+# usage: demo_udp_pingpong [--iterations N] [--payload N] [--ipv6] [--sqpoll]
+./demo_udp_pingpong
+
+# TCP hello world: reports throughput. Run with --help for the options.
+# usage: demo_tcp_hello [--clients N] [--messages N] [--port N] [--ipv6] [--sqpoll]
+./demo_tcp_hello
+
+# File write: blocking POSIX vs concurrent RingEngine, reports wall-clock time.
+# usage: demo_file_rw [--base DIR]
+./demo_file_rw
+```
+
+The demos accept the positional forms shown in their historical usage
+(`demo_udp_pingpong 200 64`, `demo_tcp_hello 2 500 42123`,
+`demo_file_rw /tmp`) as well as the named options above.
 
 ### Install
 
@@ -163,7 +232,7 @@ cmake --install . --prefix /path/to/prefix
 
 This installs the static library, the public headers and a pkg-config file
 (`dojio.pc`). pkg-config is the only supported package metadata; there is no CMake
-package config. The library version is declared in `dojio.pc.in` and is exposed at
+package config. The library version is declared in the `VERSION` file and is exposed at
 runtime through `dojio::dojio_version()`, which returns the `(major, minor, patch)`
 tuple of `std::uint8_t`.
 

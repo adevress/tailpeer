@@ -2,25 +2,16 @@
 
 #include <chrono>
 #include <cstdint>
-#include <cstring>
+#include <filesystem>
 #include <memory>
 #include <memory_resource>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
 
-#include <arpa/inet.h>
-#include <cerrno>
-#include <ifaddrs.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
-#include <dojio/ring_engine.hpp>
-#include <dojio/socket.hpp>
-#include <dojio/timer.hpp>
-#include <fmt/format.h>
+#include <dojio/fiber.hpp>
 #include <tailpeer/client.hpp>
 #include <tailpeer/diagnostics.hpp>
 #include <tailpeer/server.hpp>
@@ -30,31 +21,11 @@
 
 #include "../tailpeer/host_resolve.hpp"
 #include "../tailpeer/log.hpp"
+#include "../tailpeer/region_select.hpp"
 
 using namespace tailpeer;
 
 namespace {
-
-/// Runs the ring until `predicate()` is true, a timeout fires, or `timeout`
-/// elapses. The timeout timer keeps `process(WaitOnce)` from blocking forever
-/// when nothing else is pending.
-template <typename Predicate>
-bool wait_for(dojio::RingEngine& engine, Predicate predicate, std::chrono::nanoseconds timeout) {
-  bool timed_out = false;
-  engine.submit(dojio::Timer{timeout}, [&timed_out](dojio::RingEngine& ring, dojio::Result<dojio::TimeoutResult>) {
-    timed_out = true;
-    ring.request_stop();
-  });
-  // Evaluate the predicate once per iteration and cache it: predicates are
-  // allowed to have side effects (e.g. receiving a datagram), so the final
-  // answer must not be a second, fresh call.
-  bool satisfied = predicate();
-  while (!satisfied && !timed_out) {
-    engine.process(dojio::RingEngine::ProcessMode::WaitOnce);
-    satisfied = predicate();
-  }
-  return satisfied;
-}
 
 struct ParsedAddress {
   std::string host_name;
@@ -71,8 +42,6 @@ ParsedAddress parse_server_address(const Addr& addr) {
   return ParsedAddress{node.host_name, node.derp_port, node.stun_port};
 }
 
-/// Captures diagnostic messages for the lifetime of the object and restores the
-/// default (quiet) library state afterwards.
 class LogCapture {
 public:
   explicit LogCapture(LogLevel level) {
@@ -94,157 +63,130 @@ public:
 } // namespace
 
 TEST_CASE("explicit DERP region is embedded in the tailcat address") {
-  auto engine_result = dojio::RingEngine::create();
-  REQUIRE(engine_result.has_value());
-  auto engine = std::move(*engine_result);
-
-  auto relay = test_support::TestRelay::create(*engine, true);
-  REQUIRE(relay != nullptr);
-
-  ServerOptions options;
-  options.region = relay->region();
-  auto server = Server::create(*engine, options);
-  REQUIRE(server.has_value());
-
-  bool done = false;
-  Result<Addr> addr = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
-  (*server)->start([&done, &addr](dojio::RingEngine&, Result<Addr> result) {
-    done = true;
-    addr = std::move(result);
+  std::optional<Addr> addr;
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      auto relay = test_support::TestRelay::create(sw, true);
+      REQUIRE(relay != nullptr);
+      ServerOptions options;
+      options.region = relay->region();
+      auto server_result = Server::start(sw, options);
+      REQUIRE(server_result.has_value());
+      Server server = std::move(*server_result);
+      addr = server.tailcat_addr();
+      const auto parsed = parse_server_address(*addr);
+      CHECK(parsed.host_name == "127.0.0.1");
+      CHECK(parsed.derp_port == static_cast<std::int32_t>(relay->derp_port()));
+      CHECK(parsed.stun_port == static_cast<std::int32_t>(relay->stun_port()));
+      CHECK(server.tailcat_addr() == *addr);
+      server.close();
+      sw.cancel();
+    });
   });
-  REQUIRE(wait_for(*engine, [&done] { return done; }, std::chrono::seconds{10}));
+  REQUIRE(run.has_value());
   REQUIRE(addr.has_value());
-
-  const auto parsed = parse_server_address(*addr);
-  CHECK(parsed.host_name == "127.0.0.1");
-  CHECK(parsed.derp_port == static_cast<std::int32_t>(relay->derp_port()));
-  CHECK(parsed.stun_port == static_cast<std::int32_t>(relay->stun_port()));
-  CHECK((*server)->tailcat_addr() == *addr);
-  (*server)->close();
 }
 
 TEST_CASE("client bootstraps and pings through the advertised DERP relay") {
-  auto engine_result = dojio::RingEngine::create();
-  REQUIRE(engine_result.has_value());
-  auto engine = std::move(*engine_result);
-
-  auto relay = test_support::TestRelay::create(*engine);
-  REQUIRE(relay != nullptr);
-
-  ServerOptions options;
-  options.region = relay->region();
-  auto server = Server::create(*engine, options);
-  REQUIRE(server.has_value());
-  std::string address_text;
-  (*server)->start([&address_text](dojio::RingEngine&, Result<Addr> addr) {
-    if (addr) {
-      address_text = addr->str();
-    }
-  });
-  REQUIRE(wait_for(*engine, [&address_text] { return !address_text.empty(); }, std::chrono::seconds{10}));
-
-  auto client_result = Client::create(*engine, ClientOptions{.server = Addr{address_text}});
-  REQUIRE(client_result.has_value());
-  auto client = std::shared_ptr<Client>(std::move(*client_result));
-  bool done = false;
   bool pinged = false;
   std::string error;
-  client->ping([&done, &pinged, &error](dojio::RingEngine&, Result<PingResult> result) {
-    done = true;
-    pinged = result.has_value();
-    if (!result) {
-      error = result.error().message;
-    }
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      auto relay = test_support::TestRelay::create(sw);
+      REQUIRE(relay != nullptr);
+      ServerOptions options;
+      options.region = relay->region();
+      auto server_result = Server::start(sw, options);
+      REQUIRE(server_result.has_value());
+      Server server = std::move(*server_result);
+      ClientOptions client_options;
+      client_options.server = server.tailcat_addr();
+      auto client_result = Client::connect(sw, client_options);
+      REQUIRE(client_result.has_value());
+      Client client = std::move(*client_result);
+      auto ping = client.ping();
+      pinged = ping.has_value();
+      if (!ping) {
+        error = ping.error().message;
+      }
+      client.close();
+      server.close();
+      sw.cancel();
+    });
   });
-  REQUIRE(wait_for(*engine, [&done] { return done; }, std::chrono::seconds{15}));
+  REQUIRE(run.has_value());
   CHECK_MESSAGE(pinged, error);
-
-  client->close();
-  (*server)->close();
 }
 
 TEST_CASE("unknown explicit DERP region is rejected") {
-  auto engine_result = dojio::RingEngine::create();
-  REQUIRE(engine_result.has_value());
-  auto engine = std::move(*engine_result);
-
-  DerpMap map;
-  DerpRegion region;
-  region.region_id = 1;
-  region.region_code = "one";
-  DerpNode node;
-  node.region_id = 1;
-  node.host_name = "127.0.0.1";
-  node.derp_port = 443;
-  node.insecure_for_tests = true;
-  region.nodes.push_back(node);
-  map.regions.emplace(1, region);
-
-  ServerOptions options;
-  options.derp_map = map;
-  options.region_id = 99;
-  auto server = Server::create(*engine, options);
-  REQUIRE(server.has_value());
-
-  bool done = false;
-  Result<Addr> addr = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
-  (*server)->start([&done, &addr](dojio::RingEngine&, Result<Addr> result) {
-    done = true;
-    addr = std::move(result);
+  Result<void> start_result = Result<void>{};
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 512}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      DerpMap map;
+      DerpRegion region;
+      region.region_id = 1;
+      region.region_code = "one";
+      DerpNode node;
+      node.region_id = 1;
+      node.host_name = "127.0.0.1";
+      node.derp_port = 443;
+      node.insecure_for_tests = true;
+      region.nodes.push_back(node);
+      map.regions.emplace(1, region);
+      ServerOptions options;
+      options.derp_map = map;
+      options.region_id = 99;
+      auto started = Server::start(sw, options);
+      if (!started) {
+        start_result = tl::unexpected(started.error());
+      } else {
+        started->close();
+        start_result = Result<void>{};
+      }
+      sw.cancel();
+    });
   });
-  REQUIRE(wait_for(*engine, [&done] { return done; }, std::chrono::seconds{5}));
-  REQUIRE_FALSE(addr.has_value());
-  CHECK(addr.error().opcode == ErrorOpcode::InvalidAddress);
-  CHECK(addr.error().message.find("99") != std::string::npos);
-  (*server)->close();
+  REQUIRE(run.has_value());
+  REQUIRE_FALSE(start_result.has_value());
+  CHECK(start_result.error().opcode == ErrorOpcode::InvalidAddress);
+  CHECK(start_result.error().message.find("99") != std::string::npos);
 }
 
 TEST_CASE("STUN servers are derived from the embedded DERP region") {
-  auto engine_result = dojio::RingEngine::create();
-  REQUIRE(engine_result.has_value());
-  auto engine = std::move(*engine_result);
-
-  DerpRegion region;
-  region.region_id = 301;
-  DerpNode node;
-  node.host_name = "tc301a.ipn.dev";
-  node.ipv4 = "199.38.181.166";
-  node.stun_port = 3478;
-  node.derp_port = 0; // default 443 at connect time
-  region.nodes.push_back(node);
-
-  node = DerpNode{};
-  node.name = "stun-only";
-  node.ipv4 = "199.38.181.167";
-  node.stun_port = 0; // default 3478
-  node.stun_only = true;
-  region.nodes.push_back(node);
-
-  node = DerpNode{};
-  node.name = "stun-disabled";
-  node.ipv4 = "199.38.181.168";
-  node.stun_port = -1;
-  region.nodes.push_back(node);
-
-  node = DerpNode{};
-  node.name = "dns-name";
-  node.host_name = "localhost";
-  node.stun_port = 3478;
-  region.nodes.push_back(node);
-
-  bool done = false;
   std::vector<IpEndpoint> servers;
-  detail::resolve_stun_servers(
-      *engine, region,
-      [&done, &servers](std::vector<IpEndpoint> resolved) {
-        done = true;
-        servers = std::move(resolved);
-      },
-      default_resource());
-  REQUIRE(wait_for(*engine, [&done] { return done; }, std::chrono::seconds{5}));
-
-  // STUN-only nodes are included, stun_port == -1 is skipped, an empty
-  // stun_port means 3478, and DNS host names are resolved.
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 512}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      DerpRegion region;
+      region.region_id = 301;
+      DerpNode node;
+      node.host_name = "tc301a.ipn.dev";
+      node.ipv4 = "199.38.181.166";
+      node.stun_port = 3478;
+      node.derp_port = 0;
+      region.nodes.push_back(node);
+      node = DerpNode{};
+      node.name = "stun-only";
+      node.ipv4 = "199.38.181.167";
+      node.stun_port = 0;
+      node.stun_only = true;
+      region.nodes.push_back(node);
+      node = DerpNode{};
+      node.name = "stun-disabled";
+      node.ipv4 = "199.38.181.168";
+      node.stun_port = -1;
+      region.nodes.push_back(node);
+      node = DerpNode{};
+      node.name = "dns-name";
+      node.host_name = "localhost";
+      node.stun_port = 3478;
+      region.nodes.push_back(node);
+      auto resolved = detail::resolve_stun_servers(region, default_resource());
+      REQUIRE(resolved.has_value());
+      servers = std::move(*resolved);
+      sw.cancel();
+    });
+  });
+  REQUIRE(run.has_value());
   REQUIRE(servers.size() == 3U);
   const auto* first = std::get_if<dojio::Ipv4Endpoint>(&servers[0]);
   const auto* second = std::get_if<dojio::Ipv4Endpoint>(&servers[1]);
@@ -274,14 +216,11 @@ TEST_CASE("public tailcat DERP map JSON parses into regions and default ports") 
   REQUIRE(region != nullptr);
   REQUIRE(region->nodes.size() == 1U);
   CHECK(region->nodes.front().ipv4 == "199.38.181.166");
-  CHECK(region->nodes.front().derp_port == 0); // 443 is the transport default
-  CHECK(region->nodes.front().stun_port == 0); // 3478 is the transport default
+  CHECK(region->nodes.front().derp_port == 0);
+  CHECK(region->nodes.front().stun_port == 0);
 }
 
 TEST_CASE("a malformed DERP map number is rejected without throwing") {
-  // Regression: the map is fetched over the network and parsed on the ring
-  // thread, so a bad number must return an error, never escape as an exception
-  // (the old code called std::stod).
   constexpr std::string_view overflow =
       R"({"Regions":{"301":{"RegionID":301,"Nodes":[{"Name":"301a","RegionID":301,"HostName":"h","DERPPort":1e99999}]}}})";
   const auto too_big = parse_derp_map_json(overflow);
@@ -311,4 +250,59 @@ TEST_CASE("diagnostics honour the configured level") {
 
   set_log_handler({});
   CHECK_FALSE(log_enabled(LogLevel::Error));
+}
+
+TEST_CASE("region selection probes multiple STUN endpoints quickly without leaking fds") {
+  std::int64_t selected = 0;
+  std::chrono::milliseconds elapsed{0};
+  std::size_t fds_before = 0;
+  std::size_t fds_after = 0;
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 512}}, [&] {
+    std::shared_ptr<StunServer> stun;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      auto started = StunServer::start(sw, 0);
+      REQUIRE(started.has_value());
+      stun = std::make_shared<StunServer>(std::move(*started));
+      DerpMap map;
+      for (std::int64_t region_id = 1; region_id <= 2; ++region_id) {
+        DerpRegion region;
+        region.region_id = region_id;
+        region.region_code = "r";
+        region.region_name = "R";
+        for (int n = 0; n < 2; ++n) {
+          DerpNode node;
+          node.name = "n";
+          node.host_name = "127.0.0.1";
+          node.ipv4 = "127.0.0.1";
+          node.stun_port = static_cast<std::int32_t>(stun->port());
+          node.derp_port = 443;
+          node.insecure_for_tests = true;
+          region.nodes.push_back(node);
+        }
+        map.regions.emplace(region_id, region);
+      }
+      const auto count_fds = [] {
+        std::size_t count = 0;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+          (void)entry;
+          count += 1U;
+        }
+        return count;
+      };
+      fds_before = count_fds();
+      const auto start = std::chrono::steady_clock::now();
+      auto result = detail::select_region(map, -1, default_resource());
+      elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+      REQUIRE(result.has_value());
+      selected = result->region_id;
+      fds_after = count_fds();
+      stun->close();
+      sw.cancel();
+    });
+  });
+  REQUIRE(run.has_value());
+  CHECK(selected >= 1);
+  CHECK(elapsed < std::chrono::milliseconds{1000});
+  CHECK(fds_after == fds_before);
 }
