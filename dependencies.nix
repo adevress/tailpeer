@@ -42,13 +42,13 @@ let
     sha256 = "sha256-05ZiC2ooPqcKRNzI/5fx4jgukfCoCQG3jfF7UG3UZcw=";
   };
 
-  # kiwaii kiwaii-effect-api branch: the direct-style effio HTTP/DNS/TLS
+  # kiwaii kiwaii-effect-api branch (latest): the direct-style effio HTTP/DNS/TLS
   # library used for the DERP map fetch and the DERP-over-HTTP upgrade. Its own
   # repository ships the Nix recipe imported below; dojio is passed in so the
   # same build is reused.
   kiwaii_src = builtins.fetchTarball {
-    url = "https://github.com/adevress/kiwaii/archive/67ed87ecb1b2dc5641d40a05182e018c7b00eee4.tar.gz";
-    sha256 = "sha256-KJqbOq6SwwhXAXVhi/h7XDLzxMxLwQFeYqtPPoE+Hyg=";
+    url = "https://github.com/adevress/kiwaii/archive/d14130f85243759b1072c76df1b7752ce1d90168.tar.gz";
+    sha256 = "sha256-LlqRZBpsz2Erg191ibsAdVw8G1cQ7nK5K3kJqxXTGoM=";
   };
 
   resolved_dojio =

@@ -2,8 +2,8 @@
 #
 # Every dependency is a lambda parameter and no dependency version or repository
 # address appears here: external dependencies (dojio, kiwaii, fmt, tl-expected,
-# libsodium, OpenSSL, zlib) are resolved by dependencies.nix (or by the flake,
-# which then calls nixpkgs' callPackage on this file) and embedded CMake
+# libsodium, OpenSSL, zlib, simdjson) are resolved by dependencies.nix (or by the
+# flake, which then calls nixpkgs' callPackage on this file) and embedded CMake
 # FetchContent dependencies (doctest, nanobench) arrive as packages whose `.src`
 # trees are handed to FetchContent offline.
 #
@@ -25,6 +25,7 @@
   openssl,
   zlib,
   libsodium,
+  simdjson,
   # embedded test/benchmark dependencies whose source trees are handed to CMake
   # FetchContent so the sandboxed build never hits the network
   doctest,
@@ -87,6 +88,7 @@ let
       openssl
       zlib
       libsodium
+      simdjson
     ];
   };
 

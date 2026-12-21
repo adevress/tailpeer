@@ -12,12 +12,12 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    # kiwaii "kiwaii-effect-api" branch: the direct-style effio HTTP/DNS/TLS
-    # library used for the DERP map fetch and the DERP-over-HTTP upgrade. Its
-    # own repository ships the Nix recipe used to build the binary dependency;
-    # it reuses the dojio input above.
+    # kiwaii "kiwaii-effect-api" branch (latest): the direct-style effio
+    # HTTP/DNS/TLS library used for the DERP map fetch and the DERP-over-HTTP
+    # upgrade. Its own repository ships the Nix recipe used to build the binary
+    # dependency; it reuses the dojio input above.
     kiwaii = {
-      url = "github:adevress/kiwaii/67ed87ecb1b2dc5641d40a05182e018c7b00eee4";
+      url = "github:adevress/kiwaii/d14130f85243759b1072c76df1b7752ce1d90168";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.dojio.follows = "dojio";
     };
@@ -51,18 +51,16 @@
       # Dependency resolution mirroring default.nix, exposed so the flake can
       # re-call package.nix with extra build knobs (toolchain, sanitizers, ...).
       #
-      # The sanitizer builds use clang, and clang's linker cannot read the LTO
-      # objects of dojio's default package (GCC + LTO): it fails with "plugin
-      # needed to handle lto object" and every dojio symbol ends up undefined.
-      # Disable LTO on dojio while keeping its GCC toolchain (the clang dojio
-      # variants would also rebuild fmt with clang, whose C++20 module scan
-      # clang-scan-deps cannot resolve inside the sandbox). kiwaii already
-      # builds without LTO, so the default package is used as-is.
+      # The sanitizer builds keep the default GCC toolchain of the binary
+      # dependencies: dojio's effect type ids are header-inline statics, so a
+      # binary mixing clang and GCC compilands can resolve them to different
+      # addresses and dispatch effects to the wrong handler. LTO is disabled
+      # for the sanitizer runs below.
       sanitizerDependenciesFor =
         system:
         import ./dependencies.nix {
           inherit nixpkgs system;
-          dojio = dojio.packages.${system}.dojio.override { dojio_lto = false; };
+          dojio = dojio.packages.${system}.dojio;
           kiwaii = kiwaii.packages.${system}.kiwaii;
         };
 
@@ -79,16 +77,13 @@
         system:
         let
           p = packagesFor system;
-          # LTO-free dojio/kiwaii for the sanitizer builds
           dependencies = sanitizerDependenciesFor system;
           # The sanitizer variants build the test suite (its check phase runs
-          # ctest) under the sanitizer runtime. The runtimes need clang, as in
-          # the dojio flake; LTO is off for tailpeer and for its dependencies
-          # (dojio's default package is GCC + LTO, which clang cannot link).
+          # ctest) under the sanitizer runtime with the same GCC toolchain as
+          # the binary dependencies.
           sanitizerTests =
             knob:
             (targetsWith dependencies {
-              stdenv = dependencies.pkgs.llvmPackages.stdenv;
               tailpeer_lto = false;
               ${knob} = true;
             }).tests;

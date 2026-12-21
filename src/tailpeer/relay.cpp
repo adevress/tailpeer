@@ -333,10 +333,12 @@ Result<void> DerpRelayClient::Impl::tls_handshake() {
 // ---------------------------------------------------------------------------
 
 Result<void> DerpRelayClient::Impl::start_tls() {
-  tls_context = kiwaii::tls::Context::create();
-  if (!tls_context) {
-    return tl::unexpected(make_error(ErrorOpcode::TlsFailure, "DERP relay TLS setup failed: no TLS context"));
+  auto created_context = kiwaii::tls::Context::create();
+  if (!created_context) {
+    return tl::unexpected(
+        make_error(ErrorOpcode::TlsFailure, fmt::format("DERP relay TLS setup failed: {}", created_context.error())));
   }
+  tls_context = std::move(*created_context);
   const std::string server_name = node.tls_name.empty() ? node.host : node.tls_name;
   auto session = kiwaii::tls::Session::create(*tls_context, server_name);
   if (!session) {

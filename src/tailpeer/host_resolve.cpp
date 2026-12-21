@@ -73,8 +73,12 @@ Result<dojio::Ipv4Endpoint> resolve_ipv4(std::string_view host, std::uint16_t po
         from_dojio_error(answer.error(), fmt::format("DNS lookup of '{}' failed", host_name), ErrorOpcode::DnsFailure));
   }
   for (const auto& record : *answer) {
-    if (record.type == kiwaii::dns::RecordType::A && record.ipv4 != 0U) {
-      return dojio::Ipv4Endpoint{record.ipv4, port};
+    if (record.type != kiwaii::dns::RecordType::A) {
+      continue;
+    }
+    const auto* a_record = std::get_if<kiwaii::dns::ARecord>(&record.data);
+    if (a_record != nullptr && a_record->address != 0U) {
+      return dojio::Ipv4Endpoint{a_record->address, port};
     }
   }
   return tl::unexpected(

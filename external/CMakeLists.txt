@@ -113,6 +113,17 @@ tailpeer_find_external(
   HEADER tl/expected.hpp
 )
 
+# simdjson is a private dependency of kiwaii (JSON-RPC support), needed when
+# linking the static libkiwaii.a.
+tailpeer_find_external(
+  simdjson
+  PKG_CONFIG simdjson
+  CMAKE_PACKAGE simdjson
+  CMAKE_TARGETS simdjson::simdjson
+  HEADER simdjson.h
+  LIBRARIES simdjson
+)
+
 # Crypto / TLS. libsodium supplies X25519, NaCl crypto_box (XSalsa20-Poly1305)
 # and ChaCha20-Poly1305. OpenSSL supplies BLAKE2s, HMAC, TLS and kiwaii's HTTPS
 # client; zlib is needed by kiwaii's content codings. All are external
@@ -155,6 +166,7 @@ target_link_libraries(
     tailpeer_ext::fmt
     tailpeer_ext::zlib
     tailpeer_ext::openssl
+    tailpeer_ext::simdjson
     Threads::Threads
 )
 
