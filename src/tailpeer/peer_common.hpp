@@ -50,8 +50,10 @@ private:
 
 /// Connects to the first reachable relay node of a region, performing the full
 /// DNS/TCP/TLS/HTTP-upgrade/DERP handshake and forking the relay loops into sw.
+/// ca_file is the PEM CA bundle used to verify the relay; empty probes the
+/// well-known system locations (see locate_ca_bundle()).
 [[nodiscard]] Result<DerpRelayClient> connect_relay(const DerpRegion& region, const NodePrivate& key,
-                                                    std::string_view role, std::pmr::memory_resource* resource,
-                                                    dojio::effio::Switch& sw);
+                                                    std::string_view role, std::string_view ca_file,
+                                                    std::pmr::memory_resource* resource, dojio::effio::Switch& sw);
 
 } // namespace tailpeer::detail

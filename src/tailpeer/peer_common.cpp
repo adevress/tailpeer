@@ -27,13 +27,15 @@ RelayNode relay_node_for(const DerpNode& node) {
 }
 
 Result<DerpRelayClient> connect_relay(const DerpRegion& region, const NodePrivate& key, std::string_view role,
-                                      std::pmr::memory_resource* resource, dojio::effio::Switch& sw) {
+                                      std::string_view ca_file, std::pmr::memory_resource* resource,
+                                      dojio::effio::Switch& sw) {
   std::vector<RelayNode> candidates;
   for (const auto& node : region.nodes) {
     if (node.stun_only) {
       continue;
     }
     RelayNode relay_node = relay_node_for(node);
+    relay_node.ca_file = std::string{ca_file};
     if (!relay_node.host.empty()) {
       candidates.push_back(std::move(relay_node));
     }

@@ -93,6 +93,7 @@ set(TAILPEER_SOURCES
   tailpeer/region_select.cpp
   tailpeer/relay.cpp
   tailpeer/stun.cpp
+  tailpeer/tls_ca.cpp
   tailpeer/tunnel.cpp
   tailpeer/stream.cpp
   tailpeer/version.cpp
@@ -111,6 +112,7 @@ set(TAILPEER_HEADERS
   tailpeer/crypto.hpp
   tailpeer/endian.hpp
   tailpeer/log.hpp
+  tailpeer/tls_ca.hpp
 )
 
 tailpeer_add_library(tailpeer
@@ -140,6 +142,7 @@ if(TAILPEER_BUILD_TESTS)
       tests/test_magicsock.cpp
       tests/test_hole_punching.cpp
       tests/test_derp_fetch.cpp
+      tests/test_tls_ca.cpp
     LIBS tailpeer tailpeer_kiwaii
   )
 endif()

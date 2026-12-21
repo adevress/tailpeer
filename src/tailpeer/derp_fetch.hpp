@@ -14,6 +14,9 @@ namespace tailpeer::detail {
 
 struct DerpMapFetchOptions {
   std::string url{};
+  /// PEM CA bundle used to verify the DERP map server; empty probes the
+  /// well-known system locations (see locate_ca_bundle()).
+  std::string ca_file{};
   bool for_server = false;
   std::chrono::nanoseconds timeout = std::chrono::seconds{10};
   std::chrono::hours cache_max_age{1};

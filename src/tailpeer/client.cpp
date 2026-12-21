@@ -133,6 +133,7 @@ public:
     } else if (region_.region_id == 0 && region_.nodes.empty()) {
       DerpMapFetchOptions fetch;
       fetch.url = options_.derp_map_url;
+      fetch.ca_file = options_.ca_file;
       fetch.for_server = false;
       fetch.resource = resource_;
       auto map = fetch_derp_map(fetch);
@@ -164,7 +165,7 @@ public:
     }
     magicsock_.add_peer(server_key_, info_.server_disco_public);
 
-    auto relay = detail::connect_relay(region_, key_, "client", resource_, sw);
+    auto relay = detail::connect_relay(region_, key_, "client", options_.ca_file, resource_, sw);
     if (!relay) {
       return tl::unexpected(relay.error());
     }
@@ -271,7 +272,7 @@ public:
       }
     }
     log(LogLevel::Info, "client: reconnecting to the DERP relay");
-    auto relay = detail::connect_relay(region_, key_, "client", resource_, *inner_switch_);
+    auto relay = detail::connect_relay(region_, key_, "client", options_.ca_file, resource_, *inner_switch_);
     if (!relay) {
       schedule_relay_reconnect(0U, relay.error().message);
       return true;

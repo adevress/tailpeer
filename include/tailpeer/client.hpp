@@ -27,6 +27,10 @@ struct ClientOptions {
   Addr server;
   NodePrivate key{};
   std::string derp_map_url{};
+  /// PEM CA bundle used to verify the DERP map server and the DERP relay.
+  /// Empty (the default) probes the well-known system locations; $SSL_CERT_FILE
+  /// and $SSL_CERT_DIR still take precedence over the probe.
+  std::string ca_file{};
   std::optional<DerpMap> derp_map{};
   bool disable_derp_fallback = false;
   /// UNSAFE: allows plaintext `insecure_for_tests` relay nodes on non-loopback hosts.

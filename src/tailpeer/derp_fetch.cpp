@@ -21,6 +21,7 @@
 
 #include "log.hpp"
 #include "net_util.hpp"
+#include "tls_ca.hpp"
 
 namespace tailpeer::detail {
 namespace {
@@ -90,6 +91,15 @@ struct FetchedMap {
 /// caller owns parsing, caching and the stale fallback.
 Result<FetchedMap> fetch_once(const DerpMapFetchOptions& options, std::string_view if_none_match) {
   kiwaii::http::ClientOptions client_options;
+  // Resolve the trust store at runtime: OpenSSL's compiled-in default paths
+  // describe the build host, not this one, and fail silently with an empty
+  // store when they do not exist (Red Hat ships /etc/pki/tls, Debian /etc/ssl).
+  client_options.ca_file = locate_ca_bundle(options.ca_file);
+  if (client_options.ca_file.empty()) {
+    log(LogLevel::Debug, "derp map: no system CA bundle found, relying on the OpenSSL defaults");
+  } else {
+    log(LogLevel::Debug, "derp map: verifying the DERP map server against {}", client_options.ca_file);
+  }
   client_options.user_agent = "tailpeer-derpmap/0.1";
   client_options.max_body_size = k_max_derp_map_body;
   client_options.max_decompressed_body_size = k_max_derp_map_body;

@@ -178,6 +178,7 @@ public:
     } else {
       DerpMapFetchOptions fetch;
       fetch.url = options_.derp_map_url;
+      fetch.ca_file = options_.ca_file;
       fetch.for_server = true;
       fetch.resource = resource_;
       auto map = fetch_derp_map(fetch);
@@ -208,7 +209,7 @@ public:
     if (!started) {
       return tl::unexpected(started.error());
     }
-    auto relay = detail::connect_relay(region_, key_, "server", resource_, sw);
+    auto relay = detail::connect_relay(region_, key_, "server", options_.ca_file, resource_, sw);
     if (!relay) {
       return tl::unexpected(relay.error());
     }
@@ -271,7 +272,7 @@ public:
       }
     }
     log(LogLevel::Info, "server: reconnecting to the DERP relay");
-    auto relay = detail::connect_relay(region_, key_, "server", resource_, *inner_switch_);
+    auto relay = detail::connect_relay(region_, key_, "server", options_.ca_file, resource_, *inner_switch_);
     if (!relay) {
       schedule_relay_reconnect(nullptr, relay.error().message);
       return true;

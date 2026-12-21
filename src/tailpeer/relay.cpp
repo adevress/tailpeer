@@ -23,6 +23,7 @@
 #include "host_resolve.hpp"
 #include "log.hpp"
 #include "net_util.hpp"
+#include "tls_ca.hpp"
 
 namespace tailpeer::detail {
 namespace {
@@ -333,7 +334,17 @@ Result<void> DerpRelayClient::Impl::tls_handshake() {
 // ---------------------------------------------------------------------------
 
 Result<void> DerpRelayClient::Impl::start_tls() {
-  auto created_context = kiwaii::tls::Context::create();
+  // Resolve the trust store at runtime instead of relying on the OPENSSLDIR
+  // baked into OpenSSL at build time: it describes the build host, and points at
+  // another distribution's layout (Red Hat: /etc/pki/tls, Debian: /etc/ssl) as
+  // soon as the binary runs on a different system.
+  const std::string ca_bundle = locate_ca_bundle(node.ca_file);
+  if (ca_bundle.empty()) {
+    log(LogLevel::Debug, "derp: no system CA bundle found, relying on the OpenSSL defaults");
+  } else {
+    log(LogLevel::Debug, "derp: verifying relay {} against {}", node.host, ca_bundle);
+  }
+  auto created_context = kiwaii::tls::Context::create(ca_bundle);
   if (!created_context) {
     return tl::unexpected(
         make_error(ErrorOpcode::TlsFailure, fmt::format("DERP relay TLS setup failed: {}", created_context.error())));

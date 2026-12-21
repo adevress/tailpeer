@@ -30,6 +30,10 @@ struct ServerOptions {
   std::optional<DerpMap> derp_map{};
   std::int64_t region_id = -1;
   std::string derp_map_url{};
+  /// PEM CA bundle used to verify the DERP map server and the DERP relay.
+  /// Empty (the default) probes the well-known system locations; $SSL_CERT_FILE
+  /// and $SSL_CERT_DIR still take precedence over the probe.
+  std::string ca_file{};
   bool disable_derp_fallback = false;
   /// Test hook: userspace NAT gateway for UDP traffic (see MagicsockOptions).
   std::optional<IpEndpoint> udp_nat_gateway{};

@@ -28,6 +28,9 @@ struct RelayNode {
   std::string host;
   std::uint16_t port = 443;
   std::string tls_name;
+  /// PEM CA bundle used to verify the relay; empty probes the well-known system
+  /// locations (see locate_ca_bundle()).
+  std::string ca_file;
   bool insecure_for_tests = false;
 };
 
