@@ -496,12 +496,6 @@ void detail::MagicsockImpl::close() {
   stun_pending_.clear();
   disco_replay_index_.clear();
   disco_replay_order_.clear();
-  if (fd4_) {
-    static_cast<void>(::shutdown(fd4_.value(), SHUT_RDWR));
-  }
-  if (fd6_) {
-    static_cast<void>(::shutdown(fd6_.value(), SHUT_RDWR));
-  }
 }
 
 // ---------------------------------------------------------------------------

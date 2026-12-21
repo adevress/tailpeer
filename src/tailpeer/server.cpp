@@ -87,11 +87,6 @@ public:
       return;
     }
     closed_ = true;
-    if (fd_.value() >= 0) {
-      // Defer ::close() to ~StunResponder() (after recv_loop exits) to avoid
-      // fd-reuse races with in-flight io_uring recv_from operations.
-      static_cast<void>(::shutdown(fd_.value(), SHUT_RDWR));
-    }
   }
 
   [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
