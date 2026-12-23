@@ -82,7 +82,7 @@ Result<PmrVector<std::uint8_t>> encode_disco_pong(const DiscoPrivate& sender_pri
   PmrVector<std::uint8_t> payload(resource);
   payload.reserve(12U + 18U);
   payload.insert(payload.end(), tx_id.begin(), tx_id.end());
-  append_addr(payload, source, false);
+  append_addr(payload, source, true);
   return encode_envelope(sender_private, peer_public, 0x02U, payload, resource);
 }
 
@@ -115,7 +115,7 @@ Result<void> encode_disco_pong_into(PmrVector<std::uint8_t>& out, const DiscoPri
   std::copy(tx_id.begin(), tx_id.end(), payload.begin());
   PmrVector<std::uint8_t> addr(out.get_allocator().resource());
   addr.reserve(18U);
-  append_addr(addr, source, false);
+  append_addr(addr, source, true);
   std::copy(addr.begin(), addr.end(), payload.begin() + 12);
   return encode_envelope_into(out, sender_private, peer_public, k_disco_pong, payload, out.get_allocator().resource());
 }
@@ -186,8 +186,8 @@ Result<DiscoPong> decode_disco_pong(std::span<const std::uint8_t> plaintext) {
   }
   DiscoTxId tx_id{};
   std::copy(plaintext.begin() + 2, plaintext.begin() + 14, tx_id.begin());
-  const auto source = read_addr(plaintext.subspan(14, 18), false);
-  return DiscoPong{tx_id, source, source.port, false};
+  const auto source = read_addr(plaintext.subspan(14, 18), true);
+  return DiscoPong{tx_id, source, source.port, true};
 }
 
 Result<DiscoCallMeMaybe> decode_disco_call_me_maybe(std::span<const std::uint8_t> plaintext,

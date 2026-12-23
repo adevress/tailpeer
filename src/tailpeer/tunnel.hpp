@@ -23,6 +23,7 @@
 #include <tailpeer/netstack.hpp>
 #include <tailpeer/pmr.hpp>
 #include <tailpeer/stream.hpp>
+#include <tailpeer/wireguard.hpp>
 
 namespace tailpeer::detail {
 
@@ -59,6 +60,7 @@ enum class TunnelFrameType : std::uint8_t {
   DataSeq = 10,
   Ack = 11,
   FinSeq = 12,
+  SessionHello = 13,
 };
 
 struct TunnelFrame {
@@ -94,10 +96,12 @@ class TunnelStream;
 class TunnelUdpFlow;
 class TunnelListener;
 
-/// Reliable multiplexed tunnel session (single-owner, non-copyable).
+/// Reliable multiplexed tunnel session (single-owner, non-copyable) using
+/// WireGuard Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s for per-session forward
+/// secrecy and authenticated transport encryption.
 class TunnelSession {
 public:
-  TunnelSession(PacketTransport& transport, NodePublic local_key, NodePublic remote_key, PresharedKey psk,
+  TunnelSession(PacketTransport& transport, NodePrivate local_key, NodePublic remote_key, PresharedKey psk,
                 std::pmr::memory_resource* resource = default_resource());
   ~TunnelSession();
 
@@ -118,12 +122,17 @@ public:
   [[nodiscard]] Result<UdpFlow> open_udp(std::uint16_t port);
   [[nodiscard]] Result<UdpFlow> open_udp_forward(IpEndpoint endpoint);
 
+  /// Starts a WireGuard Noise_IKpsk2 handshake (or initiates a rekey if a
+  /// session is already established).
+  void start_handshake();
+  void rekey() { start_handshake(); }
+
   void handle_payload(PmrVector<std::uint8_t> payload);
   void send_frame(const TunnelFrame& frame);
   void close();
 
-  /// Drives retransmission / FIN timers; called periodically by the owner's
-  /// timer fiber (or explicitly by tests).
+  /// Drives handshake / rekey / retransmission / FIN timers; called
+  /// periodically by the owner's timer fiber (or explicitly by tests).
   void tick();
 
   [[nodiscard]] NodePublic local_key() const noexcept { return local_key_; }
@@ -131,9 +140,11 @@ public:
   [[nodiscard]] dojio::Ipv6Endpoint local_ula() const noexcept { return tc_addr_for_key(local_key_); }
   [[nodiscard]] dojio::Ipv6Endpoint remote_ula() const noexcept { return tc_addr_for_key(remote_key_); }
   [[nodiscard]] bool closed() const noexcept { return closed_; }
-  /// True once at least one authenticated tunnel frame has been received from
-  /// the peer.
+  /// True once a WireGuard Noise_IKpsk2 handshake has succeeded with the peer.
   [[nodiscard]] bool authenticated() const noexcept { return authenticated_; }
+  [[nodiscard]] bool handshake_complete() const noexcept { return current_slot_.valid; }
+  [[nodiscard]] std::uint64_t handshake_count() const noexcept { return handshake_count_; }
+  [[nodiscard]] std::uint32_t local_receiver_index() const noexcept { return current_slot_.keys.local_index; }
   [[nodiscard]] std::uint64_t active_streams() const noexcept;
   [[nodiscard]] std::uint64_t active_flows() const noexcept;
   [[nodiscard]] std::uint64_t send_epoch() const noexcept { return send_epoch_; }
@@ -145,6 +156,33 @@ private:
   friend class TunnelUdpFlow;
   friend class TunnelListener;
 
+  struct SessionKeySlot {
+    bool valid = false;
+    WireGuardTransportKeys keys{};
+    std::uint64_t send_counter = 0;
+    std::uint64_t recv_highest_counter = 0;
+    std::uint64_t recv_counter_bitmap = 0;
+    bool recv_seen = false;
+    std::chrono::steady_clock::time_point established_at{};
+
+    void zeroize() noexcept;
+  };
+
+  struct PendingOpen {
+    PendingOpen() = default;
+    explicit PendingOpen(std::pmr::memory_resource* resource) : frame(resource) {}
+
+    TunnelFrame frame;
+    std::chrono::steady_clock::time_point sent_at{};
+    std::uint32_t retries = 0;
+  };
+
+  void handle_wg_initiation(std::span<const std::uint8_t> packet);
+  void handle_wg_response(std::span<const std::uint8_t> packet);
+  void handle_wg_transport(std::span<const std::uint8_t> packet);
+  void install_transport_keys(const WireGuardTransportKeys& keys);
+  void flush_pending_tx();
+  void send_encrypted_frame(std::span<const std::uint8_t> bytes);
   void send_data_seq(std::uint32_t id, std::uint64_t seq, std::span<const std::uint8_t> bytes);
   void send_ack(std::uint32_t id, std::uint64_t next_seq, std::uint32_t window);
   void send_fin_seq(std::uint32_t id, std::uint64_t final_seq);
@@ -152,30 +190,40 @@ private:
   void send_datagram(std::uint32_t id, std::span<const std::uint8_t> bytes);
   void send_close_udp(std::uint32_t id);
   void send_wire(PmrVector<std::uint8_t> bytes);
+  void track_pending_open(const TunnelFrame& frame);
+  void ack_pending_open(std::uint32_t id);
   std::uint32_t next_id();
 
   PacketTransport* transport_;
   std::pmr::memory_resource* resource_;
+  NodePrivate local_private_;
   NodePublic local_key_;
   NodePublic remote_key_;
   PresharedKey psk_;
   bool closed_ = false;
   std::uint32_t next_id_ = 1;
-  std::uint64_t send_counter_ = 0;
   std::uint64_t send_epoch_ = 1;
-  std::array<std::uint8_t, 32> send_key_{};
   std::uint32_t id_direction_bit_ = 0;
   std::array<std::uint64_t, 64> retired_epochs_{};
   std::uint32_t retired_epoch_count_ = 0;
   std::uint32_t retired_epoch_next_ = 0;
-  std::uint64_t recv_highest_counter_ = 0;
-  std::uint64_t recv_counter_bitmap_ = 0;
   std::uint64_t recv_epoch_ = 0;
-  std::array<std::uint8_t, 32> recv_key_{};
   bool recv_epoch_valid_ = false;
   bool authenticated_ = false;
+  bool session_hello_sent_ = false;
+  std::uint64_t handshake_count_ = 0;
+  SessionKeySlot current_slot_{};
+  SessionKeySlot prev_slot_{};
+  std::optional<WireGuardHandshake> pending_initiation_{};
+  std::optional<WireGuardHandshake> prev_pending_initiation_{};
+  std::chrono::steady_clock::time_point initiation_sent_at_{};
+  std::uint32_t initiation_retries_ = 0;
+  std::array<std::uint8_t, 12> last_peer_timestamp_{};
+  bool has_last_peer_timestamp_ = false;
+  PmrDeque<PmrVector<std::uint8_t>> pending_tx_;
   PmrMap<std::uint32_t, dojio::SharedValue<TunnelStream>> streams_;
   PmrMap<std::uint32_t, dojio::SharedValue<TunnelUdpFlow>> flows_;
+  PmrMap<std::uint32_t, PendingOpen> pending_opens_;
   PmrMap<std::uint16_t, dojio::SharedValue<TunnelListener>> tcp_listeners_;
   PmrMap<std::uint16_t, dojio::SharedValue<TunnelListener>> udp_listeners_;
 };

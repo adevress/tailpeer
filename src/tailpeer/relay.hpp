@@ -26,6 +26,7 @@ namespace tailpeer::detail {
 
 struct RelayNode {
   std::string host;
+  std::string ipv6_host;
   std::uint16_t port = 443;
   std::string tls_name;
   bool insecure_for_tests = false;

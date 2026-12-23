@@ -21,6 +21,7 @@
 
 #include "../tailpeer/host_resolve.hpp"
 #include "../tailpeer/log.hpp"
+#include "../tailpeer/peer_common.hpp"
 #include "../tailpeer/region_select.hpp"
 
 using namespace tailpeer;
@@ -305,4 +306,60 @@ TEST_CASE("region selection probes multiple STUN endpoints quickly without leaki
   CHECK(selected >= 1);
   CHECK(elapsed < std::chrono::milliseconds{1000});
   CHECK(fds_after == fds_before);
+}
+
+TEST_CASE("resolve_stun_servers includes dual-stack IPv6 literals and skips none") {
+  std::vector<IpEndpoint> servers;
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 512}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      DerpRegion region;
+      region.region_id = 301;
+      DerpNode dual;
+      dual.host_name = "tc301a.ipn.dev";
+      dual.ipv4 = "199.38.181.166";
+      dual.ipv6 = "2607:f740:f::26b";
+      dual.stun_port = 3478;
+      region.nodes.push_back(dual);
+
+      DerpNode v6_none;
+      v6_none.host_name = "tc301b.ipn.dev";
+      v6_none.ipv4 = "199.38.181.167";
+      v6_none.ipv6 = "none";
+      v6_none.stun_port = 3478;
+      region.nodes.push_back(v6_none);
+
+      auto resolved = detail::resolve_stun_servers(region, default_resource());
+      REQUIRE(resolved.has_value());
+      servers = std::move(*resolved);
+      sw.cancel();
+    });
+  });
+  REQUIRE(run.has_value());
+  REQUIRE(servers.size() == 3U);
+  CHECK(std::holds_alternative<dojio::Ipv4Endpoint>(servers[0]));
+  CHECK(std::holds_alternative<dojio::Ipv6Endpoint>(servers[1]));
+  CHECK(std::holds_alternative<dojio::Ipv4Endpoint>(servers[2]));
+}
+
+TEST_CASE("relay_node_for honors cert_name for TLS SNI and populates ipv6_host") {
+  DerpNode node;
+  node.host_name = "derp1.tailscale.com";
+  node.cert_name = "custom-cert.example.com";
+  node.ipv4 = "199.38.181.166";
+  node.ipv6 = "2607:f740:f::26b";
+  node.derp_port = 443;
+
+  const auto relay = detail::relay_node_for(node);
+  CHECK(relay.host == "199.38.181.166");
+  CHECK(relay.ipv6_host == "2607:f740:f::26b");
+  CHECK(relay.tls_name == "custom-cert.example.com");
+  CHECK(relay.port == 443U);
+
+  DerpNode fallback;
+  fallback.host_name = "derp2.tailscale.com";
+  fallback.ipv4 = "199.38.181.167";
+  fallback.ipv6 = "none";
+  const auto relay2 = detail::relay_node_for(fallback);
+  CHECK(relay2.tls_name == "derp2.tailscale.com");
+  CHECK(relay2.ipv6_host.empty());
 }

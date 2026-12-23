@@ -22,13 +22,20 @@
 namespace tailpeer {
 
 inline constexpr std::uint64_t k_magicsock_udp_buffer_size = 2048;
-inline constexpr auto k_default_heartbeat_interval = std::chrono::seconds{25};
-inline constexpr auto k_default_heartbeat_timeout = std::chrono::seconds{75};
+inline constexpr auto k_default_heartbeat_interval = std::chrono::seconds{3};
+inline constexpr auto k_default_heartbeat_timeout = std::chrono::milliseconds{6500};
+inline constexpr auto k_default_disco_ping_interval = std::chrono::seconds{5};
+inline constexpr auto k_default_session_active_timeout = std::chrono::seconds{45};
+inline constexpr auto k_default_upgrade_interval = std::chrono::seconds{60};
+inline constexpr auto k_default_good_enough_latency = std::chrono::milliseconds{5};
+inline constexpr auto k_default_endpoints_fresh_duration = std::chrono::seconds{27};
+inline constexpr auto k_default_restun_min_interval = std::chrono::seconds{20};
+inline constexpr auto k_default_restun_max_interval = std::chrono::seconds{26};
 inline constexpr auto k_default_probe_interval = std::chrono::milliseconds{250};
 inline constexpr auto k_default_probe_timeout = std::chrono::seconds{5};
-inline constexpr std::uint32_t k_default_probe_rounds = 8;
+inline constexpr std::uint32_t k_default_probe_rounds = 4;
 inline constexpr auto k_default_stun_interval = std::chrono::seconds{5};
-inline constexpr auto k_default_stun_timeout = std::chrono::seconds{5};
+inline constexpr auto k_default_stun_timeout = std::chrono::seconds{3};
 inline constexpr std::uint64_t k_max_probe_candidates = 16;
 inline constexpr std::uint64_t k_max_send_buffers = 16;
 
@@ -45,16 +52,39 @@ struct MagicsockOptions {
   std::vector<IpEndpoint> stun_servers;
   std::chrono::nanoseconds heartbeat_interval = k_default_heartbeat_interval;
   std::chrono::nanoseconds heartbeat_timeout = k_default_heartbeat_timeout;
+  std::chrono::nanoseconds disco_ping_interval = k_default_disco_ping_interval;
+  std::chrono::nanoseconds session_active_timeout = k_default_session_active_timeout;
+  std::chrono::nanoseconds upgrade_interval = k_default_upgrade_interval;
+  std::chrono::nanoseconds good_enough_latency = k_default_good_enough_latency;
+  std::chrono::nanoseconds endpoints_fresh_duration = k_default_endpoints_fresh_duration;
+  std::chrono::nanoseconds restun_min_interval = k_default_restun_min_interval;
+  std::chrono::nanoseconds restun_max_interval = k_default_restun_max_interval;
   std::chrono::nanoseconds probe_interval = k_default_probe_interval;
   std::chrono::nanoseconds probe_timeout = k_default_probe_timeout;
   std::uint32_t probe_rounds = k_default_probe_rounds;
   std::chrono::nanoseconds stun_interval = k_default_stun_interval;
   std::chrono::nanoseconds stun_timeout = k_default_stun_timeout;
+  std::chrono::nanoseconds hard_nat_probe_cooldown = std::chrono::seconds{60};
+  std::uint32_t birthday_probe_sockets = 64;
+  std::chrono::nanoseconds birthday_probe_window = std::chrono::seconds{2};
+  std::uint16_t preferred_port = 0;
   bool disable_derp_fallback = false;
+  bool disable_portmapper = false;
+  bool disable_upnp = false;
+  bool disable_hard_nat_probing = false;
+  /// Test hooks for deterministic PortMapper integration tests.
+  std::optional<dojio::Ipv4Endpoint> portmap_test_gateway{};
+  std::optional<dojio::Ipv4Endpoint> portmap_test_ssdp{};
   /// Test hook: route every datagram through a userspace NAT gateway that
   /// translates the source to a public endpoint. When set, only STUN-reflexive
   /// endpoints are advertised (local interface endpoints are hidden).
   std::optional<IpEndpoint> udp_nat_gateway{};
+};
+
+struct MagicsockDiscoPingResult {
+  std::chrono::nanoseconds latency{};
+  std::optional<IpEndpoint> direct_endpoint{};
+  bool via_derp = false;
 };
 
 struct MagicsockStats {
@@ -72,6 +102,7 @@ struct MagicsockStats {
   std::uint64_t disco_replays_dropped = 0;
   std::uint64_t stun_requests_sent = 0;
   std::uint64_t stun_responses = 0;
+  std::uint64_t hard_nat_probes_sent = 0;
   std::uint64_t data_packets_received = 0;
   std::uint64_t udp_recv_errors = 0;
   std::uint64_t udp_send_errors = 0;
@@ -136,8 +167,14 @@ public:
   /// or queue a DERP CallMeMaybe.
   void handle_derp_packet(const NodePublic& peer, PmrVector<std::uint8_t> payload);
   /// Sends a data packet: direct UDP when the path is DirectActive and fresh,
-  /// otherwise queues it through the DERP outbox (or drops when fallback is off).
+  /// otherwise queues it through the DERP outbox (or drops when fallback is off)
+  /// and triggers rate-limited direct path discovery.
   void send_packet(const NodePublic& peer, PmrVector<std::uint8_t> payload);
+
+  /// Sends an active Disco Ping to peer (triggering direct path discovery if
+  /// not already DirectActive) and waits for the first Pong over direct UDP or DERP.
+  [[nodiscard]] Result<MagicsockDiscoPingResult> disco_ping(const NodePublic& peer,
+                                                            std::chrono::nanoseconds timeout = std::chrono::seconds{5});
 
   /// Blocks the calling fiber until an inbound data packet is available.
   [[nodiscard]] Result<MagicsockPacket> recv_data();
@@ -151,6 +188,8 @@ public:
   [[nodiscard]] MagicsockStats stats() const noexcept;
   [[nodiscard]] std::optional<std::uint16_t> udp4_port() const noexcept;
   [[nodiscard]] std::optional<std::uint16_t> udp6_port() const noexcept;
+  [[nodiscard]] std::optional<bool> mapping_varies_by_dest_ip() const noexcept;
+  [[nodiscard]] std::optional<dojio::Ipv4Endpoint> portmapped_endpoint() const noexcept;
 
   [[nodiscard]] NodePublic node_public() const noexcept;
   [[nodiscard]] DiscoPublic disco_public() const noexcept;

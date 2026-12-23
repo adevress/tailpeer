@@ -8,14 +8,23 @@
 #include <random>
 #include <set>
 #include <span>
+#include <string>
 #include <utility>
+#include <variant>
 #include <vector>
+
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <dojio/fiber.hpp>
 #include <dojio/result.hpp>
 #include <dojio/socket.hpp>
 #include <fmt/format.h>
-#include <unistd.h>
+
+#include <kiwaii/http/client.hpp>
+#include <kiwaii/http/message.hpp>
+#include <kiwaii/http/url.hpp>
 
 #include "derp_node_util.hpp"
 #include "endian.hpp"
@@ -31,6 +40,8 @@ namespace tailpeer::detail {
 namespace {
 
 constexpr auto k_region_probe_timeout = std::chrono::milliseconds{2000};
+constexpr auto k_https_probe_timeout = std::chrono::milliseconds{2500};
+constexpr std::uint64_t k_max_https_probe_body = 8U * 1024U;
 
 /// STUN Binding Responses are below 600 bytes; 2048 leaves room for extensions.
 constexpr std::uint64_t k_stun_buffer = 2048;
@@ -52,78 +63,101 @@ bool region_has_relay(const DerpRegion& region) {
   return false;
 }
 
-/// IPv4 STUN endpoints of a region. Only literals can be probed without DNS: a
-/// DNS-only node is resolved later by `resolve_stun_servers` for the real STUN
-/// client.
-std::vector<dojio::Ipv4Endpoint> stun_endpoints_for(const DerpRegion& region) {
-  std::vector<dojio::Ipv4Endpoint> endpoints;
+/// IPv4 and IPv6 literal STUN endpoints of a region.
+std::vector<IpEndpoint> stun_endpoints_for(const DerpRegion& region) {
+  std::vector<IpEndpoint> endpoints;
   for (const auto& node : region.nodes) {
     if (node.stun_port < 0 || node.stun_port > 65535) {
       continue;
     }
     const auto port = static_cast<std::uint16_t>(node.stun_port == 0 ? k_default_stun_port : node.stun_port);
-    if (!node_has_ipv4(node)) {
-      continue;
+    if (node_has_ipv4(node)) {
+      if (auto endpoint = dojio::Ipv4Endpoint::parse(node.ipv4, port)) {
+        endpoints.emplace_back(*endpoint);
+      }
     }
-    if (auto endpoint = dojio::Ipv4Endpoint::parse(node.ipv4, port)) {
-      endpoints.push_back(*endpoint);
+    if (node_has_ipv6(node)) {
+      if (auto endpoint = dojio::Ipv6Endpoint::parse(node.ipv6, port)) {
+        endpoints.emplace_back(*endpoint);
+      }
     }
   }
   return endpoints;
 }
 
-/// Sends one binding request per probe on a single IPv4 UDP socket and records
-/// the first RTT sample of each answering region. A probe that times out, or a
-/// single unreachable endpoint, leaves the other regions' samples intact.
+/// Sends one binding request per probe on dual-stack UDP sockets (IPv4 +
+/// optional IPv6) and records the first RTT sample of each answering region.
 Result<PmrMap<std::int64_t, std::chrono::nanoseconds>>
-probe_regions(const std::vector<std::pair<std::int64_t, dojio::Ipv4Endpoint>>& probes,
-              std::pmr::memory_resource* resource) {
-  auto socket = make_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp);
-  if (!socket) {
-    return tl::unexpected(socket.error());
-  }
+probe_regions(const std::vector<std::pair<std::int64_t, IpEndpoint>>& probes, std::pmr::memory_resource* resource) {
   struct SocketGuard {
-    dojio::FileDescriptor fd;
-    explicit SocketGuard(dojio::FileDescriptor descriptor) : fd(descriptor) {}
+    dojio::FileDescriptor fd{};
     ~SocketGuard() {
       if (fd) {
-        ::close(fd.value());
+        static_cast<void>(::close(fd.value()));
       }
     }
-  } guard{*socket};
-  auto bound = dojio::effio::bind(*socket, dojio::Ipv4Endpoint{0U, 0U});
-  if (!bound) {
-    return tl::unexpected(from_dojio_error(bound.error(), "netcheck bind() failed"));
+  };
+  SocketGuard guard4{};
+  SocketGuard guard6{};
+
+  auto sock4 = make_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp);
+  if (sock4) {
+    if (auto bound = dojio::effio::bind(*sock4, dojio::Ipv4Endpoint{0U, 0U}); bound) {
+      guard4.fd = *sock4;
+    } else {
+      static_cast<void>(::close(sock4->value()));
+    }
+  }
+  auto sock6 = make_socket(dojio::AddressFamily::Inet6, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp);
+  if (sock6) {
+    const std::int32_t v6_only = 1;
+    static_cast<void>(
+        ::setsockopt(sock6->value(), IPPROTO_IPV6, IPV6_V6ONLY, &v6_only, static_cast<socklen_t>(sizeof(v6_only))));
+    if (auto bound = dojio::effio::bind(*sock6, dojio::Ipv6Endpoint{}); bound) {
+      guard6.fd = *sock6;
+    } else {
+      static_cast<void>(::close(sock6->value()));
+    }
+  }
+  if (!guard4.fd && !guard6.fd) {
+    return tl::unexpected(make_error(ErrorOpcode::IoFailure, "netcheck could not bind any UDP socket"));
   }
 
   PmrMap<StunTxId, std::int64_t> pending(resource);
+  std::set<std::int64_t> probed_regions;
   const auto started = std::chrono::steady_clock::now();
   for (const auto& [region_id, endpoint] : probes) {
+    const bool is_v4 = std::holds_alternative<dojio::Ipv4Endpoint>(endpoint);
+    const dojio::FileDescriptor fd = is_v4 ? guard4.fd : guard6.fd;
+    if (!fd) {
+      continue;
+    }
     auto request = make_stun_binding_request();
     auto packet = encode_stun_binding_request(request, "tailpeer-netcheck", resource);
     pending.emplace(request.tx_id, region_id);
-    auto sent = dojio::effio::send_to(*socket, std::move(packet), dojio::IpEndpoint{endpoint});
+    auto sent = dojio::effio::send_to(fd, std::move(packet), endpoint);
     if (!sent) {
-      log(LogLevel::Debug, "netcheck: STUN probe to region {} failed: {}", region_id,
+      pending.erase(request.tx_id);
+      log(LogLevel::Debug, "netcheck: STUN probe to region {} ({}) failed: {}", region_id, endpoint_to_string(endpoint),
           from_dojio_error(sent.error(), "netcheck send_to()").message);
       continue;
     }
+    probed_regions.insert(region_id);
     log(LogLevel::Debug, "netcheck: STUN probe -> region {} at {}", region_id, endpoint_to_string(endpoint));
   }
 
-  std::set<std::int64_t> probed_regions;
-  for (const auto& [region_id, endpoint] : probes) {
-    (void)endpoint;
-    probed_regions.insert(region_id);
-  }
   PmrMap<std::int64_t, std::chrono::nanoseconds> samples(resource);
-  auto collect = [&]() -> Result<void> {
-    while (samples.size() < probed_regions.size()) {
+  if (probed_regions.empty()) {
+    return samples;
+  }
+
+  auto collect_fd = [&](dojio::FileDescriptor fd, dojio::effio::Switch& sw) {
+    while (samples.size() < probed_regions.size() && !sw.is_cancelled()) {
       PmrVector<std::uint8_t> buffer(resource);
       buffer.resize(static_cast<std::size_t>(k_stun_buffer));
-      auto received = dojio::effio::recv_from(*socket, std::move(buffer), 0);
+      auto received = dojio::effio::recv_from(fd, std::move(buffer), 0);
       if (!received) {
-        return tl::unexpected(from_dojio_error(received.error(), "netcheck recv_from() failed"));
+        return;
       }
       const auto now = std::chrono::steady_clock::now();
       const std::span<const std::uint8_t> packet(received->buffer.data(), static_cast<std::size_t>(received->size));
@@ -139,18 +173,103 @@ probe_regions(const std::vector<std::pair<std::int64_t, dojio::Ipv4Endpoint>>& p
       const std::int64_t region_id = match->second;
       pending.erase(match);
       samples.try_emplace(region_id, now - started);
+      if (samples.size() >= probed_regions.size()) {
+        sw.cancel();
+        return;
+      }
     }
-    return {};
   };
-  // Wait for every probed region, but never longer than the probe budget: the
-  // samples collected so far are enough to pick a region.
-  auto probed = dojio::effio::with_timeout(k_region_probe_timeout, collect);
-  if (!probed) {
-    if (dojio::effio::check_cancelled()) {
-      return tl::unexpected(make_error(ErrorOpcode::Cancelled, "DERP region probe cancelled"));
+
+  dojio::effio::Switch::run([&](dojio::effio::Switch& probe_sw) {
+    if (guard4.fd) {
+      probe_sw.fork([&] { collect_fd(guard4.fd, probe_sw); });
     }
-    log(LogLevel::Debug, "netcheck: STUN probe budget expired, using {} samples", samples.size());
+    if (guard6.fd) {
+      probe_sw.fork([&] { collect_fd(guard6.fd, probe_sw); });
+    }
+    probe_sw.fork([&] {
+      if (dojio::effio::sleep(k_region_probe_timeout)) {
+        probe_sw.cancel();
+      }
+    });
+  });
+
+  if (dojio::effio::check_cancelled()) {
+    return tl::unexpected(make_error(ErrorOpcode::Cancelled, "DERP region probe cancelled"));
   }
+  return samples;
+}
+
+/// HTTPS latency fallback (matching netcheck.measureHTTPSLatency) when all UDP
+/// STUN probes produced zero responses (e.g. outbound UDP is blocked).
+PmrMap<std::int64_t, std::chrono::nanoseconds> probe_regions_https(const DerpMap& map,
+                                                                   std::pmr::memory_resource* resource) {
+  PmrMap<std::int64_t, std::chrono::nanoseconds> samples(resource);
+  std::vector<std::pair<std::int64_t, std::string>> targets;
+  for (const auto& [region_id, region] : map.regions) {
+    if (!region_has_relay(region)) {
+      continue;
+    }
+    for (const auto& node : region.nodes) {
+      if (node.stun_only || node.insecure_for_tests || node.host_name.empty()) {
+        continue;
+      }
+      if (dojio::Ipv4Endpoint::parse(node.host_name, 0U) || dojio::Ipv6Endpoint::parse(node.host_name, 0U)) {
+        continue;
+      }
+      std::string url = fmt::format("https://{}", node.host_name);
+      if (node.derp_port > 0 && node.derp_port != 443 && node.derp_port <= 65535) {
+        url += fmt::format(":{}", node.derp_port);
+      }
+      url += "/derp/latency-check";
+      targets.emplace_back(region_id, std::move(url));
+      break;
+    }
+  }
+  if (targets.empty()) {
+    return samples;
+  }
+
+  log(LogLevel::Debug, "netcheck: UDP STUN returned 0 samples, trying HTTPS latency probes on {} region(s)",
+      targets.size());
+  dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+    for (const auto& [region_id, url_text] : targets) {
+      sw.fork([&, region_id, url_text] {
+        kiwaii::http::ClientOptions opts;
+        opts.user_agent = "tailpeer-netcheck/0.1";
+        opts.max_body_size = k_max_https_probe_body;
+        opts.max_decompressed_body_size = k_max_https_probe_body;
+        opts.request_timeout = std::chrono::duration_cast<std::chrono::milliseconds>(k_https_probe_timeout);
+        opts.resource = resource;
+        auto client = kiwaii::http::Client::create(opts);
+        if (!client) {
+          return;
+        }
+        auto url = kiwaii::http::parse_url(url_text, resource);
+        if (!url) {
+          return;
+        }
+        kiwaii::http::ClientRequestBuilder req{resource};
+        req.url = std::move(*url);
+        req.method = kiwaii::http::Method::Get;
+        const auto t0 = std::chrono::steady_clock::now();
+        auto response = client->send(std::move(req));
+        if (!response) {
+          return;
+        }
+        const auto status_code = kiwaii::http::value(response->status);
+        if (status_code >= 200U && status_code < 300U) {
+          const auto rtt = std::chrono::steady_clock::now() - t0;
+          samples.try_emplace(region_id, rtt);
+        }
+      });
+    }
+    sw.fork([&] {
+      if (dojio::effio::sleep(k_https_probe_timeout)) {
+        sw.cancel();
+      }
+    });
+  });
   return samples;
 }
 
@@ -174,7 +293,7 @@ Result<DerpRegion> select_region(const DerpMap& map, std::int64_t requested_regi
     return copy_region(map.regions.begin()->second, resource);
   }
 
-  std::vector<std::pair<std::int64_t, dojio::Ipv4Endpoint>> probes;
+  std::vector<std::pair<std::int64_t, IpEndpoint>> probes;
   for (const auto& [region_id, region] : map.regions) {
     if (!region_has_relay(region)) {
       continue; // STUN-only region: it can never host the DERP connection
@@ -191,6 +310,9 @@ Result<DerpRegion> select_region(const DerpMap& map, std::int64_t requested_regi
       return tl::unexpected(probed.error());
     }
     samples = std::move(*probed);
+  }
+  if (samples.empty()) {
+    samples = probe_regions_https(map, resource);
   }
 
   PmrVector<RegionLatency> latencies(resource);

@@ -50,6 +50,12 @@ public:
   [[nodiscard]] std::uint32_t local_index() const noexcept { return local_index_; }
   [[nodiscard]] std::uint32_t remote_index() const noexcept { return remote_index_; }
   [[nodiscard]] const NodePublic& peer_public() const noexcept { return peer_public_; }
+  [[nodiscard]] bool has_last_timestamp() const noexcept { return has_last_timestamp_; }
+  [[nodiscard]] const std::array<std::uint8_t, 12>& last_timestamp() const noexcept { return last_timestamp_; }
+  void set_last_timestamp(const std::array<std::uint8_t, 12>& timestamp) noexcept {
+    last_timestamp_ = timestamp;
+    has_last_timestamp_ = true;
+  }
 
   /// Initiator: builds a 148-byte handshake initiation.
   [[nodiscard]] Result<PmrVector<std::uint8_t>>

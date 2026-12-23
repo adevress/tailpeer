@@ -713,32 +713,61 @@ Result<void> DerpRelayClient::connect(dojio::effio::Switch& sw) {
 
   auto setup = [&state]() -> Result<void> {
     if (!valid_header_host(state.node.host) ||
+        (!state.node.ipv6_host.empty() && !valid_header_host(state.node.ipv6_host)) ||
         (!state.node.tls_name.empty() && !valid_header_host(state.node.tls_name))) {
       return tl::unexpected(
           make_error(ErrorOpcode::InvalidAddress, "DERP relay node host contains invalid characters"));
     }
     log(LogLevel::Debug, "derp: resolving relay {}:{}{}", state.node.host, state.node.port,
         state.node.insecure_for_tests ? " (plaintext test relay)" : " (TLS)");
-    auto endpoint = resolve_ipv4(state.node.host, state.node.port, state.resource);
-    if (!endpoint) {
-      return tl::unexpected(endpoint.error());
+    std::vector<IpEndpoint> targets;
+    TailpeerError resolve_error = make_error(ErrorOpcode::DnsFailure, "cannot resolve DERP relay host");
+    if (auto resolved = resolve_endpoints(state.node.host, state.node.port, state.resource); resolved) {
+      targets = std::move(*resolved);
+    } else {
+      resolve_error = resolved.error();
     }
-    auto socket = make_socket(dojio::AddressFamily::Inet, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp);
-    if (!socket) {
-      return tl::unexpected(socket.error());
+    if (!state.node.ipv6_host.empty()) {
+      if (auto v6 = resolve_ipv6(state.node.ipv6_host, state.node.port, state.resource); v6) {
+        const IpEndpoint ep{*v6};
+        if (std::find(targets.begin(), targets.end(), ep) == targets.end()) {
+          targets.push_back(ep);
+        }
+      }
     }
-    state.fd = *socket;
-    // Keep an idle relay connection from looking alive to the kernel for ~15 min
-    // after the path died; the 30s Ping/Pong watchdog complements this.
-    const std::int32_t keepalive = 1;
-    static_cast<void>(::setsockopt(state.fd.value(), SOL_SOCKET, SO_KEEPALIVE, &keepalive,
-                                   static_cast<socklen_t>(sizeof(keepalive))));
-    const std::string target = endpoint_to_string(*endpoint);
-    auto connected = dojio::effio::connect(state.fd, *endpoint);
-    if (!connected) {
-      return tl::unexpected(from_dojio_error(connected.error(), fmt::format("connect DERP relay {}", target)));
+    if (targets.empty()) {
+      return tl::unexpected(resolve_error);
     }
-    log(LogLevel::Debug, "derp: TCP connected to relay {}", target);
+    TailpeerError connect_error = make_error(ErrorOpcode::IoFailure, "cannot connect to DERP relay");
+    bool tcp_connected = false;
+    std::string connected_target;
+    for (const auto& endpoint : targets) {
+      const auto family = std::holds_alternative<dojio::Ipv4Endpoint>(endpoint) ? dojio::AddressFamily::Inet
+                                                                                : dojio::AddressFamily::Inet6;
+      auto socket = make_socket(family, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp);
+      if (!socket) {
+        connect_error = socket.error();
+        continue;
+      }
+      const std::int32_t keepalive = 1;
+      static_cast<void>(::setsockopt(socket->value(), SOL_SOCKET, SO_KEEPALIVE, &keepalive,
+                                     static_cast<socklen_t>(sizeof(keepalive))));
+      const std::string target = endpoint_to_string(endpoint);
+      auto connected = std::visit([&](const auto& ep) { return dojio::effio::connect(*socket, ep); }, endpoint);
+      if (!connected) {
+        connect_error = from_dojio_error(connected.error(), fmt::format("connect DERP relay {}", target));
+        static_cast<void>(::close(socket->value()));
+        continue;
+      }
+      state.fd = *socket;
+      connected_target = target;
+      tcp_connected = true;
+      break;
+    }
+    if (!tcp_connected) {
+      return tl::unexpected(connect_error);
+    }
+    log(LogLevel::Debug, "derp: TCP connected to relay {}", connected_target);
     if (state.node.insecure_for_tests) {
       log(LogLevel::Debug, "derp: plaintext test relay session, waiting for ServerKey");
       return state.derp_handshake(std::string_view{});

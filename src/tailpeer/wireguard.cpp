@@ -1,6 +1,7 @@
 #include <tailpeer/wireguard.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 
 #include "blake2s.hpp"
@@ -82,10 +83,20 @@ std::array<std::uint8_t, 16> mac1_for(const NodePublic& peer_static, std::span<c
 }
 
 std::array<std::uint8_t, 12> make_timestamp() {
+  static std::atomic<std::uint64_t> last_ns{0U};
   const auto now = std::chrono::system_clock::now().time_since_epoch();
-  const auto seconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(now).count());
-  const auto nanos =
-      static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() % 1000000000LL);
+  const auto raw_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+  const std::uint64_t now_ns = raw_ns > 0 ? static_cast<std::uint64_t>(raw_ns) : 1ULL;
+  std::uint64_t prev = last_ns.load(std::memory_order_relaxed);
+  std::uint64_t monotonic_ns = 0ULL;
+  for (;;) {
+    monotonic_ns = now_ns > prev ? now_ns : (prev + 1ULL);
+    if (last_ns.compare_exchange_weak(prev, monotonic_ns, std::memory_order_relaxed)) {
+      break;
+    }
+  }
+  const std::uint64_t seconds = monotonic_ns / 1000000000ULL;
+  const std::uint32_t nanos = static_cast<std::uint32_t>(monotonic_ns % 1000000000ULL);
   const std::uint64_t tai = seconds + 4611686018427387914ULL;
   std::array<std::uint8_t, 12> timestamp{};
   for (std::uint32_t i = 0; i < 8U; i += 1U) {

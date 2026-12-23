@@ -171,9 +171,12 @@ public:
 
   Result<void> setup(dojio::effio::Switch& sw) {
     Result<DerpRegion> selected = tl::unexpected(make_error(ErrorOpcode::InvalidAddress, "no DERP region"));
+    std::optional<DerpMap> loaded_map;
+    const DerpMap* map_for_stun = nullptr;
     if (options_.region.has_value()) {
       selected = copy_region(*options_.region, resource_);
     } else if (options_.derp_map.has_value()) {
+      map_for_stun = &*options_.derp_map;
       selected = select_region(*options_.derp_map, options_.region_id, resource_);
     } else {
       DerpMapFetchOptions fetch;
@@ -184,7 +187,9 @@ public:
       if (!map) {
         return tl::unexpected(map.error());
       }
-      selected = select_region(*map, options_.region_id, resource_);
+      loaded_map = std::move(*map);
+      map_for_stun = &*loaded_map;
+      selected = select_region(*loaded_map, options_.region_id, resource_);
     }
     if (!selected) {
       return tl::unexpected(selected.error());
@@ -195,7 +200,7 @@ public:
     }
     build_addr(region_);
 
-    auto stun = resolve_stun_servers(region_, resource_);
+    auto stun = resolve_stun_servers_with_map(region_, map_for_stun, resource_);
     if (!stun) {
       return tl::unexpected(stun.error());
     }
@@ -387,7 +392,7 @@ public:
     }
     log(LogLevel::Debug, "server: MeowPing from client {}, registering", source.to_string());
     auto transport = std::make_shared<MagicsockTransport>(magicsock_, source);
-    auto session = std::make_shared<TunnelSession>(*transport, key_.public_key(), source, psk_, resource_);
+    auto session = std::make_shared<TunnelSession>(*transport, key_, source, psk_, resource_);
     transports_[source] = transport;
     for (const auto& [port, listener] : tcp_listeners_) {
       session->register_tcp_listener(port, listener);

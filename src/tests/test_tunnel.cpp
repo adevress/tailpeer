@@ -75,16 +75,6 @@ private:
   std::shared_ptr<std::vector<std::vector<std::uint8_t>>> capture_;
 };
 
-class CaptureLink : public detail::PacketTransport {
-public:
-  [[nodiscard]] Result<void> send_packet(PmrVector<std::uint8_t> payload) override {
-    sizes.push_back(payload.size());
-    return {};
-  }
-  void close() override {}
-  std::vector<std::size_t> sizes;
-};
-
 /// Lossy queue link: queues packets to the peer and a pump fiber delivers them
 /// with the configured drop/reorder/duplicate pattern.
 class LossyLink : public detail::PacketTransport {
@@ -300,8 +290,8 @@ void run_transfer_test(LossyLink::Config config_a, LossyLink::Config config_b, b
     auto holder_b = std::make_shared<std::weak_ptr<detail::TunnelSession>>();
     auto link_a = std::make_shared<LossyLink>(holder_b, config_a);
     auto link_b = std::make_shared<LossyLink>(holder_a, config_b);
-    auto session_a = std::make_shared<detail::TunnelSession>(*link_a, key_a.public_key(), key_b.public_key(), psk);
-    auto session_b = std::make_shared<detail::TunnelSession>(*link_b, key_b.public_key(), key_a.public_key(), psk);
+    auto session_a = std::make_shared<detail::TunnelSession>(*link_a, key_a, key_b.public_key(), psk);
+    auto session_b = std::make_shared<detail::TunnelSession>(*link_b, key_b, key_a.public_key(), psk);
     *holder_a = session_a;
     *holder_b = session_b;
     auto listener = make_test_listener(1234);
@@ -406,21 +396,36 @@ TEST_CASE("tunnel frames fit the tunnel MTU") {
     const auto key_a = NodePrivate::generate();
     const auto key_b = NodePrivate::generate();
     const auto psk = PresharedKey::generate();
-    CaptureLink capture;
-    auto session = std::make_shared<detail::TunnelSession>(capture, key_a.public_key(), key_b.public_key(), psk);
-    auto stream_result = session->open_tcp(1234);
+    auto captured = std::make_shared<std::vector<std::vector<std::uint8_t>>>();
+    auto peer_a = std::make_shared<std::weak_ptr<detail::TunnelSession>>();
+    auto peer_b = std::make_shared<std::weak_ptr<detail::TunnelSession>>();
+    auto link_a = std::make_shared<DirectLink>();
+    auto link_b = std::make_shared<DirectLink>();
+    link_a->set_peer(peer_b);
+    link_a->set_capture(captured);
+    link_b->set_peer(peer_a);
+    auto session_a = std::make_shared<detail::TunnelSession>(*link_a, key_a, key_b.public_key(), psk);
+    auto session_b = std::make_shared<detail::TunnelSession>(*link_b, key_b, key_a.public_key(), psk);
+    *peer_a = session_a;
+    *peer_b = session_b;
+    auto listener = make_test_listener(1234);
+    session_b->register_tcp_listener(1234, listener);
+    auto stream_result = session_a->open_tcp(1234);
     REQUIRE(stream_result.has_value());
     TcpStream stream = std::move(*stream_result);
     std::vector<std::byte> payload(k_transfer_chunk, std::byte{0x42});
     REQUIRE(stream.write(payload).has_value());
-    REQUIRE(capture.sizes.size() >= 2U);
+    REQUIRE(captured->size() >= 3U);
+    CHECK(session_a->handshake_complete());
+    CHECK(session_b->handshake_complete());
     std::size_t largest = 0;
-    for (const auto size : capture.sizes) {
-      largest = std::max(largest, size);
+    for (const auto& packet : *captured) {
+      largest = std::max(largest, packet.size());
     }
     CHECK(largest <= detail::k_max_udp_datagram);
     CHECK(largest > detail::k_max_udp_datagram / 2U);
-    session->close();
+    session_a->close();
+    session_b->close();
   });
   REQUIRE(run.has_value());
 }
@@ -435,7 +440,7 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
     auto peer_a = std::make_shared<std::weak_ptr<detail::TunnelSession>>();
     auto link_b = std::make_shared<DirectLink>();
     link_b->set_peer(peer_a);
-    auto server = std::make_shared<detail::TunnelSession>(*link_b, key_b.public_key(), key_a.public_key(), psk);
+    auto server = std::make_shared<detail::TunnelSession>(*link_b, key_b, key_a.public_key(), psk);
     auto server_listener = make_test_listener(1234);
     server->register_tcp_listener(1234, server_listener);
     *server_holder = server;
@@ -459,8 +464,7 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
       });
       auto client1_link = std::make_shared<DirectLink>();
       client1_link->set_peer(server_holder);
-      auto client1 =
-          std::make_shared<detail::TunnelSession>(*client1_link, key_a.public_key(), key_b.public_key(), psk);
+      auto client1 = std::make_shared<detail::TunnelSession>(*client1_link, key_a, key_b.public_key(), psk);
       *peer_a = client1;
       auto stream1 = client1->open_tcp(1234);
       REQUIRE(stream1.has_value());
@@ -476,8 +480,7 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
       client1->close();
       auto client2_link = std::make_shared<DirectLink>();
       client2_link->set_peer(server_holder);
-      auto client2 =
-          std::make_shared<detail::TunnelSession>(*client2_link, key_a.public_key(), key_b.public_key(), psk);
+      auto client2 = std::make_shared<detail::TunnelSession>(*client2_link, key_a, key_b.public_key(), psk);
       *peer_a = client2;
       auto stream2 = client2->open_tcp(1234);
       REQUIRE(stream2.has_value());
@@ -510,7 +513,7 @@ TEST_CASE("a forged tunnel epoch cannot reset replay protection") {
     auto peer_a = std::make_shared<std::weak_ptr<detail::TunnelSession>>();
     auto link_b = std::make_shared<DirectLink>();
     link_b->set_peer(peer_a);
-    auto server = std::make_shared<detail::TunnelSession>(*link_b, key_b.public_key(), key_a.public_key(), psk);
+    auto server = std::make_shared<detail::TunnelSession>(*link_b, key_b, key_a.public_key(), psk);
     auto server_listener = make_test_listener(1234);
     server->register_udp_listener(1234, server_listener);
     *server_holder = server;
@@ -518,7 +521,7 @@ TEST_CASE("a forged tunnel epoch cannot reset replay protection") {
     auto link_a = std::make_shared<DirectLink>();
     link_a->set_peer(server_holder);
     link_a->set_capture(captured);
-    auto client = std::make_shared<detail::TunnelSession>(*link_a, key_a.public_key(), key_b.public_key(), psk);
+    auto client = std::make_shared<detail::TunnelSession>(*link_a, key_a, key_b.public_key(), psk);
     *peer_a = client;
 
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
@@ -555,13 +558,21 @@ TEST_CASE("a forged tunnel epoch cannot reset replay protection") {
       CHECK(datagrams[0] == "x");
       CHECK(datagrams[1] == "y");
 
-      REQUIRE(captured->size() >= 3U);
-      auto forged = (*captured)[1];
-      REQUIRE(forged.size() > 8U);
-      forged[0] = static_cast<std::uint8_t>(forged[0] ^ 0x01U);
-      server->handle_payload(PmrVector<std::uint8_t>(forged.begin(), forged.end()));
-      auto replay = (*captured)[1];
-      server->handle_payload(PmrVector<std::uint8_t>(replay.begin(), replay.end()));
+      // Locate the WireGuard Type-4 datagram packets ("x" and "y") after Type-1,
+      // SessionHello, and OpenUdp.
+      REQUIRE(captured->size() >= 5U);
+      const auto& x_packet = (*captured)[3];
+      REQUIRE(x_packet.size() > 16U);
+      CHECK(x_packet[0] == 4U);
+      // Tampering with receiver_index or counter must fail without resetting replay.
+      auto forged_idx = x_packet;
+      forged_idx[4] = static_cast<std::uint8_t>(forged_idx[4] ^ 0x01U);
+      server->handle_payload(PmrVector<std::uint8_t>(forged_idx.begin(), forged_idx.end()));
+      auto forged_ctr = x_packet;
+      forged_ctr[8] = static_cast<std::uint8_t>(forged_ctr[8] ^ 0x01U);
+      server->handle_payload(PmrVector<std::uint8_t>(forged_ctr.begin(), forged_ctr.end()));
+      // Exact replay of the authenticated Type-4 packet must be rejected.
+      server->handle_payload(PmrVector<std::uint8_t>(x_packet.begin(), x_packet.end()));
 
       REQUIRE(send("z").has_value());
       const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds{3};
@@ -678,7 +689,7 @@ TEST_CASE("a replayed packet from a retired session epoch is rejected") {
     auto peer_a = std::make_shared<std::weak_ptr<detail::TunnelSession>>();
     auto link_b = std::make_shared<DirectLink>();
     link_b->set_peer(peer_a);
-    auto server = std::make_shared<detail::TunnelSession>(*link_b, key_b.public_key(), key_a.public_key(), psk);
+    auto server = std::make_shared<detail::TunnelSession>(*link_b, key_b, key_a.public_key(), psk);
     auto listener = make_test_listener(1234);
     server->register_listener(1234, listener);
     *server_holder = server;
@@ -687,24 +698,22 @@ TEST_CASE("a replayed packet from a retired session epoch is rejected") {
     auto link_a1 = std::make_shared<DirectLink>();
     link_a1->set_peer(server_holder);
     link_a1->set_capture(captured);
-    auto client1 = std::make_shared<detail::TunnelSession>(*link_a1, key_a.public_key(), key_b.public_key(), psk);
+    auto client1 = std::make_shared<detail::TunnelSession>(*link_a1, key_a, key_b.public_key(), psk);
     *peer_a = client1;
     auto stream1 = client1->open_tcp(1234);
     REQUIRE(stream1.has_value());
     auto accepted1 = listener->accept_tcp();
     REQUIRE(accepted1.has_value());
-    REQUIRE_FALSE(captured->empty());
-    const auto& first_packet = captured->front();
-    std::uint64_t old_epoch = 0;
-    for (std::size_t i = 0; i < 8U && i < first_packet.size(); i += 1U) {
-      old_epoch = (old_epoch << 8U) | static_cast<std::uint64_t>(first_packet[i]);
-    }
+    REQUIRE(captured->size() >= 3U);
+    const std::uint64_t old_epoch = client1->send_epoch();
+    const auto old_initiation = (*captured)[0];
+    const auto old_open_packet = (*captured)[2];
 
-    // A recreated session with the same keys/PSK adopts a new epoch and retires
-    // the old one.
+    // A recreated session with the same keys/PSK completes a new WireGuard
+    // handshake, adopts a new epoch, and retires the old one.
     auto link_a2 = std::make_shared<DirectLink>();
     link_a2->set_peer(server_holder);
-    auto client2 = std::make_shared<detail::TunnelSession>(*link_a2, key_a.public_key(), key_b.public_key(), psk);
+    auto client2 = std::make_shared<detail::TunnelSession>(*link_a2, key_a, key_b.public_key(), psk);
     *peer_a = client2;
     auto stream2 = client2->open_tcp(1234);
     REQUIRE(stream2.has_value());
@@ -712,8 +721,10 @@ TEST_CASE("a replayed packet from a retired session epoch is rejected") {
     REQUIRE(accepted2.has_value());
     retired = server->is_retired_epoch(old_epoch);
 
-    // Replaying the old epoch OpenTcp frame must not create a stream.
-    server->handle_payload(PmrVector<std::uint8_t>(first_packet.begin(), first_packet.end()));
+    // Replaying both the old WireGuard initiation (stale TAI64N timestamp) and
+    // the old Type-4 OpenTcp packet (wiped receiver_index) must not create a stream.
+    server->handle_payload(PmrVector<std::uint8_t>(old_initiation.begin(), old_initiation.end()));
+    server->handle_payload(PmrVector<std::uint8_t>(old_open_packet.begin(), old_open_packet.end()));
     std::optional<Result<TcpStream>> replay_accept;
     auto replay_wait = dojio::effio::with_timeout(std::chrono::milliseconds{80}, [&]() -> Result<void> {
       replay_accept = listener->accept_tcp();
@@ -789,8 +800,8 @@ TEST_CASE("TunnelSession rejects reflected packets without resetting active stre
     link_a->set_peer(peer_b);
     link_b->set_peer(peer_a);
 
-    auto session_a = std::make_shared<detail::TunnelSession>(*link_a, key_a.public_key(), key_b.public_key(), psk);
-    auto session_b = std::make_shared<detail::TunnelSession>(*link_b, key_b.public_key(), key_a.public_key(), psk);
+    auto session_a = std::make_shared<detail::TunnelSession>(*link_a, key_a, key_b.public_key(), psk);
+    auto session_b = std::make_shared<detail::TunnelSession>(*link_b, key_b, key_a.public_key(), psk);
     *peer_a = session_a;
     *peer_b = session_b;
 
@@ -803,11 +814,13 @@ TEST_CASE("TunnelSession rejects reflected packets without resetting active stre
     REQUIRE(stream_b.has_value());
     REQUIRE(!capture_a->empty());
 
-    // Reflect Peer A's own encrypted OpenTcp packet straight back to Peer A.
-    // Because session keys bind (sender, receiver), Peer A must drop it and keep
-    // its active stream and Peer B's epoch intact.
-    const auto reflected = capture_a->front();
-    session_a->handle_payload(PmrVector<std::uint8_t>(reflected.begin(), reflected.end()));
+    // Reflect every packet Peer A sent (WireGuard Type-1 initiation and Type-4
+    // transport packets) straight back to Peer A. Because Noise_IKpsk2 binds
+    // MAC1/static keys and asymmetric send/receive keys, Peer A must drop them
+    // and keep its active stream intact.
+    for (const auto& reflected : *capture_a) {
+      session_a->handle_payload(PmrVector<std::uint8_t>(reflected.begin(), reflected.end()));
+    }
     CHECK(session_a->active_streams() == 1U);
 
     const std::array<std::byte, 4> msg = {std::byte{'o'}, std::byte{'k'}, std::byte{'!'}, std::byte{'\n'}};
@@ -838,8 +851,8 @@ TEST_CASE("TunnelStream ignores 0-byte DataSeq and handles overlapping out-of-or
     link_a->set_peer(peer_b);
     link_b->set_peer(peer_a);
 
-    auto session_a = std::make_shared<detail::TunnelSession>(*link_a, key_a.public_key(), key_b.public_key(), psk);
-    auto session_b = std::make_shared<detail::TunnelSession>(*link_b, key_b.public_key(), key_a.public_key(), psk);
+    auto session_a = std::make_shared<detail::TunnelSession>(*link_a, key_a, key_b.public_key(), psk);
+    auto session_b = std::make_shared<detail::TunnelSession>(*link_b, key_b, key_a.public_key(), psk);
     *peer_a = session_a;
     *peer_b = session_b;
 
@@ -1014,4 +1027,173 @@ TEST_CASE("Server allow_client blocks unlisted clients and permits allowed clien
   REQUIRE(run.has_value());
   CHECK(denied_blocked);
   CHECK(allowed_ok);
+}
+
+TEST_CASE("WireGuard Noise_IKpsk2 session supports live rekey without dropping streams and rejects impersonators") {
+  bool rekey_stream_ok = false;
+  bool impersonator_rejected = false;
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
+    const auto key_a = NodePrivate::generate();
+    const auto key_b = NodePrivate::generate();
+    const auto eve_key = NodePrivate::generate();
+    const auto psk = PresharedKey::generate();
+
+    auto link_a = std::make_shared<DirectLink>();
+    auto link_b = std::make_shared<DirectLink>();
+    auto peer_a = std::make_shared<std::weak_ptr<detail::TunnelSession>>();
+    auto peer_b = std::make_shared<std::weak_ptr<detail::TunnelSession>>();
+    link_a->set_peer(peer_b);
+    link_b->set_peer(peer_a);
+
+    auto session_a = std::make_shared<detail::TunnelSession>(*link_a, key_a, key_b.public_key(), psk);
+    auto session_b = std::make_shared<detail::TunnelSession>(*link_b, key_b, key_a.public_key(), psk);
+    *peer_a = session_a;
+    *peer_b = session_b;
+
+    auto listener = make_test_listener(3333);
+    session_b->register_tcp_listener(3333, listener);
+
+    auto stream_a = session_a->open_tcp(3333);
+    REQUIRE(stream_a.has_value());
+    auto stream_b = listener->accept_tcp();
+    REQUIRE(stream_b.has_value());
+    REQUIRE(session_a->handshake_complete());
+    REQUIRE(session_b->handshake_complete());
+
+    const std::uint32_t idx_before = session_a->local_receiver_index();
+    const std::uint64_t hs_before = session_a->handshake_count();
+
+    // Send first message before rekey.
+    const std::string part1 = "before-rekey:";
+    std::vector<std::byte> b1(part1.size());
+    std::memcpy(b1.data(), part1.data(), part1.size());
+    REQUIRE(stream_a->write(b1).has_value());
+
+    // Trigger live WireGuard Noise_IKpsk2 rekey: keys & receiver indices rotate,
+    // while active streams stay open without reset.
+    session_a->rekey();
+    CHECK(session_a->handshake_count() > hs_before);
+    CHECK(session_a->local_receiver_index() != idx_before);
+    CHECK(session_a->active_streams() == 1U);
+    CHECK(session_b->active_streams() == 1U);
+
+    // Eve has the same PSK but a different static key: her WireGuard initiation
+    // must be rejected by session_b without disrupting the session.
+    auto eve_hs = WireGuardHandshake::create_initiator(eve_key, key_b.public_key(), psk, 0xCAFEU);
+    REQUIRE(eve_hs.has_value());
+    auto eve_init = eve_hs->create_initiation();
+    REQUIRE(eve_init.has_value());
+    const std::uint64_t b_hs_before_eve = session_b->handshake_count();
+    session_b->handle_payload(std::move(*eve_init));
+    impersonator_rejected = (session_b->handshake_count() == b_hs_before_eve);
+
+    // Send second message after rekey on the exact same TCP stream.
+    const std::string part2 = "after-rekey";
+    std::vector<std::byte> b2(part2.size());
+    std::memcpy(b2.data(), part2.data(), part2.size());
+    REQUIRE(stream_a->write(b2).has_value());
+    REQUIRE(stream_a->close_write().has_value());
+
+    std::string combined;
+    std::array<std::byte, 64> buf{};
+    while (true) {
+      auto n = stream_b->read(buf);
+      REQUIRE(n.has_value());
+      if (*n == 0U) {
+        break;
+      }
+      combined.append(reinterpret_cast<const char*>(buf.data()), static_cast<std::size_t>(*n));
+    }
+    rekey_stream_ok = (combined == "before-rekey:after-rekey");
+
+    session_a->close();
+    session_b->close();
+  });
+  REQUIRE(run.has_value());
+  CHECK(rekey_stream_ok);
+  CHECK(impersonator_rejected);
+}
+
+TEST_CASE("TunnelSession recovers from dropped handshake initiation and dropped OpenTcp via tick") {
+  bool recovered = false;
+  auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
+    const auto key_a = NodePrivate::generate();
+    const auto key_b = NodePrivate::generate();
+    const auto psk = PresharedKey::generate();
+
+    struct DropFirstNLink : public detail::PacketTransport {
+      std::shared_ptr<std::weak_ptr<detail::TunnelSession>> peer;
+      std::uint32_t drop_index_1 = 0;
+      std::uint32_t drop_index_2 = 0;
+      std::uint32_t count = 0;
+      [[nodiscard]] Result<void> send_packet(PmrVector<std::uint8_t> payload) override {
+        count += 1U;
+        if (count == drop_index_1 || count == drop_index_2) {
+          return {};
+        }
+        if (peer) {
+          if (auto session = peer->lock()) {
+            session->handle_payload(std::move(payload));
+          }
+        }
+        return {};
+      }
+    };
+
+    auto peer_a = std::make_shared<std::weak_ptr<detail::TunnelSession>>();
+    auto peer_b = std::make_shared<std::weak_ptr<detail::TunnelSession>>();
+    auto link_a = std::make_shared<DropFirstNLink>();
+    link_a->peer = peer_b;
+    // Packet 1 = initial WireGuard Type-1 initiation; Packet 4 = initial OpenTcp.
+    link_a->drop_index_1 = 1U;
+    link_a->drop_index_2 = 4U;
+    auto link_b = std::make_shared<DirectLink>();
+    link_b->set_peer(peer_a);
+
+    auto session_a = std::make_shared<detail::TunnelSession>(*link_a, key_a, key_b.public_key(), psk);
+    auto session_b = std::make_shared<detail::TunnelSession>(*link_b, key_b, key_a.public_key(), psk);
+    *peer_a = session_a;
+    *peer_b = session_b;
+
+    auto listener = make_test_listener(4444);
+    session_b->register_tcp_listener(4444, listener);
+
+    auto stream_a = session_a->open_tcp(4444);
+    REQUIRE(stream_a.has_value());
+    // Packet 1 (Type-1) was dropped, so handshake is not complete yet.
+    CHECK_FALSE(session_a->handshake_complete());
+
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      dojio::effio::Switch* sw_ptr = &sw;
+      sw.fork([&, sw_ptr] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (!recovered && std::chrono::steady_clock::now() < deadline) {
+          session_a->tick();
+          session_b->tick();
+          if (!dojio::effio::sleep(std::chrono::milliseconds{25})) {
+            break;
+          }
+        }
+        sw_ptr->cancel();
+      });
+      auto accepted = listener->accept_tcp();
+      if (accepted) {
+        const std::string ping = "ok";
+        std::vector<std::byte> bytes(ping.size());
+        std::memcpy(bytes.data(), ping.data(), ping.size());
+        if (stream_a->write(bytes).has_value()) {
+          std::array<std::byte, 16> buf{};
+          auto n = accepted->read(buf);
+          if (n && *n == 2U && std::memcmp(buf.data(), "ok", 2U) == 0) {
+            recovered = true;
+          }
+        }
+      }
+      sw.cancel();
+    });
+    session_a->close();
+    session_b->close();
+  });
+  REQUIRE(run.has_value());
+  CHECK(recovered);
 }

@@ -124,7 +124,10 @@ public:
   }
 
   Result<void> setup(dojio::effio::Switch& sw) {
+    std::optional<DerpMap> loaded_map;
+    const DerpMap* map_for_stun = nullptr;
     if (options_.derp_map.has_value() && region_.region_id == 0 && region_.nodes.empty()) {
+      map_for_stun = &*options_.derp_map;
       auto selected = select_region(*options_.derp_map, info_.region_id, resource_);
       if (!selected) {
         return tl::unexpected(selected.error());
@@ -139,17 +142,21 @@ public:
       if (!map) {
         return tl::unexpected(map.error());
       }
-      auto selected = select_region(*map, info_.region_id, resource_);
+      loaded_map = std::move(*map);
+      map_for_stun = &*loaded_map;
+      auto selected = select_region(*loaded_map, info_.region_id, resource_);
       if (!selected) {
         return tl::unexpected(selected.error());
       }
       region_ = std::move(*selected);
+    } else if (options_.derp_map.has_value()) {
+      map_for_stun = &*options_.derp_map;
     }
     if (info_.region.empty() && info_.region_id <= 0) {
       shuffle_region_nodes(region_);
     }
 
-    auto stun = resolve_stun_servers(region_, resource_);
+    auto stun = resolve_stun_servers_with_map(region_, map_for_stun, resource_);
     if (!stun) {
       return tl::unexpected(stun.error());
     }
@@ -201,14 +208,24 @@ public:
                                   ? make_error(ErrorOpcode::IoFailure, "DERP relay connection closed")
                                   : relay_event.error);
       }
-      if (relay_event.type == RelayEvent::Type::Packet && relay_event.source == server_key_ &&
-          is_meowed_packet(relay_event.payload)) {
-        break;
+      if (relay_event.type == RelayEvent::Type::Packet && relay_event.source == server_key_) {
+        if (is_disco_payload(relay_event.payload)) {
+          if (magicsock_) {
+            magicsock_.handle_derp_packet(server_key_, std::move(relay_event.payload));
+          }
+          continue;
+        }
+        if (is_meowed_packet(relay_event.payload)) {
+          break;
+        }
       }
     }
     ready_ = true;
     meowing_ = false;
     magicsock_.send_call_me_maybe(server_key_);
+    if (session_) {
+      session_->start_handshake();
+    }
     return {};
   }
 
@@ -384,8 +401,8 @@ public:
     }
     transport_.emplace(magicsock_, server_key_);
     std::pmr::polymorphic_allocator<TunnelSession> alloc{resource_};
-    session_ = dojio::BoxPtr<TunnelSession>::make_with_allocator(alloc, *transport_, key_.public_key(), server_key_,
-                                                                 psk_, resource_);
+    session_ =
+        dojio::BoxPtr<TunnelSession>::make_with_allocator(alloc, *transport_, key_, server_key_, psk_, resource_);
   }
 
   void drop_session_if_no_direct_path() {
@@ -405,6 +422,9 @@ public:
       meowing_ = false;
       if (magicsock_) {
         magicsock_.send_call_me_maybe(server_key_);
+      }
+      if (session_ && !session_->handshake_complete()) {
+        session_->start_handshake();
       }
       ready_event_.notify();
     }
@@ -477,13 +497,20 @@ public:
   }
 
   Result<DiscoPingResult> disco_ping(std::chrono::nanoseconds timeout) {
-    auto ping_result = ping(timeout);
-    if (!ping_result) {
-      return tl::unexpected(ping_result.error());
+    auto prepared = wait_ready(timeout);
+    if (!prepared) {
+      return tl::unexpected(prepared.error());
+    }
+    if (!magicsock_) {
+      return tl::unexpected(make_error(ErrorOpcode::Closed, "magicsock unavailable"));
+    }
+    auto result = magicsock_.disco_ping(server_key_, timeout);
+    if (!result) {
+      return tl::unexpected(result.error());
     }
     DiscoPingResult out;
-    out.latency = ping_result->latency;
-    out.direct_endpoint = server_direct_endpoint();
+    out.latency = result->latency;
+    out.direct_endpoint = result->direct_endpoint;
     out.derp_region_id = region_.region_id;
     out.derp_region_code = region_.region_code;
     return out;

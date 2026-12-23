@@ -19,9 +19,16 @@ bool is_disco_payload(const PmrVector<std::uint8_t>& payload) noexcept {
 RelayNode relay_node_for(const DerpNode& node) {
   RelayNode out;
   out.host = node_transport_host(node);
+  if (node_has_ipv6(node) && out.host != node.ipv6) {
+    out.ipv6_host = node.ipv6;
+  }
   out.port = (node.derp_port > 0 && node.derp_port <= 65535) ? static_cast<std::uint16_t>(node.derp_port)
                                                              : k_default_derp_port;
-  out.tls_name = node.host_name.empty() ? out.host : node.host_name;
+  if (!node.cert_name.empty()) {
+    out.tls_name = node.cert_name;
+  } else {
+    out.tls_name = node.host_name.empty() ? out.host : node.host_name;
+  }
   out.insecure_for_tests = node.insecure_for_tests;
   return out;
 }

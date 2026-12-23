@@ -22,11 +22,6 @@
 #include "endian.hpp"
 #include "log.hpp"
 
-namespace {
-/// ChaCha20-Poly1305 authentication tag length.
-constexpr std::size_t k_aead_tag_size = 16U;
-} // namespace
-
 namespace tailpeer::detail {
 namespace {
 
@@ -36,32 +31,14 @@ using detail::put_be64;
 using detail::read_be16;
 using detail::read_be32;
 using detail::read_be64;
+using detail::read_le32;
+using detail::read_le64;
 
-std::array<std::uint8_t, 12> make_nonce(std::uint64_t counter) {
-  std::array<std::uint8_t, 12> nonce{};
-  // Per-session key uniqueness comes from the derived key (PSK + direction keys
-  // + full epoch); the nonce is the monotonic packet counter in the low 8 bytes.
-  for (std::size_t i = 0; i < 8U; i += 1U) {
-    nonce[11U - i] = static_cast<std::uint8_t>((counter >> (8U * i)) & 0xFFU);
-  }
-  return nonce;
-}
-
-/// Derives a direction-bound per-session AEAD key. Mixing sender and receiver
-/// node keys prevents a relay or on-path attacker from reflecting a peer's own
-/// packets back to it to reset streams or retire the remote epoch.
-std::array<std::uint8_t, 32> derive_session_key(const PresharedKey& psk, const NodePublic& sender,
-                                                const NodePublic& receiver, std::uint64_t epoch) {
-  std::array<std::uint8_t, 32U + 32U + 8U> context{};
-  const auto sender_raw = sender.raw();
-  const auto receiver_raw = receiver.raw();
-  std::copy(sender_raw.begin(), sender_raw.end(), context.begin());
-  std::copy(receiver_raw.begin(), receiver_raw.end(), context.begin() + 32);
-  for (std::size_t i = 0; i < 8U; i += 1U) {
-    context[64U + (7U - i)] = static_cast<std::uint8_t>((epoch >> (8U * i)) & 0xFFU);
-  }
-  return crypto::hmac_blake2s(std::span<const std::uint8_t>(psk.raw()), context);
-}
+constexpr auto k_wg_rekey_after_time = std::chrono::seconds{120};
+constexpr auto k_wg_reject_after_time = std::chrono::seconds{180};
+constexpr std::uint64_t k_wg_rekey_after_messages = std::uint64_t{1} << 32U;
+constexpr auto k_wg_handshake_retry_base = std::chrono::milliseconds{250};
+constexpr std::size_t k_max_pending_tx = 256U;
 
 /// A fresh, non-zero per-session epoch.
 std::uint64_t random_epoch() {
@@ -72,6 +49,20 @@ std::uint64_t random_epoch() {
     value = (value << 8U) | static_cast<std::uint64_t>(byte);
   }
   return value == 0U ? 1U : value;
+}
+
+std::uint32_t random_wg_index(std::uint32_t avoid_a, std::uint32_t avoid_b) {
+  for (;;) {
+    std::array<std::uint8_t, 4> bytes{};
+    crypto::random_bytes(bytes);
+    const std::uint32_t value = (static_cast<std::uint32_t>(bytes[0]) << 24U) |
+                                (static_cast<std::uint32_t>(bytes[1]) << 16U) |
+                                (static_cast<std::uint32_t>(bytes[2]) << 8U) | static_cast<std::uint32_t>(bytes[3]);
+    // Avoid zero, STUN magic cookie in either byte order, and active indices.
+    if (value != 0U && value != 0x2112A442U && value != 0x42A41221U && value != avoid_a && value != avoid_b) {
+      return value;
+    }
+  }
 }
 
 std::span<const std::uint8_t> as_u8(std::span<const std::byte> bytes) {
@@ -132,13 +123,27 @@ Result<TunnelFrame> decode_tunnel_frame(std::span<const std::uint8_t> bytes, std
 // TunnelSession
 // ---------------------------------------------------------------------------
 
-TunnelSession::TunnelSession(PacketTransport& transport, NodePublic local_key, NodePublic remote_key, PresharedKey psk,
+void TunnelSession::SessionKeySlot::zeroize() noexcept {
+  crypto::zeroize(keys.sending);
+  crypto::zeroize(keys.receiving);
+  keys.local_index = 0U;
+  keys.remote_index = 0U;
+  send_counter = 0U;
+  recv_highest_counter = 0U;
+  recv_counter_bitmap = 0U;
+  recv_seen = false;
+  established_at = {};
+  valid = false;
+}
+
+TunnelSession::TunnelSession(PacketTransport& transport, NodePrivate local_key, NodePublic remote_key, PresharedKey psk,
                              std::pmr::memory_resource* resource)
-    : transport_(&transport), resource_(resource), local_key_(local_key), remote_key_(remote_key), psk_(psk),
-      send_epoch_(random_epoch()), streams_(resource), flows_(resource), tcp_listeners_(resource),
-      udp_listeners_(resource) {
+    : transport_(&transport), resource_(resource), local_private_(local_key), local_key_(local_key.public_key()),
+      remote_key_(remote_key), psk_(psk), send_epoch_(random_epoch()), pending_tx_(resource), streams_(resource),
+      flows_(resource), pending_opens_(resource), tcp_listeners_(resource), udp_listeners_(resource) {
   dojio::enforce_precondition(!psk_.is_zero());
-  send_key_ = derive_session_key(psk_, local_key_, remote_key_, send_epoch_);
+  dojio::enforce_precondition(!local_private_.is_zero());
+  dojio::enforce_precondition(!remote_key_.is_zero());
   id_direction_bit_ = local_key_ < remote_key_ ? 0x80000000U : 0U;
 }
 
@@ -173,8 +178,134 @@ TunnelSession::~TunnelSession() {
   for (auto& entry : flows_) {
     entry.second->detach_session();
   }
-  crypto::zeroize(send_key_);
-  crypto::zeroize(recv_key_);
+  current_slot_.zeroize();
+  prev_slot_.zeroize();
+  pending_initiation_.reset();
+  prev_pending_initiation_.reset();
+  pending_tx_.clear();
+}
+
+void TunnelSession::start_handshake() {
+  if (closed_) {
+    return;
+  }
+  const std::uint32_t idx = random_wg_index(current_slot_.keys.local_index, prev_slot_.keys.local_index);
+  auto initiator = WireGuardHandshake::create_initiator(local_private_, remote_key_, psk_, idx);
+  if (!initiator) {
+    log(LogLevel::Warn, "tunnel: failed to create WireGuard initiator: {}", initiator.error().message);
+    return;
+  }
+  auto initiation = initiator->create_initiation(resource_);
+  if (!initiation) {
+    log(LogLevel::Warn, "tunnel: failed to build WireGuard initiation: {}", initiation.error().message);
+    return;
+  }
+  if (pending_initiation_.has_value()) {
+    prev_pending_initiation_ = std::move(pending_initiation_);
+  }
+  pending_initiation_ = std::move(*initiator);
+  initiation_sent_at_ = std::chrono::steady_clock::now();
+  log(LogLevel::Debug, "tunnel: sending WireGuard Noise_IKpsk2 initiation local_index={:#x}", idx);
+  if (auto sent = transport_->send_packet(std::move(*initiation)); !sent) {
+    log(LogLevel::Debug, "tunnel: WireGuard initiation send failed: {}", sent.error().message);
+  }
+}
+
+void TunnelSession::install_transport_keys(const WireGuardTransportKeys& keys) {
+  prev_slot_.zeroize();
+  if (current_slot_.valid) {
+    prev_slot_ = current_slot_;
+  }
+  current_slot_.zeroize();
+  current_slot_.keys = keys;
+  current_slot_.established_at = std::chrono::steady_clock::now();
+  current_slot_.valid = true;
+}
+
+void TunnelSession::flush_pending_tx() {
+  if (closed_ || !current_slot_.valid) {
+    return;
+  }
+  if (!session_hello_sent_) {
+    session_hello_sent_ = true;
+    TunnelFrame hello(resource_);
+    hello.type = TunnelFrameType::SessionHello;
+    hello.id = 0U;
+    put_be64(hello.payload, send_epoch_);
+    send_encrypted_frame(encode_tunnel_frame(hello, resource_));
+  }
+  while (!closed_ && current_slot_.valid && !pending_tx_.empty()) {
+    auto next = std::move(pending_tx_.front());
+    pending_tx_.pop_front();
+    send_encrypted_frame(next);
+  }
+}
+
+void TunnelSession::handle_wg_initiation(std::span<const std::uint8_t> packet) {
+  const std::uint32_t idx = random_wg_index(current_slot_.keys.local_index, prev_slot_.keys.local_index);
+  auto responder = WireGuardHandshake::create_responder(local_private_, remote_key_, psk_, idx);
+  if (!responder) {
+    return;
+  }
+  if (has_last_peer_timestamp_) {
+    responder->set_last_timestamp(last_peer_timestamp_);
+  }
+  if (auto consumed = responder->consume_initiation(packet); !consumed) {
+    log(LogLevel::Debug, "tunnel: rejected WireGuard initiation: {}", consumed.error().message);
+    return;
+  }
+  last_peer_timestamp_ = responder->last_timestamp();
+  has_last_peer_timestamp_ = true;
+
+  auto response = responder->create_response(resource_);
+  if (!response) {
+    log(LogLevel::Warn, "tunnel: failed to build WireGuard response: {}", response.error().message);
+    return;
+  }
+  auto keys = responder->transport_keys();
+  if (!keys) {
+    return;
+  }
+  install_transport_keys(*keys);
+  authenticated_ = true;
+  handshake_count_ += 1U;
+  log(LogLevel::Debug, "tunnel: WireGuard responder handshake complete local_index={:#x} remote_index={:#x}",
+      keys->local_index, keys->remote_index);
+  if (auto sent = transport_->send_packet(std::move(*response)); !sent) {
+    log(LogLevel::Debug, "tunnel: WireGuard response send failed: {}", sent.error().message);
+  }
+  flush_pending_tx();
+}
+
+void TunnelSession::handle_wg_response(std::span<const std::uint8_t> packet) {
+  std::optional<WireGuardTransportKeys> keys;
+  if (pending_initiation_.has_value()) {
+    if (auto consumed = pending_initiation_->consume_response(packet); consumed) {
+      if (auto derived = pending_initiation_->transport_keys(); derived) {
+        keys = *derived;
+      }
+    }
+  }
+  if (!keys.has_value() && prev_pending_initiation_.has_value()) {
+    if (auto consumed = prev_pending_initiation_->consume_response(packet); consumed) {
+      if (auto derived = prev_pending_initiation_->transport_keys(); derived) {
+        keys = *derived;
+      }
+    }
+  }
+  if (!keys.has_value()) {
+    log(LogLevel::Debug, "tunnel: ignored WireGuard response (no matching pending initiation or invalid MAC/AEAD)");
+    return;
+  }
+  pending_initiation_.reset();
+  prev_pending_initiation_.reset();
+  initiation_retries_ = 0U;
+  install_transport_keys(*keys);
+  authenticated_ = true;
+  handshake_count_ += 1U;
+  log(LogLevel::Debug, "tunnel: WireGuard initiator handshake complete local_index={:#x} remote_index={:#x}",
+      keys->local_index, keys->remote_index);
+  flush_pending_tx();
 }
 
 void TunnelSession::register_tcp_listener(std::uint16_t port, dojio::SharedValue<TunnelListener> listener) {
@@ -222,6 +353,7 @@ Result<TcpStream> TunnelSession::open_tcp(std::uint16_t port) {
   frame.id = id;
   put_be16(frame.payload, port);
   log(LogLevel::Debug, "tunnel: opening TCP stream id={} to remote port {}", id, port);
+  track_pending_open(frame);
   send_frame(frame);
   return TcpStream{dojio::SharedValue<StreamState>(std::move(stream))};
 }
@@ -252,6 +384,7 @@ Result<TcpStream> TunnelSession::open_tcp_forward(IpEndpoint endpoint) {
   frame.id = id;
   frame.payload.assign(target.address.begin(), target.address.end());
   put_be16(frame.payload, target.port);
+  track_pending_open(frame);
   send_frame(frame);
   return TcpStream{dojio::SharedValue<StreamState>(std::move(stream))};
 }
@@ -271,6 +404,7 @@ Result<UdpFlow> TunnelSession::open_udp(std::uint16_t port) {
   frame.type = TunnelFrameType::OpenUdp;
   frame.id = id;
   put_be16(frame.payload, port);
+  track_pending_open(frame);
   send_frame(frame);
   return UdpFlow{dojio::SharedValue<UdpFlowState>(std::move(flow))};
 }
@@ -301,102 +435,134 @@ Result<UdpFlow> TunnelSession::open_udp_forward(IpEndpoint endpoint) {
   frame.id = id;
   frame.payload.assign(target.address.begin(), target.address.end());
   put_be16(frame.payload, target.port);
+  track_pending_open(frame);
   send_frame(frame);
   return UdpFlow{dojio::SharedValue<UdpFlowState>(std::move(flow))};
 }
 
 void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
-  if (closed_) {
+  if (closed_ || payload.size() < 4U) {
     return;
   }
-  PmrVector<std::uint8_t> plaintext = std::move(payload);
-  // Wire format: u64 session epoch, u64 counter in the clear, then the AEAD
-  // ciphertext. Each session derives a subkey from the PSK and the full
-  // 64-bit epoch; the nonce is the monotonic packet counter under that key, so
-  // a recreated session cannot reuse a nonce, while a lost or reordered
-  // datagram cannot desynchronise the two ends (an implicit counter would).
-  if (plaintext.size() < 16U + k_aead_tag_size) {
+  const std::uint32_t msg_type = read_le32(payload, 0);
+  if (msg_type == 1U) {
+    handle_wg_initiation(payload);
     return;
   }
-  const std::uint64_t epoch = read_be64(plaintext, 0);
-  const std::uint64_t counter = read_be64(plaintext, 8);
-  if (epoch == 0U) {
+  if (msg_type == 2U) {
+    handle_wg_response(payload);
     return;
   }
-  const bool same_epoch = recv_epoch_valid_ && epoch == recv_epoch_;
-  if (!same_epoch && is_retired_epoch(epoch)) {
-    return; // replay of a previously retired session epoch
+  if (msg_type == 4U) {
+    handle_wg_transport(payload);
+    return;
   }
-  // Replay protection only applies within the current epoch. A forged header
-  // must not be able to reset the window: nothing is mutated before the AEAD
-  // tag over the clear header verifies below.
-  if (same_epoch) {
-    if (counter <= recv_highest_counter_ && recv_highest_counter_ - counter >= 64U) {
-      return; // older than the replay window
+}
+
+void TunnelSession::handle_wg_transport(std::span<const std::uint8_t> packet) {
+  if (packet.size() < k_wg_transport_header_size + k_wg_tag_size) {
+    return;
+  }
+  const std::uint32_t receiver_index = read_le32(packet, 4);
+  const std::uint64_t counter = read_le64(packet, 8);
+  const auto now = std::chrono::steady_clock::now();
+
+  SessionKeySlot* slot = nullptr;
+  if (current_slot_.valid && current_slot_.keys.local_index == receiver_index) {
+    slot = &current_slot_;
+  } else if (prev_slot_.valid && prev_slot_.keys.local_index == receiver_index) {
+    slot = &prev_slot_;
+  } else {
+    return;
+  }
+  if (now - slot->established_at > k_wg_reject_after_time) {
+    slot->zeroize();
+    return;
+  }
+  // Replay protection per active WireGuard session key slot. Nothing is mutated
+  // until ChaCha20-Poly1305 AEAD verification succeeds below.
+  if (slot->recv_seen) {
+    if (counter <= slot->recv_highest_counter && slot->recv_highest_counter - counter >= 64U) {
+      return;
     }
-    if (counter <= recv_highest_counter_ && ((recv_counter_bitmap_ >> (recv_highest_counter_ - counter)) & 1U) != 0U) {
-      return; // duplicate
+    if (counter <= slot->recv_highest_counter &&
+        ((slot->recv_counter_bitmap >> (slot->recv_highest_counter - counter)) & 1U) != 0U) {
+      return;
     }
   }
-  const std::array<std::uint8_t, 32> epoch_key =
-      same_epoch ? recv_key_ : derive_session_key(psk_, remote_key_, local_key_, epoch);
-  const auto nonce = make_nonce(counter);
-  const auto header = std::span<const std::uint8_t>(plaintext).subspan(0, 16);
-  // The 16-byte epoch||counter header is bound as associated data: flipping
-  // any of its bits (including the epoch high bits) makes the tag fail.
-  auto decrypted = crypto::chacha20poly1305_decrypt(
-      epoch_key, nonce, std::span<const std::uint8_t>(plaintext).subspan(16), header, resource_);
+  auto decrypted = wireguard_decrypt(slot->keys.receiving, counter, packet, resource_);
   if (!decrypted) {
     return;
   }
   authenticated_ = true;
-  if (!same_epoch) {
-    // Authenticated new session epoch: the peer recreated its session and its
-    // counter space restarted, so the old replay window is replaced and the
-    // old epoch is retired against later cross-epoch replays.
-    const bool replaced_epoch = recv_epoch_valid_;
-    if (replaced_epoch) {
-      retire_epoch(recv_epoch_);
-    }
-    recv_epoch_ = epoch;
-    recv_key_ = epoch_key;
-    recv_epoch_valid_ = true;
-    recv_highest_counter_ = counter;
-    recv_counter_bitmap_ = 1U;
-    if (replaced_epoch) {
-      // The peer recreated its session: every stream/flow of the old epoch is
-      // gone, and stream ids restart in the new epoch.
-      for (auto& [id, stream] : streams_) {
-        (void)id;
-        stream->on_reset();
-      }
-      streams_.clear();
-      for (auto& [id, flow] : flows_) {
-        (void)id;
-        flow->on_reset();
-      }
-      flows_.clear();
-    }
-  } else if (counter > recv_highest_counter_) {
-    const auto shift = counter - recv_highest_counter_;
-    recv_counter_bitmap_ = shift >= 64U ? 0U : (recv_counter_bitmap_ << shift);
-    recv_counter_bitmap_ |= 1U;
-    recv_highest_counter_ = counter;
+  if (!slot->recv_seen) {
+    slot->recv_seen = true;
+    slot->recv_highest_counter = counter;
+    slot->recv_counter_bitmap = 1U;
+  } else if (counter > slot->recv_highest_counter) {
+    const auto shift = counter - slot->recv_highest_counter;
+    slot->recv_counter_bitmap = shift >= 64U ? 0U : (slot->recv_counter_bitmap << shift);
+    slot->recv_counter_bitmap |= 1U;
+    slot->recv_highest_counter = counter;
   } else {
-    recv_counter_bitmap_ |= std::uint64_t{1} << (recv_highest_counter_ - counter);
+    slot->recv_counter_bitmap |= std::uint64_t{1} << (slot->recv_highest_counter - counter);
   }
-  plaintext = std::move(*decrypted);
-  const auto frame = decode_tunnel_frame(plaintext, resource_);
+
+  const auto frame = decode_tunnel_frame(*decrypted, resource_);
   if (!frame) {
     return;
   }
   switch (frame->type) {
+  case TunnelFrameType::SessionHello: {
+    if (frame->payload.size() < 8U) {
+      return;
+    }
+    const std::uint64_t epoch = read_be64(frame->payload, 0);
+    if (epoch == 0U || is_retired_epoch(epoch)) {
+      return;
+    }
+    if (!recv_epoch_valid_) {
+      recv_epoch_ = epoch;
+      recv_epoch_valid_ = true;
+      return;
+    }
+    if (epoch == recv_epoch_) {
+      return;
+    }
+    // Peer recreated its TunnelSession (distinct epoch, not a same-session
+    // rekey): retire the old epoch, wipe previous-session transport keys
+    // immediately so old packets cannot be replayed, and reset old streams/flows.
+    retire_epoch(recv_epoch_);
+    recv_epoch_ = epoch;
+    prev_slot_.zeroize();
+    for (auto& [id, stream] : streams_) {
+      (void)id;
+      stream->on_reset();
+    }
+    streams_.clear();
+    for (auto& [id, flow] : flows_) {
+      (void)id;
+      flow->on_reset();
+    }
+    flows_.clear();
+    pending_opens_.clear();
+    return;
+  }
   case TunnelFrameType::OpenTcp: {
     if (frame->payload.size() < 2U) {
       return;
     }
-    if ((frame->id & 0x80000000U) == id_direction_bit_ || streams_.find(frame->id) != streams_.end() ||
-        streams_.size() >= k_max_streams_per_session) {
+    if ((frame->id & 0x80000000U) == id_direction_bit_) {
+      send_reset(frame->id);
+      return;
+    }
+    if (const auto existing = streams_.find(frame->id); existing != streams_.end()) {
+      // Idempotent duplicate OpenTcp (from UDP retransmission): acknowledge so
+      // the sender stops retransmitting OpenTcp.
+      send_ack(frame->id, 0U, static_cast<std::uint32_t>(k_stream_recv_window));
+      return;
+    }
+    if (streams_.size() >= k_max_streams_per_session) {
       send_reset(frame->id);
       return;
     }
@@ -417,7 +583,10 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
       streams_.erase(frame->id);
       stream->detach_session();
       send_reset(frame->id);
+      return;
     }
+    // Acknowledge OpenTcp so the client can stop retransmitting the setup frame.
+    send_ack(frame->id, 0U, static_cast<std::uint32_t>(k_stream_recv_window));
     return;
   }
   case TunnelFrameType::OpenTcpForward: {
@@ -435,8 +604,15 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     if (frame->payload.size() < 2U) {
       return;
     }
-    if ((frame->id & 0x80000000U) == id_direction_bit_ || flows_.find(frame->id) != flows_.end() ||
-        flows_.size() >= k_max_flows_per_session) {
+    if ((frame->id & 0x80000000U) == id_direction_bit_) {
+      send_close_udp(frame->id);
+      return;
+    }
+    if (flows_.find(frame->id) != flows_.end()) {
+      // Idempotent duplicate OpenUdp from UDP retransmission.
+      return;
+    }
+    if (flows_.size() >= k_max_flows_per_session) {
       send_close_udp(frame->id);
       return;
     }
@@ -472,6 +648,7 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     if (frame->payload.size() < 8U) {
       return;
     }
+    ack_pending_open(frame->id);
     const auto it = streams_.find(frame->id);
     if (it != streams_.end()) {
       auto stream = it->second;
@@ -483,6 +660,7 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     if (frame->payload.size() < 12U) {
       return;
     }
+    ack_pending_open(frame->id);
     const auto it = streams_.find(frame->id);
     if (it != streams_.end()) {
       auto stream = it->second;
@@ -494,6 +672,7 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     if (frame->payload.size() < 8U) {
       return;
     }
+    ack_pending_open(frame->id);
     const auto it = streams_.find(frame->id);
     if (it != streams_.end()) {
       auto stream = it->second;
@@ -502,6 +681,7 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     return;
   }
   case TunnelFrameType::Reset: {
+    ack_pending_open(frame->id);
     const auto it = streams_.find(frame->id);
     if (it != streams_.end()) {
       auto stream = it->second;
@@ -511,6 +691,7 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     return;
   }
   case TunnelFrameType::Datagram: {
+    ack_pending_open(frame->id);
     const auto it = flows_.find(frame->id);
     if (it != flows_.end()) {
       auto flow = it->second;
@@ -519,6 +700,7 @@ void TunnelSession::handle_payload(PmrVector<std::uint8_t> payload) {
     return;
   }
   case TunnelFrameType::CloseUdp: {
+    ack_pending_open(frame->id);
     const auto it = flows_.find(frame->id);
     if (it != flows_.end()) {
       auto flow = it->second;
@@ -537,39 +719,64 @@ void TunnelSession::send_frame(const TunnelFrame& frame) {
   send_wire(encode_tunnel_frame(frame, resource_));
 }
 
-void TunnelSession::send_wire(PmrVector<std::uint8_t> bytes) {
-  if (closed_) {
+void TunnelSession::send_encrypted_frame(std::span<const std::uint8_t> bytes) {
+  if (closed_ || !current_slot_.valid) {
     return;
   }
-  if (send_counter_ == std::numeric_limits<std::uint64_t>::max()) {
+  if (current_slot_.send_counter == std::numeric_limits<std::uint64_t>::max()) {
     // Never wrap an AEAD nonce under the same session key.
+    current_slot_.zeroize();
     close();
     return;
   }
-  const std::uint64_t epoch = send_epoch_;
-  const std::uint64_t counter = send_counter_;
-  send_counter_ += 1U;
-  const auto nonce = make_nonce(counter);
-  // The clear epoch||counter header is authenticated as associated data.
-  std::array<std::uint8_t, 16> header{};
-  for (std::size_t i = 0; i < 8U; i += 1U) {
-    const auto shift = static_cast<std::uint32_t>(8U * (7U - i));
-    header[i] = static_cast<std::uint8_t>((epoch >> shift) & 0xFFU);
-    header[8U + i] = static_cast<std::uint8_t>((counter >> shift) & 0xFFU);
+  const std::uint64_t counter = current_slot_.send_counter;
+  current_slot_.send_counter += 1U;
+  auto packet =
+      wireguard_encrypt(current_slot_.keys.sending, current_slot_.keys.remote_index, counter, bytes, resource_);
+  if (!packet) {
+    log(LogLevel::Warn, "tunnel: WireGuard encrypt failed: {}", packet.error().message);
+    return;
   }
-  auto encrypted = crypto::chacha20poly1305_encrypt(send_key_, nonce, bytes, header, resource_);
-  // Prepend the session epoch and counter in the clear.
-  PmrVector<std::uint8_t> framed(resource_);
-  framed.reserve(header.size() + encrypted.size());
-  framed.insert(framed.end(), header.begin(), header.end());
-  framed.insert(framed.end(), encrypted.begin(), encrypted.end());
-  bytes = std::move(framed);
   // The path-selection rule lives in the transport: magicsock sends direct over
   // UDP when the hole-punched path is active and falls back to DERP otherwise.
   // A failed send is not fatal: the reliable stream layer retransmits, and the
   // transport reports reachability through PathStats.
-  if (auto sent = transport_->send_packet(std::move(bytes)); !sent) {
+  if (auto sent = transport_->send_packet(std::move(*packet)); !sent) {
     log(LogLevel::Debug, "tunnel: packet send failed: {}", sent.error().message);
+  }
+}
+
+void TunnelSession::send_wire(PmrVector<std::uint8_t> bytes) {
+  if (closed_) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (current_slot_.valid && now - current_slot_.established_at > k_wg_reject_after_time) {
+    current_slot_.zeroize();
+  }
+  if (!current_slot_.valid) {
+    if (pending_tx_.size() >= k_max_pending_tx) {
+      pending_tx_.pop_front();
+    }
+    pending_tx_.push_back(std::move(bytes));
+    if (!pending_initiation_.has_value()) {
+      start_handshake();
+    }
+    return;
+  }
+  if (!session_hello_sent_) {
+    session_hello_sent_ = true;
+    TunnelFrame hello(resource_);
+    hello.type = TunnelFrameType::SessionHello;
+    hello.id = 0U;
+    put_be64(hello.payload, send_epoch_);
+    send_encrypted_frame(encode_tunnel_frame(hello, resource_));
+  }
+  send_encrypted_frame(bytes);
+  if (current_slot_.valid && !pending_initiation_.has_value() &&
+      (now - current_slot_.established_at >= k_wg_rekey_after_time ||
+       current_slot_.send_counter >= k_wg_rekey_after_messages)) {
+    start_handshake();
   }
 }
 
@@ -621,6 +828,18 @@ void TunnelSession::send_close_udp(std::uint32_t id) {
   send_frame(frame);
 }
 
+void TunnelSession::track_pending_open(const TunnelFrame& frame) {
+  PendingOpen entry(resource_);
+  entry.frame.type = frame.type;
+  entry.frame.id = frame.id;
+  entry.frame.payload.assign(frame.payload.begin(), frame.payload.end());
+  entry.sent_at = std::chrono::steady_clock::now();
+  entry.retries = 0U;
+  pending_opens_.insert_or_assign(frame.id, std::move(entry));
+}
+
+void TunnelSession::ack_pending_open(std::uint32_t id) { pending_opens_.erase(id); }
+
 void TunnelSession::close() {
   if (closed_) {
     return;
@@ -636,6 +855,12 @@ void TunnelSession::close() {
     entry.second->detach_session();
   }
   flows_.clear();
+  pending_opens_.clear();
+  pending_tx_.clear();
+  pending_initiation_.reset();
+  prev_pending_initiation_.reset();
+  current_slot_.zeroize();
+  prev_slot_.zeroize();
   transport_->close();
 }
 
@@ -644,6 +869,77 @@ void TunnelSession::tick() {
     return;
   }
   const auto now = std::chrono::steady_clock::now();
+  if (prev_slot_.valid && now - prev_slot_.established_at > k_wg_reject_after_time) {
+    prev_slot_.zeroize();
+  }
+  if (current_slot_.valid && now - current_slot_.established_at > k_wg_reject_after_time) {
+    current_slot_.zeroize();
+  }
+  if (pending_initiation_.has_value()) {
+    const std::uint32_t shift = initiation_retries_ < 3U ? initiation_retries_ : 3U;
+    const auto interval = k_wg_handshake_retry_base * (std::uint32_t{1} << shift);
+    if (now - initiation_sent_at_ >= interval) {
+      if (initiation_retries_ < 100U) {
+        initiation_retries_ += 1U;
+      }
+      start_handshake();
+      if (closed_) {
+        return;
+      }
+    }
+  } else if (current_slot_.valid && (now - current_slot_.established_at >= k_wg_rekey_after_time ||
+                                     current_slot_.send_counter >= k_wg_rekey_after_messages)) {
+    start_handshake();
+    if (closed_) {
+      return;
+    }
+  } else if (!current_slot_.valid && !pending_tx_.empty()) {
+    start_handshake();
+    if (closed_) {
+      return;
+    }
+  }
+  if (!current_slot_.valid) {
+    // Do not advance stream/open retransmission timers before the WireGuard
+    // session keys are established (pending frames will flush on Type-2).
+    return;
+  }
+  // Retransmit unacknowledged OpenTcp/OpenUdp frames with bounded backoff so a
+  // single dropped UDP packet right after direct-path promotion does not hang.
+  constexpr std::uint32_t k_max_open_retries = 8U;
+  constexpr auto k_open_retry_base = std::chrono::milliseconds{250};
+  PmrVector<std::uint32_t> due_opens(resource_);
+  for (const auto& [id, pending] : pending_opens_) {
+    const std::uint32_t shift = pending.retries < 4U ? pending.retries : 4U;
+    const auto interval = k_open_retry_base * (std::uint32_t{1} << shift);
+    if (now - pending.sent_at >= interval) {
+      due_opens.push_back(id);
+    }
+  }
+  for (const auto id : due_opens) {
+    const auto it = pending_opens_.find(id);
+    if (it == pending_opens_.end()) {
+      continue;
+    }
+    const bool is_udp =
+        it->second.frame.type == TunnelFrameType::OpenUdp || it->second.frame.type == TunnelFrameType::OpenUdpForward;
+    const std::uint32_t max_retries = is_udp ? 3U : k_max_open_retries;
+    const bool still_live = is_udp ? (flows_.find(id) != flows_.end()) : (streams_.find(id) != streams_.end());
+    if (!still_live || it->second.retries >= max_retries) {
+      pending_opens_.erase(it);
+      continue;
+    }
+    it->second.retries += 1U;
+    it->second.sent_at = now;
+    TunnelFrame copy(resource_);
+    copy.type = it->second.frame.type;
+    copy.id = it->second.frame.id;
+    copy.payload.assign(it->second.frame.payload.begin(), it->second.frame.payload.end());
+    send_frame(copy);
+    if (closed_) {
+      return;
+    }
+  }
   // on_tick may send (and therefore park in the transport) and may detach a
   // failed stream from streams_, so iterate over a snapshot of the ids and look
   // each stream up again instead of holding iterators across the call.
@@ -765,6 +1061,7 @@ void TunnelStream::close() {
   }
   if (session != nullptr) {
     session->streams_.erase(id_);
+    session->pending_opens_.erase(id_);
   }
 }
 
@@ -1202,6 +1499,7 @@ void TunnelUdpFlow::close() {
   }
   if (session != nullptr) {
     session->flows_.erase(id_);
+    session->pending_opens_.erase(id_);
   }
 }
 

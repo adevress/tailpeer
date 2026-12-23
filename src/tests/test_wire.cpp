@@ -137,3 +137,27 @@ TEST_CASE("WireGuard Noise_IKpsk2 handshake round-trips and rejects replay and t
   CHECK(std::equal(plaintext.begin(), plaintext.end(), decrypted->begin(), decrypted->end()));
   CHECK_FALSE(wireguard_decrypt(resp_keys->receiving, 8U, *encrypted).has_value());
 }
+
+TEST_CASE("Disco Pong encodes source port in network big-endian byte order") {
+  const auto sender = NodePrivate::generate();
+  const auto receiver = NodePrivate::generate();
+  DiscoTxId tx{};
+  tx[0] = 0x5AU;
+  tx[11] = 0xA5U;
+  const std::uint16_t port = 0x1234U;
+  const auto source = dojio::Ipv6Endpoint::loopback(port);
+
+  const auto packet = encode_disco_pong(disco_private_for_node(sender), receiver.disco_public_key(), tx, source);
+  REQUIRE(packet.has_value());
+  const auto envelope = decode_disco_envelope(disco_private_for_node(receiver), sender.disco_public_key(), *packet);
+  REQUIRE(envelope.has_value());
+  // Plaintext layout: [type=2][ver=0][tx_id:12][ipv6:16][port_be:2] = 32 bytes.
+  REQUIRE(envelope->plaintext.size() == 32U);
+  CHECK(envelope->plaintext[30] == 0x12U);
+  CHECK(envelope->plaintext[31] == 0x34U);
+
+  const auto decoded = decode_disco_pong(envelope->plaintext);
+  REQUIRE(decoded.has_value());
+  CHECK(decoded->tx_id == tx);
+  CHECK(decoded->source.port == port);
+}

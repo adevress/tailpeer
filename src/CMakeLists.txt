@@ -90,6 +90,7 @@ set(TAILPEER_SOURCES
   tailpeer/meow.cpp
   tailpeer/net_util.cpp
   tailpeer/peer_common.cpp
+  tailpeer/portmapper.cpp
   tailpeer/region_select.cpp
   tailpeer/relay.cpp
   tailpeer/stun.cpp
@@ -111,6 +112,7 @@ set(TAILPEER_HEADERS
   tailpeer/crypto.hpp
   tailpeer/endian.hpp
   tailpeer/log.hpp
+  tailpeer/portmapper.hpp
 )
 
 tailpeer_add_library(tailpeer
