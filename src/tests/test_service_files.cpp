@@ -76,7 +76,7 @@ TEST_CASE("file service lists and downloads files over the tunnel") {
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions server_options;
       server_options.region = relay->region();
       auto server_result = Server::start(sw, server_options);
@@ -130,7 +130,7 @@ TEST_CASE("file service is read-only by default and rejects uploads") {
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions server_options;
       server_options.region = relay->region();
       auto server_result = Server::start(sw, server_options);
@@ -170,7 +170,7 @@ TEST_CASE("file service uploads files when served read-write") {
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions server_options;
       server_options.region = relay->region();
       auto server_result = Server::start(sw, server_options);
@@ -212,7 +212,7 @@ TEST_CASE("file service refuses path traversal outside the served root") {
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions server_options;
       server_options.region = relay->region();
       auto server_result = Server::start(sw, server_options);
@@ -269,50 +269,53 @@ TEST_CASE("send_stream and recv_stream pipe bytes over the tunnel") {
   REQUIRE(in_fd >= 0);
   REQUIRE(out_fd >= 0);
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
-    auto relay = std::shared_ptr<tailpeer::test_support::TestRelay>{};
-    auto server = std::shared_ptr<Server>{};
-    auto client = std::shared_ptr<Client>{};
-    bool recv_done = false;
-    bool send_done = false;
-    Result<services::TransferStats> recv_result = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
-    Result<services::TransferStats> send_result = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
+    dojio::SharedValue<tailpeer::test_support::TestRelay> relay;
+    dojio::SharedValue<Server> server;
+    dojio::SharedValue<Client> client;
+    struct PipeState {
+      bool recv_done = false;
+      bool send_done = false;
+      Result<services::TransferStats> recv_result = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
+      Result<services::TransferStats> send_result = tl::unexpected(make_error(ErrorOpcode::Timeout, "not started"));
+    };
+    auto pipe_state = dojio::SharedValue<PipeState>::make();
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       relay = tailpeer::test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions server_options;
       server_options.region = relay->region();
       auto server_started = Server::start(sw, server_options);
       REQUIRE(server_started.has_value());
-      server = std::make_shared<Server>(std::move(*server_started));
+      server = dojio::SharedValue<Server>::make(std::move(*server_started));
       ClientOptions client_options;
       client_options.server = server->tailcat_addr();
       auto client_started = Client::connect(sw, client_options);
       REQUIRE(client_started.has_value());
-      client = std::make_shared<Client>(std::move(*client_started));
+      client = dojio::SharedValue<Client>::make(std::move(*client_started));
 
-      sw.fork([&] {
+      sw.fork([server, pipe_state, out_fd] {
         services::RecvOptions options;
         options.output_fd = dojio::FileDescriptor{out_fd};
-        recv_result = services::recv_stream(*server, options);
-        recv_done = true;
+        pipe_state->recv_result = services::recv_stream(*server, options);
+        pipe_state->recv_done = true;
       });
-      sw.fork([&] {
+      sw.fork([client, pipe_state, in_fd] {
         static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{30}));
         services::SendOptions options;
         options.input_fd = dojio::FileDescriptor{in_fd};
-        send_result = services::send_stream(*client, options);
-        send_done = true;
+        pipe_state->send_result = services::send_stream(*client, options);
+        pipe_state->send_done = true;
       });
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-      while ((!recv_done || !send_done) && std::chrono::steady_clock::now() < deadline) {
+      while ((!pipe_state->recv_done || !pipe_state->send_done) && std::chrono::steady_clock::now() < deadline) {
         static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
       }
-      REQUIRE(recv_done);
-      REQUIRE(send_done);
-      REQUIRE(recv_result.has_value());
-      REQUIRE(send_result.has_value());
-      CHECK(send_result->bytes == payload.size());
-      CHECK(recv_result->bytes == payload.size());
+      REQUIRE(pipe_state->recv_done);
+      REQUIRE(pipe_state->send_done);
+      REQUIRE(pipe_state->recv_result.has_value());
+      REQUIRE(pipe_state->send_result.has_value());
+      CHECK(pipe_state->send_result->bytes == payload.size());
+      CHECK(pipe_state->recv_result->bytes == payload.size());
       client->close();
       server->close();
       sw.cancel();
@@ -338,7 +341,7 @@ TEST_CASE("file service write-only mode prevents overwriting existing files and 
   auto run_wo = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions server_options;
       server_options.region = relay->region();
       auto server_result = Server::start(sw, server_options);
@@ -379,7 +382,7 @@ TEST_CASE("file service write-only mode prevents overwriting existing files and 
   auto run_symlink = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions server_options;
       server_options.region = relay->region();
       auto server_result = Server::start(sw, server_options);
@@ -433,7 +436,7 @@ TEST_CASE("file service refuses symlinked parent directories and keeps paths des
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions server_options;
       server_options.region = relay->region();
       auto server_result = Server::start(sw, server_options);

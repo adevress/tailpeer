@@ -407,7 +407,7 @@ public:
   MagicsockImpl& operator=(const MagicsockImpl&) = delete;
   ~MagicsockImpl();
 
-  [[nodiscard]] Result<void> start(dojio::effio::Switch& sw);
+  [[nodiscard]] Result<void> start(const dojio::SharedValue<MagicsockImpl>& self, dojio::effio::Switch& sw);
   void close();
   [[nodiscard]] bool closed() const noexcept { return closed_; }
 
@@ -419,7 +419,8 @@ public:
   void advertise_endpoints();
   void handle_derp_packet(const NodePublic& peer, PmrVector<std::uint8_t> payload);
   void send_packet(const NodePublic& peer, PmrVector<std::uint8_t> payload);
-  [[nodiscard]] Result<MagicsockDiscoPingResult> disco_ping(const NodePublic& peer, std::chrono::nanoseconds timeout);
+  [[nodiscard]] Result<MagicsockDiscoPingResult> disco_ping(const dojio::SharedValue<MagicsockImpl>& self,
+                                                            const NodePublic& peer, std::chrono::nanoseconds timeout);
 
   [[nodiscard]] Result<MagicsockPacket> recv_data();
   [[nodiscard]] Result<MagicsockDerpOutbound> recv_derp_outbound();
@@ -494,10 +495,10 @@ private:
   };
 
   void recv_loop(dojio::FileDescriptor fd);
-  void timer_loop();
+  void timer_loop(const dojio::SharedValue<MagicsockImpl>& self);
   void portmapper_loop();
-  void run_due_work(std::chrono::steady_clock::time_point now);
-  [[nodiscard]] bool wait_for_work(std::chrono::nanoseconds wait);
+  void run_due_work(const dojio::SharedValue<MagicsockImpl>& self, std::chrono::steady_clock::time_point now);
+  [[nodiscard]] bool wait_for_work(const dojio::SharedValue<MagicsockImpl>& self, std::chrono::nanoseconds wait);
   void wake_timer() noexcept { timer_event_.notify(); }
   void dispatch_udp(std::span<const std::uint8_t> packet, const IpEndpoint& source, dojio::FileDescriptor recv_fd = {});
   void handle_disco_udp(std::span<const std::uint8_t> packet, const IpEndpoint& source,
@@ -520,7 +521,7 @@ private:
   void discover_peer(const NodePublic& peer, std::chrono::steady_clock::time_point now, bool send_cmm);
   void maybe_hard_nat_probe(const NodePublic& peer, std::chrono::steady_clock::time_point now);
   void send_sequential_hard_nat_probes(const NodePublic& peer, dojio::Ipv4Endpoint base_v4);
-  void run_birthday_probe(NodePublic peer, dojio::Ipv4Endpoint base_v4);
+  void run_birthday_probe(const dojio::SharedValue<MagicsockImpl>& self, NodePublic peer, dojio::Ipv4Endpoint base_v4);
   [[nodiscard]] std::optional<dojio::Ipv4Endpoint> primary_peer_ipv4_candidate(const PeerState& state) const noexcept;
   void start_probing(const NodePublic& peer);
   void probe_round(const NodePublic& peer, std::chrono::steady_clock::time_point now);
@@ -573,8 +574,9 @@ private:
   PmrMap<KeyBytes, NodePublic> disco_index_;
   PmrMap<dojio::Ipv6Endpoint, NodePublic> endpoint_index_;
   PmrMap<DiscoTxId, ProbeEntry> outstanding_;
-  PmrMap<std::uint64_t, std::shared_ptr<DiscoPingWaiter>> ping_waiters_;
+  PmrMap<std::uint64_t, dojio::SharedValue<DiscoPingWaiter>> ping_waiters_;
   std::uint64_t next_waiter_id_ = 1;
+  std::optional<std::pair<NodePublic, dojio::Ipv4Endpoint>> pending_birthday_probe_{};
   PmrMap<NodePublic, std::chrono::steady_clock::time_point> pending_call_me_maybe_;
   PmrMap<StunTxId, StunProbe> stun_pending_;
   PmrMap<std::uint64_t, dojio::Ipv4Endpoint> stun_observations_;
@@ -653,7 +655,7 @@ detail::MagicsockImpl::~MagicsockImpl() {
 // Lifecycle
 // ---------------------------------------------------------------------------
 
-Result<void> detail::MagicsockImpl::start(dojio::effio::Switch& sw) {
+Result<void> detail::MagicsockImpl::start(const dojio::SharedValue<MagicsockImpl>& self, dojio::effio::Switch& sw) {
   if (closed_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "magicsock closed"));
   }
@@ -718,19 +720,19 @@ Result<void> detail::MagicsockImpl::start(dojio::effio::Switch& sw) {
 
   if (fd4_) {
     const dojio::FileDescriptor fd = fd4_;
-    sw.fork([this, fd] { recv_loop(fd); });
+    sw.fork([self, fd] { self->recv_loop(fd); });
   }
   if (fd6_) {
     const dojio::FileDescriptor fd = fd6_;
-    sw.fork([this, fd] { recv_loop(fd); });
+    sw.fork([self, fd] { self->recv_loop(fd); });
   }
-  sw.fork([this] { timer_loop(); });
+  sw.fork([self] { self->timer_loop(self); });
 
   const bool disable_pm = options_.disable_portmapper || env_flag_set("TAILPEER_DISABLE_PORTMAPPER");
   const bool run_pm = !disable_pm && !options_.udp_nat_gateway.has_value() && port4_.has_value() &&
                       (!stun_servers_.empty() || options_.portmap_test_gateway.has_value());
   if (run_pm) {
-    sw.fork([this] { portmapper_loop(); });
+    sw.fork([self] { self->portmapper_loop(); });
   }
 
   if (!stun_servers_.empty()) {
@@ -1538,9 +1540,8 @@ void detail::MagicsockImpl::maybe_hard_nat_probe(const NodePublic& peer, std::ch
   }
   state->last_hard_nat_probe = now;
   birthday_probe_active_ = true;
-  detail::log(LogLevel::Debug, "magicsock: starting Stage-B birthday-paradox hard-NAT probe toward {} ({} sockets)",
-              endpoint_to_string(*base_v4), std::min(options_.birthday_probe_sockets, k_max_birthday_sockets));
-  switch_->fork([this, peer, base = *base_v4] { run_birthday_probe(peer, base); });
+  pending_birthday_probe_ = std::make_pair(peer, *base_v4);
+  wake_timer();
 }
 
 void detail::MagicsockImpl::send_sequential_hard_nat_probes(const NodePublic& peer, dojio::Ipv4Endpoint base_v4) {
@@ -1585,7 +1586,8 @@ void detail::MagicsockImpl::send_sequential_hard_nat_probes(const NodePublic& pe
   }
 }
 
-void detail::MagicsockImpl::run_birthday_probe(NodePublic peer, dojio::Ipv4Endpoint base_v4) {
+void detail::MagicsockImpl::run_birthday_probe(const dojio::SharedValue<MagicsockImpl>& self, NodePublic peer,
+                                               dojio::Ipv4Endpoint base_v4) {
   struct ActiveGuard {
     bool& flag;
     ~ActiveGuard() { flag = false; }
@@ -1611,8 +1613,14 @@ void detail::MagicsockImpl::run_birthday_probe(NodePublic peer, dojio::Ipv4Endpo
     return;
   }
 
-  std::vector<dojio::FileDescriptor> pool;
-  pool.reserve(socket_count);
+  struct BirthdayProbeContext {
+    std::vector<dojio::FileDescriptor> pool;
+    NodePublic peer{};
+    dojio::FileDescriptor promoted_fd{};
+  };
+  auto ctx = dojio::SharedValue<BirthdayProbeContext>::make_with_allocator(resource_);
+  ctx->peer = peer;
+  ctx->pool.reserve(socket_count);
   for (std::uint32_t i = 0; i < socket_count; i += 1U) {
     auto created =
         dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
@@ -1624,32 +1632,33 @@ void detail::MagicsockImpl::run_birthday_probe(NodePublic peer, dojio::Ipv4Endpo
       static_cast<void>(::close(created->value()));
       continue;
     }
-    pool.push_back(*created);
+    ctx->pool.push_back(*created);
   }
-  if (pool.empty()) {
+  if (ctx->pool.empty()) {
     return;
   }
 
-  dojio::FileDescriptor promoted_fd{};
-  dojio::effio::Switch::run([&](dojio::effio::Switch& probe_sw) {
-    for (const dojio::FileDescriptor pfd : pool) {
-      probe_sw.fork([this, pfd, &peer, &probe_sw, &promoted_fd] {
-        PmrVector<std::uint8_t> buf(static_cast<std::size_t>(k_magicsock_udp_buffer_size), resource_);
-        while (!closed_ && !probe_sw.is_cancelled()) {
+  const auto window = options_.birthday_probe_window;
+  dojio::effio::Switch::run([self, ctx, base_v4, window](dojio::effio::Switch& probe_sw) {
+    dojio::effio::Switch* probe_sw_ptr = &probe_sw;
+    for (const dojio::FileDescriptor pfd : ctx->pool) {
+      probe_sw.fork([self, ctx, pfd, probe_sw_ptr] {
+        PmrVector<std::uint8_t> buf(static_cast<std::size_t>(k_magicsock_udp_buffer_size), self->resource_);
+        while (!self->closed_ && !probe_sw_ptr->is_cancelled()) {
           auto recvd = dojio::effio::recv_from(pfd, std::move(buf));
           if (!recvd) {
             return;
           }
           const std::span<const std::uint8_t> payload(recvd->buffer.data(), static_cast<std::size_t>(recvd->size));
           if (!payload.empty() && starts_with_disco_magic(payload)) {
-            handle_disco_udp(payload, recvd->peer, pfd);
-            const auto* st = find_peer(peer);
+            self->handle_disco_udp(payload, recvd->peer, pfd);
+            const auto* st = self->find_peer(ctx->peer);
             if (st != nullptr && st->state == PeerPathState::DirectActive) {
-              const auto ps = peer_sockets_.find(peer);
-              if (ps != peer_sockets_.end() && ps->second == pfd) {
-                promoted_fd = pfd;
+              const auto ps = self->peer_sockets_.find(ctx->peer);
+              if (ps != self->peer_sockets_.end() && ps->second == pfd) {
+                ctx->promoted_fd = pfd;
               }
-              probe_sw.cancel();
+              probe_sw_ptr->cancel();
               return;
             }
           }
@@ -1659,36 +1668,37 @@ void detail::MagicsockImpl::run_birthday_probe(NodePublic peer, dojio::Ipv4Endpo
       });
     }
 
-    probe_sw.fork([this, &pool, &peer, base_v4, &probe_sw] {
-      for (const dojio::FileDescriptor pfd : pool) {
-        if (closed_ || probe_sw.is_cancelled()) {
+    probe_sw.fork([self, ctx, base_v4, window, probe_sw_ptr] {
+      for (const dojio::FileDescriptor pfd : ctx->pool) {
+        if (self->closed_ || probe_sw_ptr->is_cancelled()) {
           return;
         }
-        const auto* st = find_peer(peer);
+        const auto* st = self->find_peer(ctx->peer);
         if (st == nullptr || st->state == PeerPathState::DirectActive) {
-          probe_sw.cancel();
+          probe_sw_ptr->cancel();
           return;
         }
         const std::uint16_t target_port = random_ephemeral_port();
-        stats_.hard_nat_probes_sent += 1U;
-        send_ping(peer, to_v6(dojio::Ipv4Endpoint{base_v4.address, target_port}), false, 0U, pfd);
+        self->stats_.hard_nat_probes_sent += 1U;
+        self->send_ping(ctx->peer, to_v6(dojio::Ipv4Endpoint{base_v4.address, target_port}), false, 0U, pfd);
       }
-      if (dojio::effio::sleep(options_.birthday_probe_window)) {
-        probe_sw.cancel();
+      if (dojio::effio::sleep(window)) {
+        probe_sw_ptr->cancel();
       }
     });
   });
 
   // Close every non-winning temporary socket immediately; the winning socket
   // (if any) is now owned by peer_sockets_[peer] and gets a permanent recv_loop.
-  for (const dojio::FileDescriptor pfd : pool) {
+  const dojio::FileDescriptor promoted_fd = ctx->promoted_fd;
+  for (const dojio::FileDescriptor pfd : ctx->pool) {
     if (pfd != promoted_fd) {
       static_cast<void>(::close(pfd.value()));
     }
   }
   if (promoted_fd && !closed_ && switch_ != nullptr) {
     grow_udp_socket_buffers(promoted_fd);
-    switch_->fork([this, promoted_fd] { recv_loop(promoted_fd); });
+    switch_->fork([self, promoted_fd] { self->recv_loop(promoted_fd); });
   }
 }
 
@@ -1808,7 +1818,8 @@ void detail::MagicsockImpl::send_derp_ping(const NodePublic& peer, std::uint64_t
   derp_outbox_.push(MagicsockDerpOutbound{peer, std::move(buffer)});
 }
 
-Result<MagicsockDiscoPingResult> detail::MagicsockImpl::disco_ping(const NodePublic& peer,
+Result<MagicsockDiscoPingResult> detail::MagicsockImpl::disco_ping(const dojio::SharedValue<MagicsockImpl>& self,
+                                                                   const NodePublic& peer,
                                                                    std::chrono::nanoseconds timeout) {
   if (closed_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "magicsock closed"));
@@ -1824,10 +1835,10 @@ Result<MagicsockDiscoPingResult> detail::MagicsockImpl::disco_ping(const NodePub
   }
   const std::uint64_t waiter_id = next_waiter_id_;
   next_waiter_id_ += 1U;
-  auto waiter = std::make_shared<DiscoPingWaiter>();
+  auto waiter = dojio::SharedValue<DiscoPingWaiter>::make_with_allocator(resource_);
   ping_waiters_.emplace(waiter_id, waiter);
   struct WaiterGuard {
-    PmrMap<std::uint64_t, std::shared_ptr<DiscoPingWaiter>>& map;
+    PmrMap<std::uint64_t, dojio::SharedValue<DiscoPingWaiter>>& map;
     std::uint64_t id;
     ~WaiterGuard() { map.erase(id); }
   } guard{ping_waiters_, waiter_id};
@@ -1866,8 +1877,8 @@ Result<MagicsockDiscoPingResult> detail::MagicsockImpl::disco_ping(const NodePub
       }
       const auto step = std::min<std::chrono::nanoseconds>(std::chrono::milliseconds{25},
                                                            grace_deadline - std::chrono::steady_clock::now());
-      static_cast<void>(dojio::effio::with_timeout(step, [this, waiter] {
-        return wait_until(waiter->event, [this, waiter] { return waiter->done || closed_; });
+      static_cast<void>(dojio::effio::with_timeout(step, [self, waiter] {
+        return wait_until(waiter->event, [self, waiter] { return waiter->done || self->closed_; });
       }));
     }
     if (!waiter->done && !closed_ && find_peer(peer) != nullptr) {
@@ -1882,8 +1893,8 @@ Result<MagicsockDiscoPingResult> detail::MagicsockImpl::disco_ping(const NodePub
 
   const auto elapsed = std::chrono::steady_clock::now() - now;
   const auto remaining = elapsed < timeout ? (timeout - elapsed) : std::chrono::nanoseconds{1};
-  auto waited = dojio::effio::with_timeout(remaining, [this, waiter] {
-    return wait_until(waiter->event, [this, waiter] { return waiter->done || closed_; });
+  auto waited = dojio::effio::with_timeout(remaining, [self, waiter] {
+    return wait_until(waiter->event, [self, waiter] { return waiter->done || self->closed_; });
   });
   if (!waited) {
     if (closed_ || dojio::effio::check_cancelled()) {
@@ -2040,7 +2051,8 @@ std::chrono::steady_clock::time_point detail::MagicsockImpl::next_wakeup() const
   return std::min(next, next_stun_burst_);
 }
 
-void detail::MagicsockImpl::run_due_work(std::chrono::steady_clock::time_point now) {
+void detail::MagicsockImpl::run_due_work(const dojio::SharedValue<MagicsockImpl>& self,
+                                         std::chrono::steady_clock::time_point now) {
   expire_probes(now);
   expire_stun_probes(now);
   flush_pending_call_me_maybe(now, false);
@@ -2083,30 +2095,38 @@ void detail::MagicsockImpl::run_due_work(std::chrono::steady_clock::time_point n
       heartbeat_tick(peer, now);
     }
   }
+  if (pending_birthday_probe_.has_value() && !closed_ && switch_ != nullptr) {
+    const auto [bp_peer, bp_base] = *pending_birthday_probe_;
+    pending_birthday_probe_.reset();
+    detail::log(LogLevel::Debug, "magicsock: starting Stage-B birthday-paradox hard-NAT probe toward {} ({} sockets)",
+                endpoint_to_string(bp_base), std::min(options_.birthday_probe_sockets, k_max_birthday_sockets));
+    switch_->fork([self, bp_peer, bp_base] { self->run_birthday_probe(self, bp_peer, bp_base); });
+  }
 }
 
-bool detail::MagicsockImpl::wait_for_work(std::chrono::nanoseconds wait) {
+bool detail::MagicsockImpl::wait_for_work(const dojio::SharedValue<MagicsockImpl>& self,
+                                          std::chrono::nanoseconds wait) {
   const std::uint64_t seen = timer_event_.generation();
   // Clamp the wait: next_wakeup() returns time_point::max() when no peer/probe/
   // STUN deadline is armed; passing a ~292-year duration to with_timeout would
   // overflow time_point arithmetic. Re-evaluation after the clamp is cheap.
   constexpr auto k_max_timer_wait = std::chrono::seconds{10};
   const auto bounded = std::min(std::max(wait, k_min_timer_tick), std::chrono::nanoseconds{k_max_timer_wait});
-  static_cast<void>(dojio::effio::with_timeout(bounded, [this, seen] { return timer_event_.wait_since(seen); }));
+  static_cast<void>(dojio::effio::with_timeout(bounded, [self, seen] { return self->timer_event_.wait_since(seen); }));
   return closed_ || dojio::effio::check_cancelled();
 }
 
-void detail::MagicsockImpl::timer_loop() {
+void detail::MagicsockImpl::timer_loop(const dojio::SharedValue<MagicsockImpl>& self) {
   while (!closed_) {
     const auto now = std::chrono::steady_clock::now();
-    run_due_work(now);
+    run_due_work(self, now);
     if (closed_) {
       return;
     }
     const auto computed_at = std::chrono::steady_clock::now();
     const auto next = next_wakeup();
     const auto wait = next > computed_at ? next - computed_at : std::chrono::nanoseconds{0};
-    if (wait_for_work(wait)) {
+    if (wait_for_work(self, wait)) {
       return;
     }
   }
@@ -2576,9 +2596,8 @@ void detail::MagicsockImpl::handle_stun_packet(std::span<const std::uint8_t> pac
 Magicsock::Magicsock() noexcept = default;
 
 Magicsock::Magicsock(NodePrivate node_key, MagicsockOptions options, std::pmr::memory_resource* resource) {
-  std::pmr::polymorphic_allocator<detail::MagicsockImpl> allocator{resource};
-  impl_ = dojio::BoxPtr<detail::MagicsockImpl>::make_with_allocator(allocator, std::move(node_key), std::move(options),
-                                                                    resource);
+  impl_ = dojio::SharedValue<detail::MagicsockImpl>::make_with_allocator(resource, std::move(node_key),
+                                                                         std::move(options), resource);
 }
 
 Magicsock::Magicsock(Magicsock&&) noexcept = default;
@@ -2589,7 +2608,7 @@ Result<void> Magicsock::start(dojio::effio::Switch& sw) {
   if (!impl_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "magicsock moved-from"));
   }
-  return impl_->start(sw);
+  return impl_->start(impl_, sw);
 }
 
 void Magicsock::close() {
@@ -2642,7 +2661,7 @@ Result<MagicsockDiscoPingResult> Magicsock::disco_ping(const NodePublic& peer, s
   if (!impl_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "magicsock moved-from"));
   }
-  return impl_->disco_ping(peer, timeout);
+  return impl_->disco_ping(impl_, peer, timeout);
 }
 
 Result<MagicsockPacket> Magicsock::recv_data() {

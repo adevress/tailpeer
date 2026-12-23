@@ -196,7 +196,7 @@ public:
   [[nodiscard]] DiscoPrivate disco_private() const noexcept;
 
 private:
-  dojio::BoxPtr<detail::MagicsockImpl> impl_;
+  dojio::SharedValue<detail::MagicsockImpl> impl_;
 };
 
 [[nodiscard]] bool is_v4_mapped(dojio::Ipv6Endpoint endpoint) noexcept;

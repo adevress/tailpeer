@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/fiber.hpp>
 #include <fmt/format.h>
 
@@ -20,8 +21,8 @@
 int main() {
   int exit_code = 0;
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
+    dojio::SharedValue<tailpeer::Server> keep_server;
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
-      std::shared_ptr<tailpeer::Server> keep_server;
       auto shutdown = [&]() {
         if (keep_server) {
           keep_server->close();
@@ -44,7 +45,7 @@ int main() {
         shutdown();
         return;
       }
-      keep_server = std::make_shared<tailpeer::Server>(std::move(*server_result));
+      keep_server = dojio::SharedValue<tailpeer::Server>::make(std::move(*server_result));
       auto listener_result = keep_server->listen_tcp(1234);
       if (!listener_result) {
         fmt::print(stderr, "listen failed: {}\n", listener_result.error().message);
@@ -52,7 +53,7 @@ int main() {
         shutdown();
         return;
       }
-      auto listener = std::make_shared<tailpeer::Listener>(std::move(*listener_result));
+      auto listener = dojio::SharedValue<tailpeer::Listener>::make(std::move(*listener_result));
       fmt::print("server address: {}\n", keep_server->tailcat_addr().str());
 
       sw.fork([listener] {

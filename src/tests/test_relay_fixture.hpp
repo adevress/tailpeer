@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/fiber.hpp>
 #include <dojio/operations.hpp>
 
@@ -24,7 +25,7 @@
 
 namespace tailpeer::test_support {
 
-class TestRelay : public std::enable_shared_from_this<TestRelay> {
+class TestRelay {
 public:
   class ClientConnection {
   public:
@@ -42,31 +43,38 @@ public:
     bool closed_ = false;
   };
 
-  static std::shared_ptr<TestRelay> create(dojio::effio::Switch& sw, bool with_stun = false) {
-    auto relay = std::shared_ptr<TestRelay>(new TestRelay());
+  TestRelay() = default;
+
+  static dojio::SharedValue<TestRelay> create(dojio::effio::Switch& sw, bool with_stun = false,
+                                              std::string_view bind_ipv4 = "127.0.0.1") {
+    auto relay = dojio::SharedValue<TestRelay>::make();
     relay->sw_ = &sw;
     relay->key_ = NodePrivate::generate();
     relay->psk_ = PresharedKey::generate();
+    const auto bind_ep = dojio::Ipv4Endpoint::parse(bind_ipv4, 0U);
+    if (!bind_ep) {
+      return {};
+    }
     auto socket =
         detail::make_socket(dojio::AddressFamily::Inet, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp);
     if (!socket) {
-      return nullptr;
+      return {};
     }
     relay->listen_fd_ = *socket;
     const int one = 1;
     ::setsockopt(relay->listen_fd_.value(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    auto bound = dojio::effio::bind(relay->listen_fd_, dojio::Ipv4Endpoint::loopback(0));
+    auto bound = dojio::effio::bind(relay->listen_fd_, *bind_ep);
     if (!bound) {
-      return nullptr;
+      return {};
     }
     auto listening = dojio::effio::listen(relay->listen_fd_, 16);
     if (!listening) {
-      return nullptr;
+      return {};
     }
     sockaddr_in addr{};
     socklen_t len = sizeof(addr);
     if (::getsockname(relay->listen_fd_.value(), reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
-      return nullptr;
+      return {};
     }
     relay->derp_port_ = static_cast<std::uint16_t>(ntohs(addr.sin_port));
 
@@ -76,24 +84,24 @@ public:
     DerpNode node;
     node.name = "test";
     node.region_id = 1;
-    node.host_name = "127.0.0.1";
-    node.ipv4 = "127.0.0.1";
+    node.host_name = std::string(bind_ipv4);
+    node.ipv4 = std::string(bind_ipv4);
     node.derp_port = static_cast<std::int32_t>(relay->derp_port_);
     node.insecure_for_tests = true;
     if (with_stun) {
       auto stun = StunServer::start(sw, 0);
       if (!stun) {
-        return nullptr;
+        return {};
       }
-      relay->stun_ = std::make_shared<StunServer>(std::move(*stun));
+      relay->stun_ = dojio::SharedValue<StunServer>::make(std::move(*stun));
       node.stun_port = static_cast<std::int32_t>(relay->stun_->port());
     } else {
       node.stun_port = -1;
     }
     relay->region_.nodes.push_back(node);
 
-    std::shared_ptr<TestRelay> self = relay;
-    sw.fork([self]() mutable { self->accept_loop(); });
+    dojio::SharedValue<TestRelay> self = relay;
+    sw.fork([self]() mutable { self->accept_loop(self); });
     return relay;
   }
 
@@ -102,7 +110,7 @@ public:
   [[nodiscard]] const DerpRegion& region() const noexcept { return region_; }
   [[nodiscard]] std::uint16_t derp_port() const noexcept { return derp_port_; }
   [[nodiscard]] std::uint16_t stun_port() const noexcept { return stun_ ? stun_->port() : 0; }
-  [[nodiscard]] const std::vector<std::shared_ptr<ClientConnection>>& connections() const noexcept {
+  [[nodiscard]] const std::vector<dojio::SharedValue<ClientConnection>>& connections() const noexcept {
     return connections_;
   }
 
@@ -150,9 +158,15 @@ public:
   }
 
 private:
-  TestRelay() = default;
+  void erase_connection(const dojio::SharedValue<ClientConnection>& connection) {
+    connections_.erase(std::remove_if(connections_.begin(), connections_.end(),
+                                      [target = connection.get()](const dojio::SharedValue<ClientConnection>& c) {
+                                        return c.get() == target;
+                                      }),
+                       connections_.end());
+  }
 
-  void accept_loop() {
+  void accept_loop(const dojio::SharedValue<TestRelay>& self) {
     while (!closed_) {
       auto accepted = dojio::effio::accept(listen_fd_);
       if (!accepted) {
@@ -161,24 +175,23 @@ private:
         }
         continue;
       }
-      auto connection = std::make_shared<ClientConnection>();
+      auto connection = dojio::SharedValue<ClientConnection>::make();
       connection->fd_ = accepted->fd;
       connections_.push_back(connection);
-      std::shared_ptr<TestRelay> self = shared_from_this();
       if (sw_ != nullptr) {
         sw_->fork([self, connection]() mutable {
-          self->serve_connection(connection);
-          self->connections_.erase(std::remove(self->connections_.begin(), self->connections_.end(), connection),
-                                   self->connections_.end());
+          self->serve_connection(self, connection);
+          self->erase_connection(connection);
         });
       } else {
-        serve_connection(connection);
-        connections_.erase(std::remove(connections_.begin(), connections_.end(), connection), connections_.end());
+        serve_connection(self, connection);
+        erase_connection(connection);
       }
     }
   }
 
-  void serve_connection(const std::shared_ptr<ClientConnection>& connection) {
+  void serve_connection(const dojio::SharedValue<TestRelay>& self,
+                        const dojio::SharedValue<ClientConnection>& connection) {
     static_cast<void>(
         detail::write_all(connection->fd_, std::span<const std::uint8_t>(encode_derp_frame(
                                                DerpFrameType::ServerKey, encode_derp_server_key(key_.public_key())))));
@@ -237,8 +250,7 @@ private:
       handle_frame(connection, frame);
     }
 
-    std::shared_ptr<TestRelay> self = shared_from_this();
-    auto shared_parser = std::make_shared<DerpFrameParser>(std::move(parser));
+    auto shared_parser = dojio::SharedValue<DerpFrameParser>::make(std::move(parser));
     dojio::effio::Switch::run([self, connection, shared_parser](dojio::effio::Switch& cs) {
       dojio::effio::Switch* sw = &cs;
       cs.fork([connection, sw] {
@@ -275,7 +287,7 @@ private:
     close_connection(connection);
   }
 
-  void close_connection(const std::shared_ptr<ClientConnection>& connection) {
+  void close_connection(const dojio::SharedValue<ClientConnection>& connection) {
     if (connection->closed_) {
       return;
     }
@@ -288,7 +300,7 @@ private:
     }
   }
 
-  void handle_frame(const std::shared_ptr<ClientConnection>& connection, const DerpFrame& frame) {
+  void handle_frame(const dojio::SharedValue<ClientConnection>& connection, const DerpFrame& frame) {
     switch (frame.type) {
     case DerpFrameType::Ping:
       connection->outbound_.push(encode_derp_frame(DerpFrameType::Pong, frame.payload));
@@ -309,8 +321,9 @@ private:
     }
   }
 
-  void route(const std::shared_ptr<ClientConnection>& source, const NodePublic& dest, PmrVector<std::uint8_t> payload) {
-    std::shared_ptr<ClientConnection> target;
+  void route(const dojio::SharedValue<ClientConnection>& source, const NodePublic& dest,
+             PmrVector<std::uint8_t> payload) {
+    dojio::SharedValue<ClientConnection> target;
     // Prefer the most recently connected ready peer if a reconnect overlapped.
     for (auto it = connections_.rbegin(); it != connections_.rend(); ++it) {
       const auto& connection = *it;
@@ -334,9 +347,9 @@ private:
   PresharedKey psk_{};
   dojio::FileDescriptor listen_fd_{};
   std::uint16_t derp_port_ = 0;
-  std::shared_ptr<StunServer> stun_;
+  dojio::SharedValue<StunServer> stun_;
   DerpRegion region_{};
-  std::vector<std::shared_ptr<ClientConnection>> connections_;
+  std::vector<dojio::SharedValue<ClientConnection>> connections_;
   dojio::effio::Switch* sw_ = nullptr;
   bool closed_ = false;
 };

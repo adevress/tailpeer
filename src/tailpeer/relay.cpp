@@ -117,11 +117,11 @@ struct DerpRelayClient::Impl {
   Result<void> derp_handshake(std::string_view leftovers);
 
   // --- steady state
-  void io_loop();
+  void io_loop(dojio::SharedValue<Impl> self);
   void ping_loop();
   IoStep read_step();
   IoStep outbound_step();
-  IoStep race_steps();
+  IoStep race_steps(dojio::SharedValue<Impl> self);
   Result<void> drain_outbound();
   Result<void> consume_incoming();
   Result<void> handle_frames(std::span<const DerpFrame> frames);
@@ -523,27 +523,25 @@ IoStep DerpRelayClient::Impl::outbound_step() {
   return IoStep{IoStep::Kind::Woken, TailpeerError{}};
 }
 
-IoStep DerpRelayClient::Impl::race_steps() {
+IoStep DerpRelayClient::Impl::race_steps(dojio::SharedValue<Impl> self) {
   // Racing the two blocking steps needs a nested scope. dojio::effio::first would
   // do the same, but it asserts that the race was resolved, which a cancelling
   // parent Switch violates when the relay fibers are torn down.
-  dojio::effio::Promise<IoStep> promise;
-  IoStep outcome{};
-  bool resolved = false;
-  dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
-    sw.fork([&] { promise.resolve(read_step()); });
-    sw.fork([&] { promise.resolve(outbound_step()); });
-    auto awaited = promise.await();
+  auto promise = dojio::SharedValue<dojio::effio::Promise<IoStep>>::make_with_allocator(resource);
+  auto outcome = dojio::SharedValue<std::optional<IoStep>>::make_with_allocator(resource, std::nullopt);
+  dojio::effio::Switch::run([self, promise, outcome](dojio::effio::Switch& sw) {
+    sw.fork([self, promise] { promise->resolve(self->read_step()); });
+    sw.fork([self, promise] { promise->resolve(self->outbound_step()); });
+    auto awaited = promise->await();
     if (awaited) {
-      outcome = std::move(*awaited);
-      resolved = true;
+      *outcome = std::move(*awaited);
     }
     sw.cancel();
   });
-  if (!resolved) {
+  if (!outcome->has_value()) {
     return IoStep{IoStep::Kind::Failed, make_error(ErrorOpcode::Cancelled, "DERP relay I/O loop cancelled")};
   }
-  return outcome;
+  return std::move(**outcome);
 }
 
 Result<void> DerpRelayClient::Impl::consume_incoming() {
@@ -616,7 +614,7 @@ Result<void> DerpRelayClient::Impl::handle_frames(std::span<const DerpFrame> fra
   return {};
 }
 
-void DerpRelayClient::Impl::io_loop() {
+void DerpRelayClient::Impl::io_loop(dojio::SharedValue<Impl> self) {
   for (;;) {
     if (closed) {
       return;
@@ -632,7 +630,7 @@ void DerpRelayClient::Impl::io_loop() {
       }
       continue;
     }
-    const IoStep step = race_steps();
+    const IoStep step = race_steps(self);
     if (closed) {
       return;
     }
@@ -703,15 +701,17 @@ Result<void> DerpRelayClient::connect(dojio::effio::Switch& sw) {
   if (!impl_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "DERP relay client is closed"));
   }
-  Impl& state = *impl_;
-  if (state.closed) {
+  Impl& outer_state = *impl_;
+  if (outer_state.closed) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "DERP relay client is closed"));
   }
-  if (state.ready) {
+  if (outer_state.ready) {
     return {};
   }
 
-  auto setup = [&state]() -> Result<void> {
+  const dojio::SharedValue<Impl> setup_self = impl_;
+  auto setup = [setup_self]() -> Result<void> {
+    Impl& state = *setup_self;
     if (!valid_header_host(state.node.host) ||
         (!state.node.ipv6_host.empty() && !valid_header_host(state.node.ipv6_host)) ||
         (!state.node.tls_name.empty() && !valid_header_host(state.node.tls_name))) {
@@ -797,21 +797,22 @@ Result<void> DerpRelayClient::connect(dojio::effio::Switch& sw) {
     return std::move(*timed_setup);
   }();
   if (!setup_result) {
-    state.close(setup_result.error());
-    state.close_fd();
+    outer_state.close(setup_result.error());
+    outer_state.close_fd();
     return tl::unexpected(setup_result.error());
   }
 
-  state.ready = true;
-  state.awaiting_pong = false;
+  outer_state.ready = true;
+  outer_state.awaiting_pong = false;
   // Announce ourselves as this node's home relay connection so the DERP mesh
   // forwards traffic to us instead of evicting us (derphttp sends NotePreferred
   // right after the handshake).
-  state.queue_encoded(encode_derp_frame(DerpFrameType::NotePreferred, std::array<std::uint8_t, 1>{1U}, state.resource));
-  log(LogLevel::Debug, "derp: relay session ready (relay {})", state.relay_key.to_string());
+  outer_state.queue_encoded(
+      encode_derp_frame(DerpFrameType::NotePreferred, std::array<std::uint8_t, 1>{1U}, outer_state.resource));
+  log(LogLevel::Debug, "derp: relay session ready (relay {})", outer_state.relay_key.to_string());
 
   const dojio::SharedValue<Impl> self = impl_;
-  sw.fork([self] { self->io_loop(); });
+  sw.fork([self] { self->io_loop(self); });
   sw.fork([self] { self->ping_loop(); });
   return {};
 }

@@ -846,7 +846,8 @@ Result<void> attach_file_service(dojio::effio::Switch& sw, Server& server, FileS
   // with the stream and config captured by value so no fiber outlives what it
   // references.
   auto active_connections = dojio::SharedValue<std::uint64_t>::make_with_allocator(resource, 0U);
-  sw.fork([&sw, listener = std::move(*listener), config, resource, active_connections]() mutable {
+  dojio::effio::Switch* sw_ptr = &sw;
+  sw.fork([sw_ptr, listener = std::move(*listener), config, resource, active_connections]() mutable {
     for (;;) {
       auto accepted = listener.accept_tcp();
       if (!accepted) {
@@ -859,7 +860,7 @@ Result<void> attach_file_service(dojio::effio::Switch& sw, Server& server, FileS
         continue;
       }
       *active_connections += 1U;
-      sw.fork([stream = std::move(*accepted), config, resource, active_connections]() mutable {
+      sw_ptr->fork([stream = std::move(*accepted), config, resource, active_connections]() mutable {
         struct ActiveGuard {
           dojio::SharedValue<std::uint64_t> count;
           ~ActiveGuard() {

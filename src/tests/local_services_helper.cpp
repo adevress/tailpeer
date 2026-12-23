@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -14,22 +15,35 @@
 
 #include "test_relay_fixture.hpp"
 
-int main() {
+int main(int argc, char** argv) {
+  std::string bind_ip = "127.0.0.1";
+  for (int i = 1; i < argc; i += 1) {
+    if (std::strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
+      bind_ip = argv[i + 1];
+      i += 1;
+    }
+  }
+  const auto bind_ep = dojio::Ipv4Endpoint::parse(bind_ip, 0U);
+  if (!bind_ep) {
+    std::fprintf(stderr, "helper: invalid --bind IPv4 address: %s\n", bind_ip.c_str());
+    return 1;
+  }
+
   int exit_code = 0;
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
-    std::shared_ptr<tailpeer::test_support::TestRelay> relay;
+    dojio::SharedValue<tailpeer::test_support::TestRelay> relay;
     std::optional<kiwaii::http::HttpServer> http;
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
-      relay = tailpeer::test_support::TestRelay::create(sw, true);
+      relay = tailpeer::test_support::TestRelay::create(sw, true, bind_ip);
       if (!relay) {
-        std::fprintf(stderr, "helper: cannot create loopback relay\n");
+        std::fprintf(stderr, "helper: cannot create relay on %s\n", bind_ip.c_str());
         exit_code = 1;
         sw.cancel();
         return;
       }
-      auto listen = kiwaii::http::HttpServer::listen(dojio::Ipv4Endpoint::loopback(0), kiwaii::http::ServerOptions{});
+      auto listen = kiwaii::http::HttpServer::listen(*bind_ep, kiwaii::http::ServerOptions{});
       if (!listen) {
-        std::fprintf(stderr, "helper: cannot start HTTP map server\n");
+        std::fprintf(stderr, "helper: cannot start HTTP map server on %s\n", bind_ip.c_str());
         exit_code = 1;
         sw.cancel();
         return;
@@ -45,7 +59,7 @@ int main() {
             region.region_id, region.region_id, region.region_code, region.region_name, node.name, region.region_id,
             node.host_name, node.ipv4, node.stun_port, node.derp_port);
       }
-      std::printf("MAP_URL=http://127.0.0.1:%u/derpmap.json\n", static_cast<unsigned>(port));
+      std::printf("MAP_URL=http://%s:%u/derpmap.json\n", bind_ip.c_str(), static_cast<unsigned>(port));
       std::fflush(stdout);
       auto* http_ptr = &*http;
       dojio::effio::Switch* sw_ptr = &sw;

@@ -140,7 +140,7 @@ TEST_CASE("loopback DERP tunnel supports ping and TCP echo") {
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions server_options;
       server_options.region = relay->region();
       auto server_result = Server::start(sw, server_options);
@@ -148,7 +148,7 @@ TEST_CASE("loopback DERP tunnel supports ping and TCP echo") {
       Server server = std::move(*server_result);
       auto listener_result = server.listen_tcp(1234);
       REQUIRE(listener_result.has_value());
-      auto listener = std::make_shared<Listener>(std::move(*listener_result));
+      auto listener = dojio::SharedValue<Listener>::make(std::move(*listener_result));
       dojio::effio::Switch* sw_ptr = &sw;
       sw_ptr->fork([listener, sw_ptr] {
         while (true) {
@@ -201,7 +201,7 @@ TEST_CASE("client recovers from a relay PeerGone without a stale session") {
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions server_options;
       server_options.region = relay->region();
       auto server_result = Server::start(sw, server_options);
@@ -209,7 +209,7 @@ TEST_CASE("client recovers from a relay PeerGone without a stale session") {
       Server server = std::move(*server_result);
       auto listener_result = server.listen_tcp(1234);
       REQUIRE(listener_result.has_value());
-      auto listener = std::make_shared<Listener>(std::move(*listener_result));
+      auto listener = dojio::SharedValue<Listener>::make(std::move(*listener_result));
       dojio::effio::Switch* sw_ptr = &sw;
       sw_ptr->fork([listener, sw_ptr] {
         while (true) {
@@ -296,15 +296,21 @@ void run_transfer_test(LossyLink::Config config_a, LossyLink::Config config_b, b
     *holder_b = session_b;
     auto listener = make_test_listener(1234);
     session_b->register_listener(1234, listener);
-    std::vector<std::byte> received;
-    bool writer_done = false;
-    bool reader_done = false;
+    struct TransferState {
+      std::vector<std::byte> received;
+      bool writer_done = false;
+      bool reader_done = false;
+      bool completed = false;
+      bool ok = false;
+    };
+    auto state = dojio::SharedValue<TransferState>::make();
+    auto expected_shared = dojio::SharedValue<std::vector<std::byte>>::make(expected);
 
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       dojio::effio::Switch* sw_ptr = &sw;
-      sw.fork([&, sw_ptr] {
+      sw.fork([link_a, link_b, session_a, session_b, state, sw_ptr] {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
-        while (!writer_done && std::chrono::steady_clock::now() < deadline) {
+        while (!state->writer_done && std::chrono::steady_clock::now() < deadline) {
           link_a->pump();
           link_b->pump();
           session_a->tick();
@@ -315,7 +321,7 @@ void run_transfer_test(LossyLink::Config config_a, LossyLink::Config config_b, b
         }
         sw_ptr->cancel();
       });
-      sw.fork([&] {
+      sw.fork([listener, state] {
         auto accepted = listener->accept_tcp();
         if (!accepted) {
           return;
@@ -327,20 +333,21 @@ void run_transfer_test(LossyLink::Config config_a, LossyLink::Config config_b, b
           if (!read || *read == 0) {
             break;
           }
-          received.insert(received.end(), buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(*read));
+          state->received.insert(state->received.end(), buffer.begin(),
+                                 buffer.begin() + static_cast<std::ptrdiff_t>(*read));
         }
-        reader_done = true;
+        state->reader_done = true;
       });
-      sw.fork([&] {
+      sw.fork([session_a, expected_shared, state] {
         auto stream_result = session_a->open_tcp(1234);
         if (!stream_result) {
           return;
         }
         TcpStream stream = std::move(*stream_result);
         std::size_t offset = 0;
-        while (offset < expected.size()) {
-          std::size_t count = std::min(k_transfer_chunk, expected.size() - offset);
-          auto wrote = stream.write(std::span<const std::byte>(expected.data() + offset, count));
+        while (offset < expected_shared->size()) {
+          std::size_t count = std::min(k_transfer_chunk, expected_shared->size() - offset);
+          auto wrote = stream.write(std::span<const std::byte>(expected_shared->data() + offset, count));
           if (!wrote) {
             break;
           }
@@ -350,25 +357,27 @@ void run_transfer_test(LossyLink::Config config_a, LossyLink::Config config_b, b
           }
         }
         static_cast<void>(stream.close_write());
-        while (!reader_done) {
+        while (!state->reader_done) {
           if (!dojio::effio::sleep(std::chrono::milliseconds{2})) {
             break;
           }
         }
-        writer_done = true;
+        state->writer_done = true;
       });
-      sw.fork([&, sw_ptr] {
+      sw.fork([state, expected_shared, sw_ptr] {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{25};
-        while (!reader_done && std::chrono::steady_clock::now() < deadline) {
+        while (!state->reader_done && std::chrono::steady_clock::now() < deadline) {
           if (!dojio::effio::sleep(std::chrono::milliseconds{5})) {
             break;
           }
         }
-        completed = reader_done;
-        ok = received == expected;
+        state->completed = state->reader_done;
+        state->ok = state->received == *expected_shared;
         sw_ptr->cancel();
       });
     });
+    completed = state->completed;
+    ok = state->ok;
   });
   REQUIRE(run.has_value());
 }
@@ -444,22 +453,20 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
     auto server_listener = make_test_listener(1234);
     server->register_tcp_listener(1234, server_listener);
     *server_holder = server;
-    auto drain_server = [&] {
-      auto accepted = server_listener->accept_tcp();
-      if (!accepted) {
-        return;
-      }
-      TcpStream stream = std::move(*accepted);
-      std::vector<std::byte> buffer(64);
-      auto read = stream.read(buffer);
-      if (read && *read > 0) {
-        received.append(reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(*read));
-      }
-    };
+    auto received_shared = dojio::SharedValue<std::string>::make();
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
-      sw.fork([&] {
+      sw.fork([server_listener, received_shared] {
         for (int i = 0; i < 2; ++i) {
-          drain_server();
+          auto accepted = server_listener->accept_tcp();
+          if (!accepted) {
+            continue;
+          }
+          TcpStream stream = std::move(*accepted);
+          std::vector<std::byte> buffer(64);
+          auto read = stream.read(buffer);
+          if (read && *read > 0) {
+            received_shared->append(reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(*read));
+          }
         }
       });
       auto client1_link = std::make_shared<DirectLink>();
@@ -472,7 +479,7 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
       std::vector<std::byte> bytes1(one.size());
       std::memcpy(bytes1.data(), one.data(), one.size());
       REQUIRE(stream1->write(bytes1).has_value());
-      while (received.size() < 3U) {
+      while (received_shared->size() < 3U) {
         if (!dojio::effio::sleep(std::chrono::milliseconds{5})) {
           break;
         }
@@ -488,7 +495,7 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
       std::vector<std::byte> bytes2(two.size());
       std::memcpy(bytes2.data(), two.data(), two.size());
       REQUIRE(stream2->write(bytes2).has_value());
-      while (received.size() < 6U) {
+      while (received_shared->size() < 6U) {
         if (!dojio::effio::sleep(std::chrono::milliseconds{5})) {
           break;
         }
@@ -497,6 +504,7 @@ TEST_CASE("a recreated tunnel session resynchronises the peer replay window") {
       server->close();
       sw.cancel();
     });
+    received = *received_shared;
   });
   REQUIRE(run.has_value());
   CHECK(received == "onetwo");
@@ -524,8 +532,9 @@ TEST_CASE("a forged tunnel epoch cannot reset replay protection") {
     auto client = std::make_shared<detail::TunnelSession>(*link_a, key_a, key_b.public_key(), psk);
     *peer_a = client;
 
+    auto shared_datagrams = dojio::SharedValue<std::vector<std::string>>::make();
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
-      sw.fork([&] {
+      sw.fork([server_listener, shared_datagrams] {
         auto accepted = server_listener->accept_udp();
         if (!accepted) {
           return;
@@ -537,7 +546,7 @@ TEST_CASE("a forged tunnel epoch cannot reset replay protection") {
           if (!got) {
             return;
           }
-          datagrams.emplace_back(reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(*got));
+          shared_datagrams->emplace_back(reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(*got));
         }
       });
       auto flow_result = client->open_udp(1234);
@@ -551,12 +560,12 @@ TEST_CASE("a forged tunnel epoch cannot reset replay protection") {
       REQUIRE(send("x").has_value());
       REQUIRE(send("y").has_value());
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
-      while (datagrams.size() < 2U && std::chrono::steady_clock::now() < deadline) {
+      while (shared_datagrams->size() < 2U && std::chrono::steady_clock::now() < deadline) {
         static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
       }
-      REQUIRE(datagrams.size() == 2U);
-      CHECK(datagrams[0] == "x");
-      CHECK(datagrams[1] == "y");
+      REQUIRE(shared_datagrams->size() == 2U);
+      CHECK((*shared_datagrams)[0] == "x");
+      CHECK((*shared_datagrams)[1] == "y");
 
       // Locate the WireGuard Type-4 datagram packets ("x" and "y") after Type-1,
       // SessionHello, and OpenUdp.
@@ -576,15 +585,16 @@ TEST_CASE("a forged tunnel epoch cannot reset replay protection") {
 
       REQUIRE(send("z").has_value());
       const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds{3};
-      while (datagrams.size() < 3U && std::chrono::steady_clock::now() < deadline2) {
+      while (shared_datagrams->size() < 3U && std::chrono::steady_clock::now() < deadline2) {
         static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{5}));
       }
-      REQUIRE(datagrams.size() == 3U);
-      CHECK(datagrams[2] == "z");
+      REQUIRE(shared_datagrams->size() == 3U);
+      CHECK((*shared_datagrams)[2] == "z");
       client->close();
       server->close();
       sw.cancel();
     });
+    datagrams = *shared_datagrams;
   });
   REQUIRE(run.has_value());
 }
@@ -595,7 +605,7 @@ TEST_CASE("a relay PeerGone NotHere during bootstrap keeps a queued dial pending
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       const auto server_key = NodePrivate::generate();
       const auto psk = PresharedKey::generate();
       ConnInfo info;
@@ -605,7 +615,7 @@ TEST_CASE("a relay PeerGone NotHere during bootstrap keeps a queued dial pending
       info.region_id = relay->region().region_id;
       info.region.push_back(relay->region());
 
-      auto server_holder = std::make_shared<std::optional<Server>>();
+      auto server_holder = dojio::SharedValue<std::optional<Server>>::make(std::nullopt);
       dojio::effio::Switch* sw_ptr = &sw;
       sw_ptr->fork([relay, server_key, psk, server_holder, sw_ptr] {
         for (int i = 0; i < 20; ++i) {
@@ -626,7 +636,7 @@ TEST_CASE("a relay PeerGone NotHere during bootstrap keeps a queued dial pending
         if (!listener_result) {
           return;
         }
-        auto listener = std::make_shared<Listener>(std::move(*listener_result));
+        auto listener = dojio::SharedValue<Listener>::make(std::move(*listener_result));
         sw_ptr->fork([listener, sw_ptr] {
           while (true) {
             auto accepted = listener->accept_tcp();
@@ -725,12 +735,13 @@ TEST_CASE("a replayed packet from a retired session epoch is rejected") {
     // the old Type-4 OpenTcp packet (wiped receiver_index) must not create a stream.
     server->handle_payload(PmrVector<std::uint8_t>(old_initiation.begin(), old_initiation.end()));
     server->handle_payload(PmrVector<std::uint8_t>(old_open_packet.begin(), old_open_packet.end()));
-    std::optional<Result<TcpStream>> replay_accept;
-    auto replay_wait = dojio::effio::with_timeout(std::chrono::milliseconds{80}, [&]() -> Result<void> {
-      replay_accept = listener->accept_tcp();
-      return {};
-    });
-    replayed_open = replay_wait.has_value() && replay_accept.has_value() && replay_accept->has_value();
+    auto replay_accept = dojio::SharedValue<std::optional<Result<TcpStream>>>::make(std::nullopt);
+    auto replay_wait =
+        dojio::effio::with_timeout(std::chrono::milliseconds{80}, [listener, replay_accept]() -> Result<void> {
+          *replay_accept = listener->accept_tcp();
+          return {};
+        });
+    replayed_open = replay_wait.has_value() && replay_accept->has_value() && (*replay_accept)->has_value();
     client1->close();
     client2->close();
     server->close();
@@ -745,7 +756,7 @@ TEST_CASE("client reconnects to the relay after a transient relay drop") {
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions server_options;
       server_options.region = relay->region();
       auto server_result = Server::start(sw, server_options);
@@ -753,7 +764,7 @@ TEST_CASE("client reconnects to the relay after a transient relay drop") {
       Server server = std::move(*server_result);
       auto listener_result = server.listen_tcp(1234);
       REQUIRE(listener_result.has_value());
-      auto listener = std::make_shared<Listener>(std::move(*listener_result));
+      auto listener = dojio::SharedValue<Listener>::make(std::move(*listener_result));
       dojio::effio::Switch* sw_ptr = &sw;
       sw_ptr->fork([listener, sw_ptr] {
         while (true) {
@@ -773,8 +784,8 @@ TEST_CASE("client reconnects to the relay after a transient relay drop") {
 
       relay->disconnect_all();
       static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds{100}));
-      auto second = dojio::effio::with_timeout(std::chrono::seconds{15}, [&] { return client.ping(); });
-      second_ping_ok = second.has_value() && second->has_value();
+      auto second = client.ping(std::chrono::seconds{15});
+      second_ping_ok = second.has_value();
       client.close();
       server.close();
       sw.cancel();
@@ -949,7 +960,7 @@ TEST_CASE("Client rejects insecure non-loopback address and zero PSK by default,
     {
       dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
         auto relay = test_support::TestRelay::create(sw);
-        REQUIRE(relay != nullptr);
+        REQUIRE(static_cast<bool>(relay));
         ServerOptions server_options;
         server_options.region = relay->region();
         auto server_result = Server::start(sw, server_options);
@@ -986,7 +997,7 @@ TEST_CASE("Server allow_client blocks unlisted clients and permits allowed clien
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions server_options;
       server_options.region = relay->region();
       auto server_result = Server::start(sw, server_options);
@@ -1163,11 +1174,12 @@ TEST_CASE("TunnelSession recovers from dropped handshake initiation and dropped 
     // Packet 1 (Type-1) was dropped, so handshake is not complete yet.
     CHECK_FALSE(session_a->handshake_complete());
 
+    auto recovered_shared = dojio::SharedValue<bool>::make(false);
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       dojio::effio::Switch* sw_ptr = &sw;
-      sw.fork([&, sw_ptr] {
+      sw.fork([session_a, session_b, recovered_shared, sw_ptr] {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-        while (!recovered && std::chrono::steady_clock::now() < deadline) {
+        while (!*recovered_shared && std::chrono::steady_clock::now() < deadline) {
           session_a->tick();
           session_b->tick();
           if (!dojio::effio::sleep(std::chrono::milliseconds{25})) {
@@ -1185,12 +1197,13 @@ TEST_CASE("TunnelSession recovers from dropped handshake initiation and dropped 
           std::array<std::byte, 16> buf{};
           auto n = accepted->read(buf);
           if (n && *n == 2U && std::memcmp(buf.data(), "ok", 2U) == 0) {
-            recovered = true;
+            *recovered_shared = true;
           }
         }
       }
       sw.cancel();
     });
+    recovered = *recovered_shared;
     session_a->close();
     session_b->close();
   });

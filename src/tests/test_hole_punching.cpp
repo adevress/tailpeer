@@ -68,7 +68,7 @@ TEST_CASE("explicit DERP region is embedded in the tailcat address") {
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw, true);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions options;
       options.region = relay->region();
       auto server_result = Server::start(sw, options);
@@ -94,7 +94,7 @@ TEST_CASE("client bootstraps and pings through the advertised DERP relay") {
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions options;
       options.region = relay->region();
       auto server_result = Server::start(sw, options);
@@ -259,11 +259,11 @@ TEST_CASE("region selection probes multiple STUN endpoints quickly without leaki
   std::size_t fds_before = 0;
   std::size_t fds_after = 0;
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 512}}, [&] {
-    std::shared_ptr<StunServer> stun;
+    dojio::SharedValue<StunServer> stun;
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto started = StunServer::start(sw, 0);
       REQUIRE(started.has_value());
-      stun = std::make_shared<StunServer>(std::move(*started));
+      stun = dojio::SharedValue<StunServer>::make(std::move(*started));
       DerpMap map;
       for (std::int64_t region_id = 1; region_id <= 2; ++region_id) {
         DerpRegion region;

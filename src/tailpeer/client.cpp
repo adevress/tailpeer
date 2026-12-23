@@ -105,7 +105,7 @@ public:
     dojio::effio::Switch::run([self](dojio::effio::Switch& inner) mutable {
       auto& impl = *self;
       impl.inner_switch_ = &inner;
-      auto setup = impl.setup(inner);
+      auto setup = impl.setup(self, inner);
       if (impl.closed_) {
         setup = tl::unexpected(make_error(ErrorOpcode::Closed, "client closed"));
       }
@@ -123,7 +123,7 @@ public:
     inner_switch_ = nullptr;
   }
 
-  Result<void> setup(dojio::effio::Switch& sw) {
+  Result<void> setup(const dojio::SharedValue<ClientImpl>& self, dojio::effio::Switch& sw) {
     std::optional<DerpMap> loaded_map;
     const DerpMap* map_for_stun = nullptr;
     if (options_.derp_map.has_value() && region_.region_id == 0 && region_.nodes.empty()) {
@@ -191,7 +191,7 @@ public:
         return tl::unexpected(make_error(ErrorOpcode::Timeout, "timed out during Meow handshake"));
       }
       const auto wait = std::min<std::chrono::nanoseconds>(std::chrono::seconds{1}, deadline - now);
-      auto event = dojio::effio::with_timeout(wait, [this] { return relay_->next_event(); });
+      auto event = dojio::effio::with_timeout(wait, [self] { return self->relay_->next_event(); });
       if (!event) {
         if (closed_ || dojio::effio::check_cancelled()) {
           return tl::unexpected(make_error(ErrorOpcode::Cancelled, "client setup cancelled"));
@@ -444,7 +444,7 @@ public:
     }
   }
 
-  Result<void> wait_ready(std::chrono::nanoseconds timeout) {
+  Result<void> wait_ready(const dojio::SharedValue<ClientImpl>& self, std::chrono::nanoseconds timeout) {
     if (closed_) {
       return tl::unexpected(make_error(ErrorOpcode::Closed, "client closed"));
     }
@@ -452,7 +452,7 @@ public:
       return {};
     }
     auto timed = dojio::effio::with_timeout(
-        timeout, [this] { return wait_until(ready_event_, [this] { return ready_ || closed_; }); });
+        timeout, [self] { return wait_until(self->ready_event_, [self] { return self->ready_ || self->closed_; }); });
     if (!timed) {
       return tl::unexpected(make_error(ErrorOpcode::Timeout, "client not ready"));
     }
@@ -468,8 +468,8 @@ public:
     return {};
   }
 
-  Result<PingResult> ping(std::chrono::nanoseconds timeout) {
-    auto prepared = wait_ready(timeout);
+  Result<PingResult> ping(const dojio::SharedValue<ClientImpl>& self, std::chrono::nanoseconds timeout) {
+    auto prepared = wait_ready(self, timeout);
     if (!prepared) {
       return tl::unexpected(prepared.error());
     }
@@ -481,7 +481,7 @@ public:
     ping_started_ = std::chrono::steady_clock::now();
     const std::uint64_t seen = ping_event_.generation();
     send_meow_ping();
-    auto waited = dojio::effio::with_timeout(timeout, [this, seen] { return ping_event_.wait_since(seen); });
+    auto waited = dojio::effio::with_timeout(timeout, [self, seen] { return self->ping_event_.wait_since(seen); });
     if (!waited) {
       ping_pending_ = false;
       return tl::unexpected(make_error(ErrorOpcode::Timeout, "ping timed out"));
@@ -496,8 +496,8 @@ public:
     return PingResult{ping_result_};
   }
 
-  Result<DiscoPingResult> disco_ping(std::chrono::nanoseconds timeout) {
-    auto prepared = wait_ready(timeout);
+  Result<DiscoPingResult> disco_ping(const dojio::SharedValue<ClientImpl>& self, std::chrono::nanoseconds timeout) {
+    auto prepared = wait_ready(self, timeout);
     if (!prepared) {
       return tl::unexpected(prepared.error());
     }
@@ -516,8 +516,9 @@ public:
     return out;
   }
 
-  Result<TcpStream> dial_tcp_port(std::uint16_t port, std::chrono::nanoseconds timeout) {
-    auto prepared = wait_ready(timeout);
+  Result<TcpStream> dial_tcp_port(const dojio::SharedValue<ClientImpl>& self, std::uint16_t port,
+                                  std::chrono::nanoseconds timeout) {
+    auto prepared = wait_ready(self, timeout);
     if (!prepared) {
       return tl::unexpected(prepared.error());
     }
@@ -527,8 +528,9 @@ public:
     return session_->open_tcp(port);
   }
 
-  Result<TcpStream> dial_tcp(IpEndpoint dst, std::chrono::nanoseconds timeout) {
-    auto prepared = wait_ready(timeout);
+  Result<TcpStream> dial_tcp(const dojio::SharedValue<ClientImpl>& self, IpEndpoint dst,
+                             std::chrono::nanoseconds timeout) {
+    auto prepared = wait_ready(self, timeout);
     if (!prepared) {
       return tl::unexpected(prepared.error());
     }
@@ -538,8 +540,8 @@ public:
     return session_->open_tcp_forward(dst);
   }
 
-  Result<UdpFlow> dial_udp_port(std::uint16_t port) {
-    auto prepared = wait_ready(std::chrono::seconds{10});
+  Result<UdpFlow> dial_udp_port(const dojio::SharedValue<ClientImpl>& self, std::uint16_t port) {
+    auto prepared = wait_ready(self, std::chrono::seconds{10});
     if (!prepared) {
       return tl::unexpected(prepared.error());
     }
@@ -549,8 +551,8 @@ public:
     return session_->open_udp(port);
   }
 
-  Result<UdpFlow> dial_udp(IpEndpoint dst) {
-    auto prepared = wait_ready(std::chrono::seconds{10});
+  Result<UdpFlow> dial_udp(const dojio::SharedValue<ClientImpl>& self, IpEndpoint dst) {
+    auto prepared = wait_ready(self, std::chrono::seconds{10});
     if (!prepared) {
       return tl::unexpected(prepared.error());
     }
@@ -681,37 +683,37 @@ Result<PingResult> Client::ping(std::chrono::nanoseconds timeout) {
   if (!impl_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "client handle is empty"));
   }
-  return impl_->ping(timeout);
+  return impl_->ping(impl_, timeout);
 }
 Result<DiscoPingResult> Client::disco_ping(std::chrono::nanoseconds timeout) {
   if (!impl_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "client handle is empty"));
   }
-  return impl_->disco_ping(timeout);
+  return impl_->disco_ping(impl_, timeout);
 }
 Result<TcpStream> Client::dial_tcp_port(std::uint16_t port, std::chrono::nanoseconds timeout) {
   if (!impl_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "client handle is empty"));
   }
-  return impl_->dial_tcp_port(port, timeout);
+  return impl_->dial_tcp_port(impl_, port, timeout);
 }
 Result<TcpStream> Client::dial_tcp(IpEndpoint dst, std::chrono::nanoseconds timeout) {
   if (!impl_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "client handle is empty"));
   }
-  return impl_->dial_tcp(std::move(dst), timeout);
+  return impl_->dial_tcp(impl_, std::move(dst), timeout);
 }
 Result<UdpFlow> Client::dial_udp_port(std::uint16_t port) {
   if (!impl_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "client handle is empty"));
   }
-  return impl_->dial_udp_port(port);
+  return impl_->dial_udp_port(impl_, port);
 }
 Result<UdpFlow> Client::dial_udp(IpEndpoint dst) {
   if (!impl_) {
     return tl::unexpected(make_error(ErrorOpcode::Closed, "client handle is empty"));
   }
-  return impl_->dial_udp(std::move(dst));
+  return impl_->dial_udp(impl_, std::move(dst));
 }
 Result<void> Client::drain_tcp(std::chrono::nanoseconds timeout) {
   if (!impl_) {

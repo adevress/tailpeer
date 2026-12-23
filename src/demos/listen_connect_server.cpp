@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/fiber.hpp>
 #include <fmt/format.h>
 
@@ -33,7 +34,7 @@ int main(int argc, char** argv) {
   }
   int exit_code = 0;
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
-    std::shared_ptr<Server> keep_server;
+    dojio::SharedValue<Server> keep_server;
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto server_result = Server::start(sw, ServerOptions{});
       if (!server_result) {
@@ -41,7 +42,7 @@ int main(int argc, char** argv) {
         exit_code = 1;
         return;
       }
-      keep_server = std::make_shared<Server>(std::move(*server_result));
+      keep_server = dojio::SharedValue<Server>::make(std::move(*server_result));
       auto listener_result = keep_server->listen_tcp(port);
       if (!listener_result) {
         fmt::print(stderr, "listen_tcp({}) failed: {}\n", port, listener_result.error().message);
@@ -50,11 +51,11 @@ int main(int argc, char** argv) {
         exit_code = 1;
         return;
       }
-      auto listener = std::make_shared<Listener>(std::move(*listener_result));
+      auto listener = dojio::SharedValue<Listener>::make(std::move(*listener_result));
       fmt::print("listening on tailnet port {}\n", port);
       fmt::print("server address: {}\n", keep_server->tailcat_addr().str());
       std::fflush(stdout);
-      auto active = std::make_shared<std::uint64_t>(0U);
+      auto active = dojio::SharedValue<std::uint64_t>::make(0U);
       constexpr std::uint64_t k_max_connections = 64U;
       dojio::effio::Switch* sw_ptr = &sw;
       sw_ptr->fork([listener, sw_ptr, active] {
@@ -70,7 +71,7 @@ int main(int argc, char** argv) {
           *active += 1U;
           sw_ptr->fork([stream = std::move(*accepted), active]() mutable {
             struct Guard {
-              std::shared_ptr<std::uint64_t> count;
+              dojio::SharedValue<std::uint64_t> count;
               ~Guard() {
                 if (*count > 0U) {
                   *count -= 1U;

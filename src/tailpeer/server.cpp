@@ -391,16 +391,19 @@ public:
       }
     }
     log(LogLevel::Debug, "server: MeowPing from client {}, registering", source.to_string());
-    auto transport = std::make_shared<MagicsockTransport>(magicsock_, source);
-    auto session = std::make_shared<TunnelSession>(*transport, key_, source, psk_, resource_);
-    transports_[source] = transport;
+    std::pmr::polymorphic_allocator<MagicsockTransport> transport_alloc{resource_};
+    auto transport = dojio::BoxPtr<MagicsockTransport>::make_with_allocator(transport_alloc, magicsock_, source);
+    std::pmr::polymorphic_allocator<TunnelSession> session_alloc{resource_};
+    auto session =
+        dojio::BoxPtr<TunnelSession>::make_with_allocator(session_alloc, *transport, key_, source, psk_, resource_);
     for (const auto& [port, listener] : tcp_listeners_) {
       session->register_tcp_listener(port, listener);
     }
     for (const auto& [port, listener] : udp_listeners_) {
       session->register_udp_listener(port, listener);
     }
-    sessions_[source] = session;
+    transports_.insert_or_assign(source, std::move(transport));
+    sessions_.insert_or_assign(source, std::move(session));
     session_activity_[source] = std::chrono::steady_clock::now();
     if (magicsock_) {
       magicsock_.add_peer(source, meow->disco_public);
@@ -620,9 +623,9 @@ public:
   Addr addr_{};
   Magicsock magicsock_;
   std::optional<DerpRelayClient> relay_;
-  PmrMap<NodePublic, std::shared_ptr<TunnelSession>> sessions_;
+  PmrMap<NodePublic, dojio::BoxPtr<TunnelSession>> sessions_;
   PmrMap<NodePublic, std::chrono::steady_clock::time_point> session_activity_;
-  PmrMap<NodePublic, std::shared_ptr<MagicsockTransport>> transports_;
+  PmrMap<NodePublic, dojio::BoxPtr<MagicsockTransport>> transports_;
   PmrMap<std::uint16_t, dojio::SharedValue<TunnelListener>> tcp_listeners_;
   PmrMap<std::uint16_t, dojio::SharedValue<TunnelListener>> udp_listeners_;
   PmrMap<NodePublic, bool> allowed_;

@@ -161,7 +161,7 @@ TEST_CASE("disco into-variants are byte-compatible with the returning encoders")
 }
 
 TEST_CASE("two magicsock instances hole-punch over real UDP and data flows direct") {
-  std::string received_by_b;
+  auto received_by_b = dojio::SharedValue<std::string>::make();
   bool loopback_found = false;
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024}}, [&] {
     const auto key_a = NodePrivate::generate();
@@ -176,13 +176,13 @@ TEST_CASE("two magicsock instances hole-punch over real UDP and data flows direc
       ms_a->add_peer(pub_b, key_b.disco_public_key());
       ms_b->add_peer(pub_a, key_a.disco_public_key());
       wire_derp_pair(sw, ms_a, pub_a, ms_b, pub_b);
-      sw.fork([ms_b, &received_by_b] {
+      sw.fork([ms_b, received_by_b] {
         while (true) {
           auto packet = ms_b->recv_data();
           if (!packet) {
             return;
           }
-          received_by_b.assign(reinterpret_cast<const char*>(packet->payload.data()), packet->payload.size());
+          received_by_b->assign(reinterpret_cast<const char*>(packet->payload.data()), packet->payload.size());
         }
       });
 
@@ -219,7 +219,7 @@ TEST_CASE("two magicsock instances hole-punch over real UDP and data flows direc
       PmrVector<std::uint8_t> payload = {std::uint8_t{'p'}, std::uint8_t{'u'}, std::uint8_t{'n'}, std::uint8_t{'c'},
                                          std::uint8_t{'h'}};
       ms_a->send_packet(pub_b, std::move(payload));
-      REQUIRE(wait_for(sw, [&] { return received_by_b == "punch"; }, std::chrono::seconds{2}));
+      REQUIRE(wait_for(sw, [&] { return *received_by_b == "punch"; }, std::chrono::seconds{2}));
       CHECK(ms_a->stats().direct_sends >= 1U);
       CHECK(ms_a->stats().derp_fallback_sends == fallback_before);
       CHECK(ms_b->stats().data_packets_received >= 1U);
@@ -238,11 +238,11 @@ TEST_CASE("magicsock discovers its reflexive address via a mock STUN server") {
     MagicsockOptions options = test_options();
     const auto key = NodePrivate::generate();
     MagicsockPtr ms;
-    std::shared_ptr<StunServer> stun;
+    dojio::SharedValue<StunServer> stun;
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto stun_result = StunServer::start(sw, 0);
       REQUIRE(stun_result.has_value());
-      stun = std::make_shared<StunServer>(std::move(*stun_result));
+      stun = dojio::SharedValue<StunServer>::make(std::move(*stun_result));
       options.stun_servers = {dojio::Ipv4Endpoint::loopback(stun->port())};
       ms = make_magicsock(key, options);
       REQUIRE(ms->start(sw).has_value());
@@ -307,20 +307,20 @@ void run_punch_then_tcp_echo(bool disable_derp_fallback) {
   std::string echoed;
   bool punched = false;
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
-    std::shared_ptr<Server> server_holder;
-    std::shared_ptr<Client> client_holder;
+    dojio::SharedValue<Server> server_holder;
+    dojio::SharedValue<Client> client_holder;
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions server_options;
       server_options.region = relay->region();
       server_options.disable_derp_fallback = disable_derp_fallback;
       auto server_result = Server::start(sw, server_options);
       REQUIRE(server_result.has_value());
-      server_holder = std::make_shared<Server>(std::move(*server_result));
+      server_holder = dojio::SharedValue<Server>::make(std::move(*server_result));
       auto listener_result = server_holder->listen_tcp(4321);
       REQUIRE(listener_result.has_value());
-      auto listener = std::make_shared<Listener>(std::move(*listener_result));
+      auto listener = dojio::SharedValue<Listener>::make(std::move(*listener_result));
       dojio::effio::Switch* sw_ptr = &sw;
       sw_ptr->fork([listener] {
         auto accepted = listener->accept_tcp();
@@ -334,7 +334,7 @@ void run_punch_then_tcp_echo(bool disable_derp_fallback) {
       client_options.disable_derp_fallback = disable_derp_fallback;
       auto client_result = Client::connect(sw, client_options);
       REQUIRE(client_result.has_value());
-      client_holder = std::make_shared<Client>(std::move(*client_result));
+      client_holder = dojio::SharedValue<Client>::make(std::move(*client_result));
       const auto client_key = client_holder->public_key();
       REQUIRE(wait_for(
           sw,
@@ -403,19 +403,19 @@ TEST_CASE("a late direct Ping rescues a punch after the probe window expired") {
     a_options.probe_rounds = 1;
     auto ms_a = make_magicsock(key_a, a_options);
     auto ms_b = make_magicsock(key_b, test_options());
-    std::vector<MagicsockDerpOutbound> held_to_b;
+    auto held_to_b = dojio::SharedValue<std::vector<MagicsockDerpOutbound>>::make();
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       REQUIRE(ms_a->start(sw).has_value());
       REQUIRE(ms_b->start(sw).has_value());
       ms_a->add_peer(pub_b, key_b.disco_public_key());
       ms_b->add_peer(pub_a, key_a.disco_public_key());
-      sw.fork([ms_a, &held_to_b] {
+      sw.fork([ms_a, held_to_b] {
         while (true) {
           auto outbound = ms_a->recv_derp_outbound();
           if (!outbound) {
             return;
           }
-          held_to_b.push_back(std::move(*outbound));
+          held_to_b->push_back(std::move(*outbound));
         }
       });
       sw.fork([ms_b, ms_a, pub_b] {
@@ -437,8 +437,8 @@ TEST_CASE("a late direct Ping rescues a punch after the probe window expired") {
       state_after_dead = ms_a->peer_state(pub_b);
       REQUIRE(ms_a->stats().disco_pings_sent >= 1U);
 
-      REQUIRE(wait_for(sw, [&] { return !held_to_b.empty(); }, std::chrono::seconds{2}));
-      ms_b->handle_derp_packet(pub_a, std::move(held_to_b.front().payload));
+      REQUIRE(wait_for(sw, [&] { return !held_to_b->empty(); }, std::chrono::seconds{2}));
+      ms_b->handle_derp_packet(pub_a, std::move(held_to_b->front().payload));
       REQUIRE(wait_for(
           sw,
           [&] {
@@ -472,7 +472,7 @@ TEST_CASE("heartbeat keeps a re-punched direct path alive") {
     auto ms_a = make_magicsock(key_a, options);
     MagicsockPtr ms_b = make_magicsock(key_b, options);
     MagicsockPtr retired_b;
-    auto b_holder = std::make_shared<MagicsockPtr>(ms_b);
+    auto b_holder = dojio::SharedValue<MagicsockPtr>::make(ms_b);
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       REQUIRE(ms_a->start(sw).has_value());
       REQUIRE(ms_b->start(sw).has_value());
@@ -781,7 +781,7 @@ TEST_CASE("mid-session NAT port rebind recovers quickly while still DirectActive
     auto ms_a = make_magicsock(key_a, opts);
     auto ms_b1 = make_magicsock(key_b, opts);
     MagicsockPtr ms_b2;
-    auto b_holder = std::make_shared<MagicsockPtr>(ms_b1);
+    auto b_holder = dojio::SharedValue<MagicsockPtr>::make(ms_b1);
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       REQUIRE(ms_a->start(sw).has_value());
       REQUIRE(ms_b1->start(sw).has_value());
@@ -871,7 +871,7 @@ TEST_CASE("Client::disco_ping performs a real Disco Ping and reports direct endp
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       auto relay = test_support::TestRelay::create(sw);
-      REQUIRE(relay != nullptr);
+      REQUIRE(static_cast<bool>(relay));
       ServerOptions server_options;
       server_options.region = relay->region();
       auto server_result = Server::start(sw, server_options);

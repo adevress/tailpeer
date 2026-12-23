@@ -268,9 +268,10 @@ std::optional<PmrVector<std::uint8_t>> udp_exchange_pinned(dojio::Ipv4Endpoint t
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (std::chrono::steady_clock::now() < deadline) {
     const auto remaining = deadline - std::chrono::steady_clock::now();
-    auto recvd = dojio::effio::with_timeout(remaining, [&] {
+    const dojio::FileDescriptor fd = *sock;
+    auto recvd = dojio::effio::with_timeout(remaining, [fd, resource] {
       PmrVector<std::uint8_t> buf(2048U, resource);
-      return dojio::effio::recv_from(*sock, std::move(buf), 0);
+      return dojio::effio::recv_from(fd, std::move(buf), 0);
     });
     if (!recvd || !*recvd) {
       break;
@@ -315,9 +316,10 @@ std::optional<PortMapping> try_pcp(const GatewayInfo& gw, std::uint16_t local_po
   const auto deadline = std::chrono::steady_clock::now() + options.probe_timeout;
   while (std::chrono::steady_clock::now() < deadline) {
     const auto remaining = deadline - std::chrono::steady_clock::now();
-    auto recvd = dojio::effio::with_timeout(remaining, [&] {
+    const dojio::FileDescriptor fd = *sock;
+    auto recvd = dojio::effio::with_timeout(remaining, [fd, resource] {
       PmrVector<std::uint8_t> buf(2048U, resource);
-      return dojio::effio::recv_from(*sock, std::move(buf), 0);
+      return dojio::effio::recv_from(fd, std::move(buf), 0);
     });
     if (!recvd || !*recvd) {
       break;
@@ -420,8 +422,9 @@ std::string_view trim_ascii(std::string_view s) noexcept {
 /// redirects, strict body cap, and tight timeout (used exclusively for UPnP IGD).
 std::optional<std::string> http_request_pinned(dojio::Ipv4Endpoint target, std::string_view raw_request,
                                                std::size_t max_bytes, std::chrono::nanoseconds timeout) {
-  std::optional<std::string> result;
-  auto exchange = [&]() -> Result<void> {
+  auto result = dojio::SharedValue<std::optional<std::string>>::make(std::nullopt);
+  std::string request_copy(raw_request);
+  auto exchange = [target, req = std::move(request_copy), max_bytes, result]() -> Result<void> {
     auto sock = make_socket(dojio::AddressFamily::Inet, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp);
     if (!sock) {
       return tl::unexpected(sock.error());
@@ -431,7 +434,7 @@ std::optional<std::string> http_request_pinned(dojio::Ipv4Endpoint target, std::
     if (!connected) {
       return tl::unexpected(from_dojio_error(connected.error(), "upnp tcp connect"));
     }
-    if (auto wrote = write_all(*sock, raw_request); !wrote) {
+    if (auto wrote = write_all(*sock, req); !wrote) {
       return tl::unexpected(wrote.error());
     }
     std::string response;
@@ -447,11 +450,11 @@ std::optional<std::string> http_request_pinned(dojio::Ipv4Endpoint target, std::
       }
       response.append(reinterpret_cast<const char*>(chunk.data()), static_cast<std::size_t>(*got));
     }
-    result = std::move(response);
+    *result = std::move(response);
     return {};
   };
-  static_cast<void>(dojio::effio::with_timeout(timeout, exchange));
-  return result;
+  static_cast<void>(dojio::effio::with_timeout(timeout, std::move(exchange)));
+  return std::move(*result);
 }
 
 /// Extracts text inside `<tag>...</tag>` without entity expansion (immune to XXE).
@@ -559,9 +562,10 @@ std::optional<PortMapping> try_upnp_igd(const GatewayInfo& gw, std::uint16_t loc
   const auto deadline = std::chrono::steady_clock::now() + options.probe_timeout;
   while (std::chrono::steady_clock::now() < deadline) {
     const auto remaining = deadline - std::chrono::steady_clock::now();
-    auto recvd = dojio::effio::with_timeout(remaining, [&] {
+    const dojio::FileDescriptor fd = *sock;
+    auto recvd = dojio::effio::with_timeout(remaining, [fd, resource] {
       PmrVector<std::uint8_t> buf(2048U, resource);
-      return dojio::effio::recv_from(*sock, std::move(buf), 0);
+      return dojio::effio::recv_from(fd, std::move(buf), 0);
     });
     if (!recvd || !*recvd) {
       break;

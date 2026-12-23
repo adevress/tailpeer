@@ -11,6 +11,7 @@
 #include <string_view>
 #include <vector>
 
+#include <dojio/dojio_memory.hpp>
 #include <dojio/fiber.hpp>
 #include <fmt/format.h>
 
@@ -50,6 +51,11 @@ bool verbose_enabled(int argc, char** argv) {
   }
   const char* env = std::getenv("TAILPEER_VERBOSE");
   return env != nullptr && std::strcmp(env, "0") != 0;
+}
+
+bool allow_insecure_for_tests_env() noexcept {
+  const char* env = std::getenv("TAILPEER_ALLOW_INSECURE_FOR_TESTS");
+  return env != nullptr && std::strcmp(env, "1") == 0;
 }
 
 void install_diagnostics(bool verbose) {
@@ -186,8 +192,8 @@ int main(int argc, char** argv) {
 
   int exit_code = 0;
   auto run = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 2048}}, [&] {
-    std::shared_ptr<Server> keep_server;
-    std::shared_ptr<StunServer> keep_stun;
+    dojio::SharedValue<Server> keep_server;
+    dojio::SharedValue<StunServer> keep_stun;
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       if (command == "ping") {
         if (argc < 3) {
@@ -221,6 +227,7 @@ int main(int argc, char** argv) {
         ClientOptions options;
         options.server = Addr{std::string(addr_arg)};
         options.udp_nat_gateway = parse_nat_gateway_env();
+        options.allow_insecure_for_tests = allow_insecure_for_tests_env();
         auto client_result = Client::connect(sw, options);
         if (!client_result) {
           fmt::print(stderr, "{}\n", client_result.error().message);
@@ -228,19 +235,14 @@ int main(int argc, char** argv) {
           return;
         }
         Client client = std::move(*client_result);
-        auto ping_result = dojio::effio::with_timeout(timeout, [&] { return client.ping(timeout); });
+        auto ping_result = client.ping(timeout);
         if (!ping_result) {
-          fmt::print(stderr, "operation timed out\n");
-          exit_code = 1;
-          return;
-        }
-        if (!*ping_result) {
-          fmt::print(stderr, "{}\n", (*ping_result).error().message);
+          fmt::print(stderr, "{}\n", ping_result.error().message);
           exit_code = 1;
           return;
         }
         fmt::print("ping: {} us\n",
-                   std::chrono::duration_cast<std::chrono::microseconds>((*ping_result)->latency).count());
+                   std::chrono::duration_cast<std::chrono::microseconds>(ping_result->latency).count());
         if (debug_path) {
           const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{4};
           while (client.server_path_state() != PeerPathState::DirectActive &&
@@ -271,7 +273,7 @@ int main(int argc, char** argv) {
           exit_code = 1;
           return;
         }
-        keep_stun = std::make_shared<StunServer>(std::move(*stun));
+        keep_stun = dojio::SharedValue<StunServer>::make(std::move(*stun));
         fmt::print(stderr, "stun: listening on 0.0.0.0:{}\n", keep_stun->port());
         return;
       }
@@ -323,7 +325,7 @@ int main(int argc, char** argv) {
           exit_code = 1;
           return;
         }
-        keep_server = std::make_shared<Server>(std::move(*server_result));
+        keep_server = dojio::SharedValue<Server>::make(std::move(*server_result));
         auto server = keep_server;
 
         if (files_mode) {
@@ -373,8 +375,8 @@ int main(int argc, char** argv) {
           return;
         }
         fmt::print(stderr, "server address: {}\n", server->tailcat_addr().str());
-        auto listener_state = std::make_shared<Listener>(std::move(*listener));
-        auto active_echo = std::make_shared<std::uint64_t>(0U);
+        auto listener_state = dojio::SharedValue<Listener>::make(std::move(*listener));
+        auto active_echo = dojio::SharedValue<std::uint64_t>::make(0U);
         constexpr std::uint64_t k_max_echo_connections = 64U;
         dojio::effio::Switch* sw_ptr = &sw;
         sw.fork([listener_state, server, sw_ptr, active_echo] {
@@ -390,7 +392,7 @@ int main(int argc, char** argv) {
             *active_echo += 1U;
             sw_ptr->fork([stream = std::move(*accepted), active_echo]() mutable {
               struct Guard {
-                std::shared_ptr<std::uint64_t> count;
+                dojio::SharedValue<std::uint64_t> count;
                 ~Guard() {
                   if (*count > 0U) {
                     *count -= 1U;
@@ -439,6 +441,7 @@ int main(int argc, char** argv) {
         ClientOptions client_options;
         client_options.server = Addr{host};
         client_options.udp_nat_gateway = parse_nat_gateway_env();
+        client_options.allow_insecure_for_tests = allow_insecure_for_tests_env();
         auto client_result = Client::connect(sw, client_options);
         if (!client_result) {
           fmt::print(stderr, "{}\n", client_result.error().message);
@@ -510,6 +513,7 @@ int main(int argc, char** argv) {
         }
         ClientOptions client_options;
         client_options.udp_nat_gateway = parse_nat_gateway_env();
+        client_options.allow_insecure_for_tests = allow_insecure_for_tests_env();
         services::CpOptions options;
         options.port = port;
         if (target_remote) {
@@ -565,6 +569,7 @@ int main(int argc, char** argv) {
         ClientOptions client_options;
         client_options.server = Addr{argv[2]};
         client_options.udp_nat_gateway = parse_nat_gateway_env();
+        client_options.allow_insecure_for_tests = allow_insecure_for_tests_env();
         services::SendOptions options;
         if (argc >= 4) {
           const auto parsed_port = parse_port(argv[3]);
@@ -628,7 +633,7 @@ int main(int argc, char** argv) {
           exit_code = 1;
           return;
         }
-        auto server = std::make_shared<Server>(std::move(*server_result));
+        auto server = dojio::SharedValue<Server>::make(std::move(*server_result));
         fmt::print(stderr, "server address: {}\n", server->tailcat_addr().str());
         services::RecvOptions options;
         auto stats = services::recv_stream(*server, options);

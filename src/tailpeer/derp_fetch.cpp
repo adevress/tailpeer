@@ -157,7 +157,8 @@ Result<DerpMap> fetch_derp_map(const DerpMapFetchOptions& options) {
   const std::string stale_etag = cached ? cached->etag : std::string{};
 
   Result<DerpMap> fetched = [&]() -> Result<DerpMap> {
-    auto timed = dojio::effio::with_timeout(options.timeout, [&] { return fetch_once(options, stale_etag); });
+    auto timed =
+        dojio::effio::with_timeout(options.timeout, [options, stale_etag] { return fetch_once(options, stale_etag); });
     if (!timed) {
       return tl::unexpected(
           make_error(ErrorOpcode::DerpMapFetch, fmt::format("fetching DERP map from {} timed out", options.url)));

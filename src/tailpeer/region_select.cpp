@@ -146,14 +146,28 @@ probe_regions(const std::vector<std::pair<std::int64_t, IpEndpoint>>& probes, st
     log(LogLevel::Debug, "netcheck: STUN probe -> region {} at {}", region_id, endpoint_to_string(endpoint));
   }
 
-  PmrMap<std::int64_t, std::chrono::nanoseconds> samples(resource);
+  struct StunProbeState {
+    StunProbeState(std::pmr::memory_resource* res, std::chrono::steady_clock::time_point t0,
+                   PmrMap<StunTxId, std::int64_t> pending_in, std::size_t target_count)
+        : resource(res), started(t0), pending(std::move(pending_in)), samples(res), target_regions(target_count) {}
+
+    std::pmr::memory_resource* resource;
+    std::chrono::steady_clock::time_point started{};
+    PmrMap<StunTxId, std::int64_t> pending;
+    PmrMap<std::int64_t, std::chrono::nanoseconds> samples;
+    std::size_t target_regions = 0U;
+  };
+
   if (probed_regions.empty()) {
-    return samples;
+    return PmrMap<std::int64_t, std::chrono::nanoseconds>(resource);
   }
 
-  auto collect_fd = [&](dojio::FileDescriptor fd, dojio::effio::Switch& sw) {
-    while (samples.size() < probed_regions.size() && !sw.is_cancelled()) {
-      PmrVector<std::uint8_t> buffer(resource);
+  auto state = dojio::SharedValue<StunProbeState>::make_with_allocator(resource, resource, started, std::move(pending),
+                                                                       probed_regions.size());
+
+  auto collect_fd = [](dojio::SharedValue<StunProbeState> st, dojio::FileDescriptor fd, dojio::effio::Switch* sw_ptr) {
+    while (st->samples.size() < st->target_regions && !sw_ptr->is_cancelled()) {
+      PmrVector<std::uint8_t> buffer(st->resource);
       buffer.resize(static_cast<std::size_t>(k_stun_buffer));
       auto received = dojio::effio::recv_from(fd, std::move(buffer), 0);
       if (!received) {
@@ -166,30 +180,33 @@ probe_regions(const std::vector<std::pair<std::int64_t, IpEndpoint>>& probes, st
       }
       StunTxId tx_id{};
       std::copy_n(packet.begin() + 8, tx_id.size(), tx_id.begin());
-      const auto match = pending.find(tx_id);
-      if (match == pending.end()) {
+      const auto match = st->pending.find(tx_id);
+      if (match == st->pending.end()) {
         continue;
       }
       const std::int64_t region_id = match->second;
-      pending.erase(match);
-      samples.try_emplace(region_id, now - started);
-      if (samples.size() >= probed_regions.size()) {
-        sw.cancel();
+      st->pending.erase(match);
+      st->samples.try_emplace(region_id, now - st->started);
+      if (st->samples.size() >= st->target_regions) {
+        sw_ptr->cancel();
         return;
       }
     }
   };
 
-  dojio::effio::Switch::run([&](dojio::effio::Switch& probe_sw) {
-    if (guard4.fd) {
-      probe_sw.fork([&] { collect_fd(guard4.fd, probe_sw); });
+  const dojio::FileDescriptor fd4 = guard4.fd;
+  const dojio::FileDescriptor fd6 = guard6.fd;
+  dojio::effio::Switch::run([state, collect_fd, fd4, fd6](dojio::effio::Switch& probe_sw) {
+    dojio::effio::Switch* sw_ptr = &probe_sw;
+    if (fd4) {
+      probe_sw.fork([state, collect_fd, fd4, sw_ptr] { collect_fd(state, fd4, sw_ptr); });
     }
-    if (guard6.fd) {
-      probe_sw.fork([&] { collect_fd(guard6.fd, probe_sw); });
+    if (fd6) {
+      probe_sw.fork([state, collect_fd, fd6, sw_ptr] { collect_fd(state, fd6, sw_ptr); });
     }
-    probe_sw.fork([&] {
+    probe_sw.fork([sw_ptr] {
       if (dojio::effio::sleep(k_region_probe_timeout)) {
-        probe_sw.cancel();
+        sw_ptr->cancel();
       }
     });
   });
@@ -197,7 +214,7 @@ probe_regions(const std::vector<std::pair<std::int64_t, IpEndpoint>>& probes, st
   if (dojio::effio::check_cancelled()) {
     return tl::unexpected(make_error(ErrorOpcode::Cancelled, "DERP region probe cancelled"));
   }
-  return samples;
+  return std::move(state->samples);
 }
 
 /// HTTPS latency fallback (matching netcheck.measureHTTPSLatency) when all UDP
@@ -232,9 +249,12 @@ PmrMap<std::int64_t, std::chrono::nanoseconds> probe_regions_https(const DerpMap
 
   log(LogLevel::Debug, "netcheck: UDP STUN returned 0 samples, trying HTTPS latency probes on {} region(s)",
       targets.size());
-  dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+  auto shared_samples =
+      dojio::SharedValue<PmrMap<std::int64_t, std::chrono::nanoseconds>>::make_with_allocator(resource, resource);
+  dojio::effio::Switch::run([shared_samples, targets = std::move(targets), resource](dojio::effio::Switch& sw) {
+    dojio::effio::Switch* sw_ptr = &sw;
     for (const auto& [region_id, url_text] : targets) {
-      sw.fork([&, region_id, url_text] {
+      sw.fork([shared_samples, region_id, url_text, resource] {
         kiwaii::http::ClientOptions opts;
         opts.user_agent = "tailpeer-netcheck/0.1";
         opts.max_body_size = k_max_https_probe_body;
@@ -260,17 +280,17 @@ PmrMap<std::int64_t, std::chrono::nanoseconds> probe_regions_https(const DerpMap
         const auto status_code = kiwaii::http::value(response->status);
         if (status_code >= 200U && status_code < 300U) {
           const auto rtt = std::chrono::steady_clock::now() - t0;
-          samples.try_emplace(region_id, rtt);
+          shared_samples->try_emplace(region_id, rtt);
         }
       });
     }
-    sw.fork([&] {
+    sw.fork([sw_ptr] {
       if (dojio::effio::sleep(k_https_probe_timeout)) {
-        sw.cancel();
+        sw_ptr->cancel();
       }
     });
   });
-  return samples;
+  return std::move(*shared_samples);
 }
 
 } // namespace
